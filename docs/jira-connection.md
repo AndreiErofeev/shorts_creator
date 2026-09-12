@@ -6,11 +6,9 @@ Project: key `KAN` ("Shorts Creator AGENTS"). Board: id `2`, "KAN board", team-m
 
 Columns/statuses: `To Do` → `Ready for work` → `In Progress` → `In Review` → `Done`. `Ready for work` means queued/refined but not started — it sits between `To Do` and `In Progress`.
 
-Status categories (fixed via Project settings → Workflow; verify if this ever looks stale — categories drive JQL idioms like `statusCategory = Done`):
-- `To Do` → To Do
-- `Ready for work` → To Do
-- `In Progress`, `In Review` → In Progress
-- `Done` → Done
+Status categories (checked 2026-09-12: `Done` still reports category **In Progress**, so `statusCategory = Done` / `!= Done` are unreliable — filter on `status = Done` / `status != Done` instead; fix via Project settings → Workflow when convenient):
+- `To Do`, `Ready for work` → To Do
+- `In Progress`, `In Review`, `Done` (misconfigured) → In Progress
 
 Issue types (project KAN): `Epic` (big/research work spanning many issues — create first, link children via `parent`), `Story` (user-facing feature), `Task` (concrete work item), `Subtask` (breakdown of a Task/Story).
 
@@ -28,7 +26,7 @@ Wayfinding operations (for the `wayfinder` skill):
 - Blocking = native `Blocks` link: `executeWrite(name="createJiraIssueLink", inputs={linkType:"Blocks", inwardIssue:<blocker>, outwardIssue:<blocked>})`.
 - Claim = `assignee` set to the dev driving the map (accountId from `atlassianUserInfo`). Open + unassigned = unclaimed.
 - Resolve = resolution comment via `addOrEditJiraIssueComment`, then `transitionJiraIssue` to `Done`, then append one line to the map's "Decisions so far".
-- Frontier query: `parent = KAN-5 AND statusCategory != Done AND assignee IS EMPTY ORDER BY created ASC`, then drop issues with an open "is blocked by" link (read `issuelinks` via `getJiraIssue` view `full`; JQL cannot filter on link status).
+- Frontier query: `parent = KAN-5 AND status != Done AND assignee IS EMPTY ORDER BY created ASC`, then drop issues with an open "is blocked by" link (read `issuelinks` via `getJiraIssue` view `full`; JQL cannot filter on link status).
 - Research findings live at `docs/research/<name>.md` in the working tree (repo has no commits, so no research branches).
 
 Key tools:
