@@ -22,6 +22,38 @@ _Avoid_: reel, short, video, output, export
 A point in a Source Video where a cut does not break a word, sentence, thought, or speaker turn. Candidates start and end only on Logical Boundaries.
 _Avoid_: cut point, timestamp
 
+**Rights Attestation**:
+The user's recorded confirmation, at upload or import time, that they own or hold the rights to a Source Video.
+_Avoid_: consent, disclaimer, checkbox
+
+**Caption Style**:
+One of the named visual templates (plain, highlight, boxed) a Clip's burned-in captions are rendered with.
+_Avoid_: theme, subtitle template, preset
+
+### Processing
+
+**Import**:
+Bringing a Source Video in from a link on another platform, as opposed to a direct upload.
+_Avoid_: download, fetch, grab
+
+**Analysis**:
+The job that transcribes a Source Video and produces its Candidates. The job Credits are charged for.
+_Avoid_: processing, generation, AI run
+
+**Render**:
+The job that turns one accepted Candidate into one Clip with a chosen Caption Style and crop. Free of Credits.
+_Avoid_: export, encode, generate
+
+### Accounts
+
+**Feature Flag**:
+A named switch on an account, set by the admin, that turns one rotating-slot feature on for that account.
+_Avoid_: toggle, beta flag, entitlement
+
+**Retention Policy**:
+The number of days an account keeps Source Videos and the number of days it keeps Clips before they expire.
+_Avoid_: storage limit, TTL, expiry setting
+
 ### Commerce
 
 **Credit**:

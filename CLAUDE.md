@@ -2,6 +2,10 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Hard Rule for written documents
+
+Compress document as much as possible before saving it without losing any information
+
 ## Issues tracker
 
 Use jira to create or update:
