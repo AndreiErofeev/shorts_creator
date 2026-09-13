@@ -43,3 +43,6 @@ htmlcov/
 # Editors
 .vscode/
 .idea/
+
+# Prototypes
+prototypes/
