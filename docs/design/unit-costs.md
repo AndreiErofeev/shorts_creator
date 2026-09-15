@@ -116,10 +116,10 @@ Not modelled above: App Runner leaves memory-only idle billing once real traffic
 | ASR (ADR-0003 order) | Per source hour | ASR share |
 |---|---|---|
 | **DeepInfra `whisper-large-v3`** | **$0.0866** | 31% |
-| Groq `whisper-large-v3` (fallback if KAN-46 fails) | $0.1706 | 65% |
+| Groq `whisper-large-v3` (escape hatch; buys a real Art. 28 DPA chain) | $0.1706 | 65% |
 | Deepgram Nova-3 (second fallback) | $0.3176 | 81% |
 
-Falling back to Groq **doubles** the unit cost; Deepgram nearly quadruples it. That is the price of KAN-46 not landing written non-training terms.
+Falling back to Groq **doubles** the unit cost; Deepgram nearly quadruples it. KAN-46 resolved 2026-09-16 and **this line no longer hangs on it**: DeepInfra's ToS §7(b) gives contractual non-training plus default Zero Data Retention, so DeepInfra stands and $0.0866 holds. Groq now buys only the GDPR processor chain (auto-binding DPA, EU SCCs, sub-processor notice), which is KAN-81's call, not a cost one. Note the collision if it is ever taken: **$0.1706 is already past KAN-78's >$0.17 trip-wire**, so switching to Groq re-opens ADR 0002 and KAN-48 on arrival.
 
 | Retention (Source Video / Clips) | Storage | Total |
 |---|---|---|
