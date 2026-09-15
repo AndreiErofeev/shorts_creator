@@ -28,7 +28,7 @@ clip_min = lambda b: ENCODE_S[b] / 60 * (CLIP_S / 75.0) + CLIP_IO[b]   # encode+
 render_min = lambda b: START[b] + clip_min(b)                          # one Clip in its own task
 
 
-def per_hour(n=10, asr="DeepInfra whisper-large-v3", band=1, src_days=1, clip_days=7,
+def per_hour(n=10, asr="DeepInfra whisper-large-v3", band=1, src_days=7, clip_days=7,
              batched=False, free_tiers=True, imported=False):
     """Cost lines for one source hour. free_tiers=False prices both egress lines."""
     c = {"ASR": ASR[asr], "LLM": LLM, "Analysis task": ANALYSIS[band] * TASK_MIN}
@@ -72,7 +72,7 @@ if __name__ == "__main__":
                    for i in range(3)))
     print("\nASR vendor: " + " | ".join(f"{k.split()[0]} ${total(asr=k):.4f}" for k in ASR))
     print("Retention: " + " | ".join(f"{s}d/{c}d ${total(src_days=s, clip_days=c):.4f}"
-                                     for s, c in ((1, 7), (1, 30), (7, 30), (30, 30))))
+                                     for s, c in ((1, 7), (7, 7), (1, 30), (7, 30), (30, 30))))
     print("\nMonthly volume (50% imported):")
     for h in (10, 100, 500, 1000, 2500, 5000, 10000):
         t, cf = monthly(h)

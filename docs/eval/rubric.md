@@ -1,6 +1,8 @@
 # Cut-quality rubric (KAN-12, 2026-09-12)
 
-Scores Segmenter output on the evaluation set (`docs/eval/set.md`). Gates engine changes by human review, not CI (spec seam 3). One run = one engine version × whole set; record in `docs/eval/runs/<date>-<engine>.md`.
+Scores Segmenter output on the evaluation set (`docs/eval/set.md`). Reviewed by a human, not CI (spec seam 3). One run = one engine version × whole set; record in `docs/eval/runs/<date>-<engine>.md`.
+
+**This rubric gates nothing** as of 2026-09-16 (KAN-23): it scores **Candidates**, never a rendered Clip, so burned-in captions, the 9:16 crop and the hook layer — everything a tester actually watches — have no criterion here. Its thresholds are calibration targets that route work, not a bar an engine must clear to reach testers.
 
 ## Protocol
 
@@ -12,7 +14,7 @@ Scores Segmenter output on the evaluation set (`docs/eval/set.md`). Gates engine
 
 | # | Criterion | 0 | 1 | 2 |
 |---|---|---|---|---|
-| A | Boundary correctness (hard gate) | cuts mid-word or mid-sentence | sentence complete but thought or speaker turn broken | clean Logical Boundary both ends |
+| A | Boundary correctness (primary criterion) | cuts mid-word or mid-sentence | sentence complete but thought or speaker turn broken | clean Logical Boundary both ends |
 | B | Self-containedness | needs outside context (dangling "as I said", unresolved reference) | mostly follows | fully understandable alone |
 | C | Hook | first 3 s give no reason to stay | weak | strong |
 | D | Payoff | trails off, no resolution | partial | lands a point |
@@ -31,9 +33,13 @@ Scores Segmenter output on the evaluation set (`docs/eval/set.md`). Gates engine
 | Boundary failures | count of A = 0 in top 10 |
 | ASR spot-check | 3 random 60 s windows: words wrong ÷ words spoken ≈ WER; per language |
 
-## Pass thresholds per run (starting values; recalibrate after the first prototype run)
+## Calibration targets per run (not pass/fail)
 
-Boundary failures = 0 on every video · mean A ≥ 1.8 · Precision@5 ≥ 0.6 · ρ ≥ 0.4 · Missed ≤ 2 per source hour · Overlap ≤ 0.2 · ASR WER ≤ 15 % RU, ≤ 10 % EN. A run that misses any threshold does not replace the current engine default.
+Boundary failures = 0 on every video · mean A ≥ 1.8 · Precision@5 ≥ 0.6 · ρ ≥ 0.4 · Missed ≤ 2 per source hour · Overlap ≤ 0.2 · ASR WER ≤ 15 % RU, ≤ 10 % EN.
+
+A run that misses these does not replace the current engine default — that much still holds, and it is the only thing these numbers decide. They do **not** gate the tester invite.
+
+Two cautions on the first target, from KAN-23. "0 boundary failures on every video" spans 5 videos × top 10 = **50 judged Candidates**, so an engine with a true 3% per-clip failure rate misses it 78% of the time (0.97⁵⁰ = 0.218) and one at 1% misses it 40% of the time — read a miss as a signal, not a verdict. And no run has ever met it: the best cell on record is mean A **1.33**, while the shipping configuration (DeepSeek V4 Flash, critic off) scored RU **A 0.50 with 4 boundary failures and precision@5 0.00**.
 
 ## Run record template
 
