@@ -147,3 +147,44 @@ def client(clean_database: ConnectionPool, ports: Ports, config):
 def drain(clean_database: ConnectionPool, ports: Ports, config):
     runner = JobRunner(pool=clean_database, ports=ports, config=config)
     return runner.drain
+
+
+# --- Credit Ledger (KAN-88) --------------------------------------------------
+
+
+@pytest.fixture
+def sign_in_as(client, make_account, sign_in_token):
+    """An account, made and signed in through the real magic-link + session dance."""
+
+    def sign_in(email: str) -> UUID:
+        account_id = make_account(email)
+        token = sign_in_token(email)
+        response = client.post("/auth/session", json={"token": token})
+        response.raise_for_status()
+        return account_id
+
+    return sign_in
+
+
+@pytest.fixture
+def grant_credits(clean_database: ConnectionPool, ports: Ports):
+    """Arrangement only — gives an account a starting balance at the store seam.
+
+    No HTTP grant endpoint exists yet (KAN-88's Grant is store-level; the first
+    real caller is KAN-90's invite redemption), so tests arrange balances directly.
+    """
+
+    def grant(account_id: UUID, amount: int, *, actor: str = "test:arrange") -> None:
+        from vidrezo.api import store
+
+        with clean_database.connection() as conn:
+            store.grant_credits(
+                conn,
+                account_id=account_id,
+                amount=amount,
+                actor=actor,
+                note="test arrangement",
+                now=ports.clock.now(),
+            )
+
+    return grant
