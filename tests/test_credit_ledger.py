@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
 import pytest
+from psycopg.errors import CheckViolation, NotNullViolation
 
 from vidrezo.api import store
 from vidrezo.domain.credit_ledger import BalanceWouldGoNegative
@@ -70,6 +72,97 @@ class TestLedgerEntry:
         assert ref_id == reference_id
         assert note == "invite bonus"
 
+    def test_an_entry_written_without_a_reference_still_round_trips(
+        self, clean_database, make_account, ports
+    ):
+        """Reference is optional (charge/refund/grant/adjustment can all be unreferenced);
+        the columns must come back NULL, not some sentinel."""
+        account_id = make_account("creator@example.com")
+
+        with clean_database.connection() as conn:
+            store.grant_credits(
+                conn, account_id=account_id, amount=5, actor="admin:ops",
+                note="no reference here", now=ports.clock.now(),
+            )
+
+        with clean_database.connection() as conn:
+            [entry] = store.entries_for_account(conn, account_id=account_id)
+
+        _id, _kind, _amount, _actor, reference_type, ref_id, _note, _created_at = entry
+        assert reference_type is None
+        assert ref_id is None
+
+    def test_a_reference_id_pointing_at_nothing_is_still_a_valid_entry(
+        self, clean_database, make_account, ports
+    ):
+        """reference_type/reference_id are polymorphic (job, invite, analysis, ...) so the
+        column can't carry a real foreign key to any one table — the ledger trusts the
+        writer. A dangling reference must not be rejected by the database."""
+        account_id = make_account("creator@example.com")
+        nowhere = uuid4()
+
+        with clean_database.connection() as conn:
+            store.grant_credits(
+                conn, account_id=account_id, amount=5, actor="admin:ops",
+                reference_type="job", reference_id=nowhere,
+                note="references a job row that was never created", now=ports.clock.now(),
+            )
+
+        with clean_database.connection() as conn:
+            [entry] = store.entries_for_account(conn, account_id=account_id)
+
+        assert entry[4] == "job"
+        assert entry[5] == nowhere
+
+    def test_kind_is_restricted_to_the_four_known_values(self, clean_database, make_account, ports):
+        account_id = make_account("creator@example.com")
+
+        with pytest.raises(CheckViolation):
+            with clean_database.connection() as conn:
+                store.insert_credit_entry(
+                    conn, account_id=account_id, kind="bonus", amount=5, actor="admin:ops",
+                    note="not one of the four kinds", now=ports.clock.now(),
+                )
+
+    def test_amount_cannot_be_zero(self, clean_database, make_account, ports):
+        """A no-op entry proves nothing about the history — the schema refuses it,
+        not just convention (migrations/0002_credit_ledger.sql)."""
+        account_id = make_account("creator@example.com")
+
+        with pytest.raises(CheckViolation):
+            with clean_database.connection() as conn:
+                store.insert_credit_entry(
+                    conn, account_id=account_id, kind="grant", amount=0, actor="admin:ops",
+                    note="zero", now=ports.clock.now(),
+                )
+
+    def test_actor_is_required(self, clean_database, make_account, ports):
+        """AC2: every entry carries an actor. Proven at the schema, not only by every
+        store function happening to require the keyword."""
+        account_id = make_account("creator@example.com")
+
+        with pytest.raises(NotNullViolation):
+            with clean_database.connection() as conn:
+                conn.execute(
+                    "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+                    " reference_type, reference_id, note, created_at)"
+                    " VALUES (%s, %s, 'grant', 5, NULL, NULL, NULL, 'missing actor', now())",
+                    (uuid4(), account_id),
+                )
+
+    def test_note_is_required(self, clean_database, make_account, ports):
+        """AC2: every entry carries a note. Same reasoning as test_actor_is_required."""
+        account_id = make_account("creator@example.com")
+
+        with pytest.raises(NotNullViolation):
+            with clean_database.connection() as conn:
+                conn.execute(
+                    "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+                    " reference_type, reference_id, note, created_at)"
+                    " VALUES (%s, %s, 'grant', 5, 'admin:ops', NULL, NULL, NULL, now())",
+                    (uuid4(), account_id),
+                )
+
 
 class TestGrant:
     def test_a_grant_raises_the_balance_and_appears_in_the_history_with_its_actor(
@@ -90,6 +183,58 @@ class TestGrant:
         assert balance == 20
         assert entry[1] == "grant"
         assert entry[3] == "admin:launch"
+
+    def test_a_grant_on_an_account_with_a_very_large_balance_still_sums_correctly(
+        self, clean_database, make_account, ports
+    ):
+        """amount is a 32-bit int column; SUM() must widen so a near-max grant, plus a
+        second one, doesn't wrap or truncate."""
+        account_id = make_account("creator@example.com")
+        near_int32_max = 2_000_000_000
+
+        with clean_database.connection() as conn:
+            store.grant_credits(
+                conn, account_id=account_id, amount=near_int32_max, actor="admin:ops",
+                note="first large grant", now=ports.clock.now(),
+            )
+            store.grant_credits(
+                conn, account_id=account_id, amount=near_int32_max, actor="admin:ops",
+                note="second large grant", now=ports.clock.now(),
+            )
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+
+        assert balance == near_int32_max * 2  # would silently wrap at 32 bits if SUM() didn't widen
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="GAP (KAN-88 AC4): grant_credits() never checks the sign of `amount`. A "
+        "kind='grant' entry that actually lowers the balance bypasses insert_adjustment's "
+        "below-zero guard entirely, because that guard lives only on the Adjustment path. "
+        "Nothing in the domain or the schema stops it. Remove this xfail once grant_credits "
+        "(or a CHECK correlating kind and sign) refuses a non-positive amount.",
+    )
+    def test_a_grant_is_not_allowed_to_lower_the_balance(self, clean_database, make_account, ports):
+        account_id = make_account("creator@example.com")
+        grant_credits_amount = 10
+
+        with clean_database.connection() as conn:
+            store.grant_credits(
+                conn, account_id=account_id, amount=grant_credits_amount, actor="admin:ops",
+                note="starter grant", now=ports.clock.now(),
+            )
+            # A "grant" that is actually a large debit — nothing about grant_credits'
+            # signature or the schema says this is not a grant.
+            store.grant_credits(
+                conn, account_id=account_id, amount=-50, actor="admin:ops",
+                note="mislabeled debit", now=ports.clock.now(),
+            )
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+
+        assert balance >= 0  # currently -40: AC3's "balance never negative" has a back door
 
 
 class TestAdjustment:
@@ -167,6 +312,78 @@ class TestAdjustment:
         assert balance == 1
         assert balance >= 0
 
+    def test_concurrent_adjustments_hold_under_much_higher_contention(
+        self, clean_database, make_account, grant_credits, ports, config
+    ):
+        """The 5-thread version above leaves room to wonder whether it passes because the
+        lock works or because 5 threads rarely collide. Widen the field: 40 racers for 10
+        spendable units makes an accidental pass (without real serialisation) astronomically
+        unlikely — see test_an_autocommit_connection_defeats_the_advisory_lock below, where
+        the *same* harness with only the transaction scope removed reliably overspends."""
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 10)
+        refusal_message = config.setting("credit_ledger", "adjustment_below_zero_message")
+
+        def spend() -> bool:
+            try:
+                with clean_database.connection() as conn:
+                    store.insert_adjustment(
+                        conn, account_id=account_id, amount=-1, actor="admin:ops",
+                        note="high-contention spend", now=ports.clock.now(),
+                        refusal_message=refusal_message,
+                    )
+                return True
+            except BalanceWouldGoNegative:
+                return False
+
+        with ThreadPoolExecutor(max_workers=40) as pool:
+            results = list(pool.map(lambda _: spend(), range(40)))
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+
+        assert results.count(True) == 10
+        assert balance == 0
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="GAP (KAN-88 AC3): insert_adjustment's below-zero guard is only safe when the "
+        "caller keeps the SELECT-balance/INSERT pair inside the same real transaction, per its "
+        "own docstring. Nothing enforces that precondition — a caller that hands it an "
+        "autocommit connection (each statement commits on its own, so the advisory xact lock "
+        "is released before the balance read even runs) defeats the guard completely and "
+        "overdraws the account. This is exactly the concurrency test above, with one line "
+        "changed. No such caller exists yet (grant/adjust are store-level-only until KAN-90), "
+        "but nothing in the code stops one from being written.",
+    )
+    def test_an_autocommit_connection_defeats_the_advisory_lock(
+        self, clean_database, make_account, grant_credits, ports, config
+    ):
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 10)
+        refusal_message = config.setting("credit_ledger", "adjustment_below_zero_message")
+
+        def spend() -> bool:
+            try:
+                with clean_database.connection() as conn:
+                    conn.autocommit = True  # the only change from the test above
+                    store.insert_adjustment(
+                        conn, account_id=account_id, amount=-1, actor="admin:ops",
+                        note="autocommit spend", now=ports.clock.now(),
+                        refusal_message=refusal_message,
+                    )
+                return True
+            except BalanceWouldGoNegative:
+                return False
+
+        with ThreadPoolExecutor(max_workers=40) as pool:
+            list(pool.map(lambda _: spend(), range(40)))
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+
+        assert balance >= 0  # observed: goes negative (e.g. -1, -2) under autocommit
+
 
 class TestAppendOnly:
     def test_updating_a_ledger_row_is_rejected_by_the_database(
@@ -205,6 +422,34 @@ class TestAppendOnly:
             entries = store.entries_for_account(conn, account_id=account_id)
         assert len(entries) == 1  # the rejected DELETE changed nothing
 
+    def test_truncate_bypasses_the_row_level_append_only_trigger(
+        self, clean_database, make_account, ports
+    ):
+        """FINDING, not a requirement violation: migration 0002 defines BEFORE UPDATE/DELETE
+        FOR EACH ROW triggers. Postgres never fires row-level triggers for TRUNCATE — only a
+        statement-level ON TRUNCATE trigger would catch it, and none exists here. So this
+        table is only update/delete-proof, not truncate-proof. In production nothing issues
+        TRUNCATE against credit_entry today, but this test suite's own `clean_database`
+        fixture does, between every test — proof that the append-only guarantee, as built,
+        has a hole wide enough to drive a table wipe through, for anyone who ever gets
+        TRUNCATE privilege on this table (a migration, an ops script, a careless console
+        session). If the append-only invariant is meant to hold against that too, it needs a
+        second, statement-level trigger; this test will start failing the day one is added,
+        which is the point."""
+        account_id = make_account("creator@example.com")
+        with clean_database.connection() as conn:
+            store.grant_credits(
+                conn, account_id=account_id, amount=5, actor="admin:ops",
+                note="seed", now=ports.clock.now(),
+            )
+
+        with clean_database.connection() as conn:
+            conn.execute("TRUNCATE credit_entry")  # does NOT raise — the gap
+
+        with clean_database.connection() as conn:
+            entries = store.entries_for_account(conn, account_id=account_id)
+        assert entries == []  # the whole history is gone; nothing stopped it
+
 
 class TestAccountEndpoint:
     def test_shows_balance_and_retention_days_read_from_the_server(
@@ -223,3 +468,58 @@ class TestAccountEndpoint:
 
     def test_refuses_an_anonymous_request(self, client):
         assert client.get("/account").status_code == 401
+
+    def test_refuses_a_session_whose_account_is_no_longer_active(
+        self, clean_database, client, sign_in_as
+    ):
+        """A session survives a status change (no cascade fires on an UPDATE), so this is
+        the realistic shape of "a deleted account" here: account_for_session's join filters
+        on status = 'active', so a suspended or tombstoned account must be refused even
+        though its session row is still, technically, unexpired."""
+        account_id = sign_in_as("creator@example.com")
+        assert client.get("/account").status_code == 200  # sanity: the session works first
+
+        with clean_database.connection() as conn:
+            conn.execute("UPDATE account SET status = 'suspended' WHERE id = %s", (account_id,))
+
+        assert client.get("/account").status_code == 401
+
+    def test_balance_reflects_every_write_not_a_snapshot_taken_once(
+        self, client, sign_in_as, grant_credits
+    ):
+        """Guards against a cached or memoized balance: two grants, two reads, two different
+        numbers — each GET must recompute from the ledger as it stands right now."""
+        account_id = sign_in_as("creator@example.com")
+
+        grant_credits(account_id, 5)
+        first = client.get("/account").json()
+
+        grant_credits(account_id, 5)
+        second = client.get("/account").json()
+
+        assert first["balance"] == 5
+        assert second["balance"] == 10  # not still 5 — the second GET is not served from a cache
+
+    def test_a_very_large_balance_is_read_back_correctly(self, client, sign_in_as, grant_credits):
+        account_id = sign_in_as("creator@example.com")
+        near_int32_max = 2_000_000_000
+
+        grant_credits(account_id, near_int32_max)
+
+        assert client.get("/account").json()["balance"] == near_int32_max
+
+
+class TestRetentionLookup:
+    def test_returns_none_for_an_account_that_no_longer_exists(self, clean_database):
+        """Exercises the defensive branch in GET /account ("the session outlived the account
+        row") directly at the store seam. It is effectively unreachable through the live API
+        today: session.account_id has ON DELETE CASCADE, so deleting the account row also
+        deletes any session that would have let a request past get_current_account in the
+        first place, and a soft-delete (status != 'active') is already refused one step
+        earlier, by account_for_session. Until there is a hard-delete path that can leave a
+        session dangling, this branch is defence with no live caller — worth knowing, not
+        worth pretending is proven end-to-end."""
+        with clean_database.connection() as conn:
+            retention = store.retention_for_account(conn, account_id=uuid4())
+
+        assert retention is None
