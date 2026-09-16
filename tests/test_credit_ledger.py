@@ -5,7 +5,7 @@ import pytest
 from psycopg.errors import CheckViolation, NotNullViolation
 
 from vidrezo.api import store
-from vidrezo.domain.credit_ledger import BalanceWouldGoNegative
+from vidrezo.domain.credit_ledger import BalanceWouldGoNegative, UnsafeConnectionForLedgerWrite
 
 
 class TestBalance:
@@ -207,34 +207,68 @@ class TestGrant:
 
         assert balance == near_int32_max * 2  # would silently wrap at 32 bits if SUM() didn't widen
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="GAP (KAN-88 AC4): grant_credits() never checks the sign of `amount`. A "
-        "kind='grant' entry that actually lowers the balance bypasses insert_adjustment's "
-        "below-zero guard entirely, because that guard lives only on the Adjustment path. "
-        "Nothing in the domain or the schema stops it. Remove this xfail once grant_credits "
-        "(or a CHECK correlating kind and sign) refuses a non-positive amount.",
-    )
-    def test_a_grant_is_not_allowed_to_lower_the_balance(self, clean_database, make_account, ports):
+    def test_a_grant_is_not_allowed_to_lower_the_balance_below_zero(
+        self, clean_database, make_account, ports, config
+    ):
+        """FIXED (KAN-88 repair, defect 1): insert_credit_entry is the single choke point
+        for the below-zero rule, so a "grant" that is actually a large debit is refused
+        exactly like an Adjustment — the guard no longer lives only on the Adjustment path.
+        """
         account_id = make_account("creator@example.com")
-        grant_credits_amount = 10
+        refusal_message = config.setting("credit_ledger", "adjustment_below_zero_message")
 
         with clean_database.connection() as conn:
             store.grant_credits(
-                conn, account_id=account_id, amount=grant_credits_amount, actor="admin:ops",
+                conn, account_id=account_id, amount=10, actor="admin:ops",
                 note="starter grant", now=ports.clock.now(),
             )
-            # A "grant" that is actually a large debit — nothing about grant_credits'
-            # signature or the schema says this is not a grant.
+
+        # A "grant" that is actually a large debit — refused by insert_credit_entry's
+        # below-zero guard, the same one Adjustment goes through.
+        with pytest.raises(BalanceWouldGoNegative) as excinfo:
+            with clean_database.connection() as conn:
+                store.grant_credits(
+                    conn, account_id=account_id, amount=-50, actor="admin:ops",
+                    note="mislabeled debit", now=ports.clock.now(),
+                    refusal_message=refusal_message,
+                )
+        assert str(excinfo.value) == refusal_message
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+            entries = store.entries_for_account(conn, account_id=account_id)
+
+        assert balance == 10  # unchanged — the mislabeled debit never wrote a row
+        assert len(entries) == 1
+
+    def test_a_negative_grant_that_would_stay_non_negative_is_still_refused(
+        self, clean_database, make_account, ports
+    ):
+        """FIXED (KAN-88 repair, defect 1): a negative Grant is refused even when the
+        resulting balance would stay non-negative — the below-zero guard alone would let
+        this one through (110 - 10 = 100 >= 0), but a Grant with a negative amount is a
+        contradiction in terms, not a business outcome, so the database's kind/sign CHECK
+        constraint (migrations/0004_credit_entry_signs.sql) refuses it outright.
+        """
+        account_id = make_account("creator@example.com")
+
+        with clean_database.connection() as conn:
             store.grant_credits(
-                conn, account_id=account_id, amount=-50, actor="admin:ops",
-                note="mislabeled debit", now=ports.clock.now(),
+                conn, account_id=account_id, amount=110, actor="admin:ops",
+                note="starter grant", now=ports.clock.now(),
             )
+
+        with pytest.raises(CheckViolation):
+            with clean_database.connection() as conn:
+                store.grant_credits(
+                    conn, account_id=account_id, amount=-10, actor="admin:ops",
+                    note="mislabeled small debit", now=ports.clock.now(),
+                )
 
         with clean_database.connection() as conn:
             balance = store.balance_for_account(conn, account_id=account_id)
 
-        assert balance >= 0  # currently -40: AC3's "balance never negative" has a back door
+        assert balance == 110  # unchanged
 
 
 class TestAdjustment:
@@ -345,20 +379,19 @@ class TestAdjustment:
         assert results.count(True) == 10
         assert balance == 0
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="GAP (KAN-88 AC3): insert_adjustment's below-zero guard is only safe when the "
-        "caller keeps the SELECT-balance/INSERT pair inside the same real transaction, per its "
-        "own docstring. Nothing enforces that precondition — a caller that hands it an "
-        "autocommit connection (each statement commits on its own, so the advisory xact lock "
-        "is released before the balance read even runs) defeats the guard completely and "
-        "overdraws the account. This is exactly the concurrency test above, with one line "
-        "changed. No such caller exists yet (grant/adjust are store-level-only until KAN-90), "
-        "but nothing in the code stops one from being written.",
-    )
-    def test_an_autocommit_connection_defeats_the_advisory_lock(
+    def test_an_autocommit_connection_is_refused_outright_not_allowed_to_race(
         self, clean_database, make_account, grant_credits, ports, config
     ):
+        """FIXED (KAN-88 repair, defect 2): insert_adjustment's below-zero guard used to be
+        a documented precondition ("must run inside a real transaction") that nothing
+        enforced — an autocommit connection silently defeated the advisory lock and
+        overdrew the account under load (this is the same 40-thread harness as
+        test_concurrent_adjustments_hold_under_much_higher_contention, with only
+        conn.autocommit = True added). It is now enforced, not conventional: a
+        negative-amount write on an autocommit connection is refused outright, before the
+        balance is even read, so none of the 40 racers can succeed and the balance never
+        moves.
+        """
         account_id = make_account("creator@example.com")
         grant_credits(account_id, 10)
         refusal_message = config.setting("credit_ledger", "adjustment_below_zero_message")
@@ -366,23 +399,24 @@ class TestAdjustment:
         def spend() -> bool:
             try:
                 with clean_database.connection() as conn:
-                    conn.autocommit = True  # the only change from the test above
+                    conn.autocommit = True  # the only change from the contention test above
                     store.insert_adjustment(
                         conn, account_id=account_id, amount=-1, actor="admin:ops",
                         note="autocommit spend", now=ports.clock.now(),
                         refusal_message=refusal_message,
                     )
                 return True
-            except BalanceWouldGoNegative:
+            except UnsafeConnectionForLedgerWrite:
                 return False
 
         with ThreadPoolExecutor(max_workers=40) as pool:
-            list(pool.map(lambda _: spend(), range(40)))
+            results = list(pool.map(lambda _: spend(), range(40)))
 
         with clean_database.connection() as conn:
             balance = store.balance_for_account(conn, account_id=account_id)
 
-        assert balance >= 0  # observed: goes negative (e.g. -1, -2) under autocommit
+        assert results.count(True) == 0  # every attempt refused outright, none raced
+        assert balance == 10  # unchanged
 
 
 class TestAppendOnly:
