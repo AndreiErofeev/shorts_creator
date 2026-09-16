@@ -174,6 +174,20 @@ def client(clean_database: ConnectionPool, ports: Ports, config):
 
 
 @pytest.fixture
+def second_client(clean_database: ConnectionPool, ports: Ports, config):
+    """A second, independently cookied client against the same app/DB/ports.
+
+    `client` and `second_client` share one Postgres and one set of fakes but hold separate
+    cookie jars, so signing each in as a different account is the only way to prove one
+    account cannot reach another's data — the "authorization" line the spec's one seam is
+    supposed to carry, and which cannot be exercised with a single shared-cookie client.
+    """
+    app = create_app(pool=clean_database, ports=ports, config=config)
+    with TestClient(app, base_url="https://testserver") as client:
+        yield client
+
+
+@pytest.fixture
 def drain(clean_database: ConnectionPool, ports: Ports, config):
     runner = JobRunner(pool=clean_database, ports=ports, config=config)
     return runner.drain

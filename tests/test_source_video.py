@@ -209,3 +209,317 @@ class TestAbandonedUpload:
         assert upload_id not in blob_store.multipart_uploads
         # The row survives so slice 21's sweep can find it via reference_id/created_at.
         assert client.get(f"/source-videos/{created['id']}").status_code == 200
+
+
+class TestSourceVideoAuthorization:
+    """Untested before this pass: the spec's one seam explicitly must prove "no account
+    reaches another's Source Video", and nothing in the KAN-89 suite exercised it — every
+    other test drives a single signed-in `client`, which cannot even construct the
+    cross-account case. `second_client` (tests/conftest.py) is a second, independently
+    cookied TestClient against the same app/DB/ports, added for exactly this."""
+
+    def test_no_account_reaches_another_accounts_source_video(
+        self, client, second_client, sign_in_as, make_account, sign_in_token
+    ):
+        sign_in_as("owner@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = created["id"]
+
+        make_account("intruder@example.com")
+        token = sign_in_token("intruder@example.com")
+        assert second_client.post("/auth/session", json={"token": token}).status_code == 200
+
+        assert second_client.get(f"/source-videos/{source_video_id}").status_code == 404
+        assert second_client.get(f"/source-videos/{source_video_id}/upload").status_code == 404
+        assert (
+            second_client.post(f"/source-videos/{source_video_id}/complete").status_code == 404
+        )
+
+
+class TestUploadResumeEdgeCases:
+    """AC3's own test proves resume presigns only the missing tail of a contiguous run.
+    These probe the shapes that trip up a naive "presign everything after the highest
+    completed part number" implementation, and the boundaries either side of that one case.
+    """
+
+    def test_resume_with_zero_parts_completed_presigns_every_part(
+        self, client, sign_in_as, config
+    ):
+        sign_in_as("creator@example.com")
+        part_size = config.public["source_video"]["part_size_bytes"]
+        created = client.post(
+            "/source-videos", json=_upload_request(declared_bytes=part_size * 2 + 1000)
+        ).json()
+
+        resumed = client.get(f"/source-videos/{created['id']}/upload").json()
+
+        assert resumed["completed_parts"] == []
+        assert [p["part_number"] for p in resumed["upload"]["parts"]] == [1, 2, 3]
+
+    def test_resume_with_every_part_already_completed_presigns_nothing(
+        self, client, sign_in_as, blob_store, config
+    ):
+        sign_in_as("creator@example.com")
+        part_size = config.public["source_video"]["part_size_bytes"]
+        created = client.post(
+            "/source-videos", json=_upload_request(declared_bytes=part_size * 2 + 1000)
+        ).json()
+        upload_id = created["upload"]["upload_id"]
+        blob_store.mark_parts_uploaded(upload_id, [1, 2, 3])
+
+        resumed = client.get(f"/source-videos/{created['id']}/upload").json()
+
+        assert resumed["completed_parts"] == [1, 2, 3]
+        assert resumed["upload"]["parts"] == []
+
+    def test_resume_with_a_gap_in_completed_parts_asks_only_for_the_missing_one(
+        self, client, sign_in_as, blob_store, config
+    ):
+        """Parts land in whatever order the browser's concurrent PUTs finish in — mark 3
+        before 1 to prove the gap is found by set membership, not by "> the highest so
+        far"."""
+        sign_in_as("creator@example.com")
+        part_size = config.public["source_video"]["part_size_bytes"]
+        created = client.post(
+            "/source-videos", json=_upload_request(declared_bytes=part_size * 2 + 1000)
+        ).json()
+        upload_id = created["upload"]["upload_id"]
+        blob_store.mark_parts_uploaded(upload_id, [3, 1])
+
+        resumed = client.get(f"/source-videos/{created['id']}/upload").json()
+
+        assert resumed["completed_parts"] == [1, 3]
+        assert [p["part_number"] for p in resumed["upload"]["parts"]] == [2]
+
+    def test_resume_after_the_upload_already_completed_does_not_error(
+        self, client, sign_in_as, blob_store, drain, media
+    ):
+        """Documents current behaviour only. Real S3 raises NoSuchUpload from ListParts once
+        an upload has been finalized with CompleteMultipartUpload; FakeBlobStore does not
+        model that (list_parts just reads the dict complete_multipart_upload last wrote), so
+        a 200 here proves the route survives a late resume request against the fake — it
+        does NOT prove parity with real S3's post-completion behaviour. See the test report.
+        """
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = created["id"]
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
+        client.post(f"/source-videos/{source_video_id}/complete")
+        drain()
+        assert client.get(f"/source-videos/{source_video_id}").json()["stage"] == "ready"
+
+        resumed = client.get(f"/source-videos/{source_video_id}/upload")
+
+        assert resumed.status_code == 200
+        assert resumed.json()["upload"]["parts"] == []
+
+
+class TestSourceVideoLimitBoundaries:
+    """AC4's own tests prove `max_bytes + 1` is refused and that the word "5 GB" appears
+    somewhere in the message. Neither proves the message is actually sourced from config
+    (a hardcoded "5 GB" string would pass that assertion too), and neither proves the limit
+    itself is inclusive at the boundary rather than off by one."""
+
+    def test_a_source_exactly_at_the_byte_limit_is_accepted(self, client, sign_in_as, config):
+        sign_in_as("creator@example.com")
+        max_bytes = config.setting("source_video", "max_bytes")
+
+        response = client.post(
+            "/source-videos", json=_upload_request(declared_bytes=max_bytes)
+        )
+
+        assert response.status_code == 201
+
+    def test_the_over_byte_limit_message_is_exactly_the_configured_copy(
+        self, client, sign_in_as, config
+    ):
+        sign_in_as("creator@example.com")
+        max_bytes = config.setting("source_video", "max_bytes")
+
+        response = client.post(
+            "/source-videos", json=_upload_request(declared_bytes=max_bytes + 1)
+        )
+
+        max_gb = max_bytes / (1024**3)
+        expected = config.public["copy"]["source_video"]["too_large"].format(max_gb=f"{max_gb:g}")
+        assert response.json()["detail"] == expected
+
+    def test_a_source_exactly_at_the_duration_limit_reaches_ready(
+        self, client, sign_in_as, blob_store, drain, media, config
+    ):
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = created["id"]
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
+        client.post(f"/source-videos/{source_video_id}/complete")
+
+        max_seconds = config.setting("source_video", "max_duration_seconds")
+        media.probed_duration_seconds = float(max_seconds)
+        drain()
+
+        read = client.get(f"/source-videos/{source_video_id}").json()
+        assert read["stage"] == "ready"
+
+    def test_the_over_duration_limit_message_is_exactly_the_configured_copy(
+        self, client, sign_in_as, blob_store, drain, media, config
+    ):
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = created["id"]
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
+        client.post(f"/source-videos/{source_video_id}/complete")
+
+        max_seconds = config.setting("source_video", "max_duration_seconds")
+        media.probed_duration_seconds = max_seconds + 1
+        drain()
+
+        max_hours = max_seconds / 3600
+        expected = config.public["copy"]["source_video"]["too_long"].format(
+            max_hours=f"{max_hours:g}"
+        )
+        read = client.get(f"/source-videos/{source_video_id}").json()
+        assert read["message"] == expected
+
+
+class TestStageConfigCompleteness:
+    """AC6: a stage key `stage_for` can return but `[public.stages]` has no copy for would
+    render blank in the UI. The API-driven tests happen to hit `receiving`, `received`,
+    `ready` and `receive_failed`, which is every reachable value today — but that is an
+    accident of which paths those tests walk, not something enforced. This enumerates the
+    function's actual domain (every latest-Job status, with and without a failure reason,
+    with and without a recorded duration) and checks it against config directly, so a new
+    stage_for branch with no matching config entry fails here even before a route test
+    happens to reach it."""
+
+    def test_every_stage_stage_for_can_return_has_configured_copy(self, config):
+        from vidrezo.domain.jobs import JobStatus
+        from vidrezo.domain.source_video import LatestJob, stage_for
+
+        job_statuses = [None, *list(JobStatus)]
+        reachable = {
+            stage_for(
+                latest_job=None if status is None else LatestJob(status=status),
+                duration_seconds=duration,
+                receive_failed_reason=reason,
+            )
+            for status in job_statuses
+            for duration in (None, 10.0)
+            for reason in (None, "too long")
+        }
+
+        assert reachable <= set(config.public["stages"])
+        # And the reverse — nothing above collapses this to a single trivial key.
+        assert reachable == {"receiving", "received", "ready", "receive_failed"}
+
+
+class TestImportHandlerFailure:
+    def test_a_probe_crash_still_reaches_a_terminal_state_and_marks_receive_failed(
+        self, client, sign_in_as, blob_store, drain, queue, media, monkeypatch
+    ):
+        """TestIncompleteUpload already proves this for the one exception the handler raises
+        itself (UploadIncomplete). This proves the runner's terminal-transition guarantee
+        holds for an arbitrary, unplanned failure inside the same handler too — e.g. ffprobe
+        crashing in the real FfmpegMedia adapter — not just the one path the implementer
+        anticipated."""
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = created["id"]
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
+        client.post(f"/source-videos/{source_video_id}/complete")
+
+        def broken_probe(key):
+            raise RuntimeError("ffprobe crashed")
+
+        monkeypatch.setattr(media, "probe", broken_probe)
+
+        drain()
+
+        assert queue.dead_lettered != []
+        read = client.get(f"/source-videos/{source_video_id}").json()
+        assert read["stage"] == "receive_failed"
+        # The handler never reached record_probe_result, so this is proved by the Job's own
+        # terminal status via stage_for, not by a receive_failed_reason column write.
+        assert read["duration_seconds"] is None
+
+
+class TestImportJobRedelivery:
+    def test_a_second_delivery_of_the_same_import_job_does_not_reprobe(
+        self, client, sign_in_as, blob_store, queue, drain, media
+    ):
+        """SQS is at-least-once: the identical Job message can be handed back a second time
+        (e.g. a visibility-timeout race before the first attempt's ack lands). `claim()`'s
+        `WHERE status = 'queued'` is what is supposed to make that safe. This drives that
+        directly: re-enqueue the exact same job_id after it has already succeeded, change
+        what the probe would now return, and confirm the second delivery is a no-op rather
+        than silently re-probing and overwriting an already-correct duration."""
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = created["id"]
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
+        client.post(f"/source-videos/{source_video_id}/complete")
+        redelivered_body = dict(queue.bodies(kind="import")[0])
+
+        media.probed_duration_seconds = 30.0
+        drain()
+        assert client.get(f"/source-videos/{source_video_id}").json()["duration_seconds"] == 30.0
+
+        media.probed_duration_seconds = 999.0
+        queue.enqueue(redelivered_body)
+        drain()
+
+        read = client.get(f"/source-videos/{source_video_id}").json()
+        assert read["stage"] == "ready"
+        assert read["duration_seconds"] == 30.0  # unchanged: claim() rejected the re-run
+
+
+class TestDuplicateCompleteRequest:
+    """Not an acceptance criterion by name, but a real gap the objective asked for: what
+    happens if the *client* — not SQS — is the one that duplicates a completed Job, by
+    calling POST .../complete twice (a slow-but-successful first response, say)? Unlike a
+    redelivered Job (TestImportJobRedelivery), this makes two distinct Job rows, both
+    legitimately 'queued', both of which run.
+
+    FakeBlobStore's complete_multipart_upload is plain dict reassignment, so a second call
+    against the same upload_id silently "succeeds" again. Real S3 does not: a second
+    CompleteMultipartUpload against an upload that no longer exists raises NoSuchUpload.
+    This test forces that real failure mode via monkeypatch to show the actual consequence
+    on this codebase today: the second (later-queued) Job fails, and because
+    `latest_job_for` just takes the newest Job row with no notion of "this duplicates
+    already-completed work", the Source Video's derived stage regresses from ready back to
+    receive_failed — even though duration_seconds is already correctly recorded and nothing
+    is actually wrong with the video. This is a genuine defect, not a proof of safety; see
+    the test report.
+    """
+
+    def test_a_second_complete_request_can_regress_a_ready_video_to_receive_failed(
+        self, client, sign_in_as, blob_store, queue, drain, media, clock, monkeypatch
+    ):
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = created["id"]
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
+
+        assert client.post(f"/source-videos/{source_video_id}/complete").status_code == 202
+        clock.advance(1)  # so the second Job is unambiguously the "latest" one
+        assert client.post(f"/source-videos/{source_video_id}/complete").status_code == 202
+
+        real_complete = blob_store.complete_multipart_upload
+        calls = {"n": 0}
+
+        def complete_once_then_raise_like_real_s3(key, upload_id, parts):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise RuntimeError("NoSuchUpload: the multipart upload was already completed")
+            return real_complete(key, upload_id, parts)
+
+        monkeypatch.setattr(
+            blob_store, "complete_multipart_upload", complete_once_then_raise_like_real_s3
+        )
+        media.probed_duration_seconds = 55.0
+
+        drain()
+
+        assert queue.dead_lettered != []  # the duplicate Job failed, as real S3 would make it
+        read = client.get(f"/source-videos/{source_video_id}").json()
+        assert read["duration_seconds"] == 55.0  # the correct probe result is still there
+        assert read["stage"] == "receive_failed"  # but the derived stage says otherwise
