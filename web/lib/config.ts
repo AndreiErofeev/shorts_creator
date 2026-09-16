@@ -16,9 +16,18 @@ export type RedeemCopy = {
   success: string;
 };
 
+export type SourceVideoCopy = {
+  rights_attestation_label: string;
+  submit: string;
+  too_large: string;
+  too_long: string;
+  upload_failed: string;
+};
+
 export type AppConfig = {
   stages: Record<string, string>;
-  copy: { sign_in: SignInCopy; redeem: RedeemCopy };
+  copy: { sign_in: SignInCopy; redeem: RedeemCopy; source_video: SourceVideoCopy };
+  source_video: { part_size_bytes: number };
 };
 
 const apiOrigin = process.env.VIDREZO_API_ORIGIN ?? "http://localhost:8000";
