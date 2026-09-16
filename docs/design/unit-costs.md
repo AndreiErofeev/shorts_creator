@@ -2,11 +2,11 @@
 
 Built 2026-09-14 on the decisions in ADR-0002 (AWS-native, `eu-central-1`, one on-demand Fargate task per Job) and ADR-0003 (DeepInfra `whisper-large-v3`, DeepSeek V4 Flash, guard chain). Prices are list, on-demand, `eu-central-1`. **Not a pricing decision** — pricing is an iteration-2 spike under KAN-6. This is COGS, for the go/no-go and for the admin cost-per-job view.
 
-**Headline: $0.095 per source hour** (band **$0.078–$0.130**) at 10 Clips/hour with free tiers applied — **$0.0016 per Credit**, **$0.0095 per Clip** fully loaded, **$0.004** marginal. Fixed idle is $38.31/month, so below ~500 source-hours/month the fixed line, not the variable one, is the bill.
+**Headline: $0.107 per source hour** (band **$0.086–$0.156**) at 10 Clips/hour with free tiers applied — **$0.0018 per Credit**, **$0.0107 per Clip** fully loaded, **$0.004** marginal. Fixed idle is $38.31/month, so below ~500 source-hours/month the fixed line, not the variable one, is the bill.
 
-**Rebased 2026-09-16 (**KAN-23**):** granted-account retention moved from 1 day / 7 days to **7 days / 7 days**, so a Source Video outlives every Clip made from it. That is **+$0.0083 per source hour (+9.6%)** over the old headline of $0.0866, all of it S3 source storage, which rises from 1.6% of the bill to 10.2%. Every table below is at the new default.
+**Rebased twice on 2026-09-16.** KAN-23 moved granted-account retention from 1 day / 7 days to **7 days / 7 days** so a Source Video outlives every Clip made from it: **+$0.0083 (+9.6%)** over the old headline of $0.0866, all S3 source storage. KAN-87 then priced the preview mechanism the pack had promised and never costed — a **480p proxy per Source Video** (ADR-0005): **+$0.0119 (+12.6%)**, taking $0.0950 to **$0.1069**. Every table below is at the new default; `preview=False` reproduces the old $0.0950.
 
-Two lines ADR-0002 did not model change the shape: **Fargate per-task startup** (billed from image pull, 1-minute minimum, no image cache between tasks) costs ~$0.0015 × 11 tasks ≈ **17% of the total**, and **worker→ASR egress** (~29 MB/hour out to the internet) is free only under the account-wide 100 GB/month tier. Render tasks (42%), not ASR (28%), are the biggest line, confirming ADR-0002's read that worker compute became the largest uncertain term.
+Two lines ADR-0002 did not model change the shape: **Fargate per-task startup** (billed from image pull, 1-minute minimum, no image cache between tasks) costs ~$0.0015 × 11 tasks ≈ **14% of the total**, and **worker→ASR egress** (~29 MB/hour out to the internet) is free only under the account-wide 100 GB/month tier. Render tasks (38%), not ASR (25%), are the biggest line, confirming ADR-0002's read that worker compute became the largest uncertain term.
 
 ## 1. Rates
 
@@ -33,6 +33,9 @@ Two lines ADR-0002 did not model change the shape: **Fargate per-task startup** 
 | Clips per source hour | **10** (ADR-0003 default Candidate count), swept 0–30 | default, user-configurable |
 | Clip length / size | 75 s, 30 MB (~3.2 Mbps at 1080×1920) | mid of the 30–180 s standard preset; size estimated |
 | Audio sent to ASR | 16 kHz mono 64 kbps mp3 = 28.8 MB/source hour | KAN-38 harness format |
+| Preview proxy size | 854×480 H.264/AAC ≈ 0.8 Mbps = **0.36 GB/source hour** | ADR-0005; size estimated |
+| Preview proxy encode | net **3 / 5 / 12 min** added to the Analysis task | **estimated**, and net of overlap — see below |
+| Preview proxy streamed | 0.073 GB/source hour (10 Candidates × 75 s at 480p) | assumes each Candidate is played once, start to end |
 | Render CPU | 75 CPU-s per minute of output Clip | **estimated, largely unbenchmarked** (`worker-video-components.md`); only the face-detection term rests on a measurement, and on other hardware |
 | Task startup (image pull + boot) | 30 s / 45 s / 90 s (low/mid/high) | **estimated** — a Python + ffmpeg + OpenCV + MediaPipe image is GB-scale and is pulled per task |
 | Analysis wall clock | 3.5 / 5.5 / 11 min | **estimated**; includes time blocked on the ASR and LLM APIs, which Fargate bills |
@@ -40,7 +43,9 @@ Two lines ADR-0002 did not model change the shape: **Fargate per-task startup** 
 | Import wall clock | 1.5 / 2.5 / 4 min | **estimated**; direct egress, no proxy (KAN-37) |
 | Retention | granted-credit default: Source Video **7 days**, Clips 7 days | KAN-14, rebased by KAN-23 |
 
-**The estimate stack is the model's weak point.** Every wall-clock figure above is reasoned, not measured, and the whole compute line — 56% of the total — rests on them. The first real end-to-end run must recheck them; ADR-0002 already carries that as a consequence.
+**The preview-proxy minutes are net, not gross.** The Analysis task's 3.5 / 5.5 / 11 min is mostly spent *blocked* on the DeepInfra and OpenRouter APIs with both vCPUs idle, and Fargate bills that wall clock either way. Encoding the proxy in that window costs only the part that does not fit inside it: gross ~8 / 12 / 20 min becomes net **3 / 5 / 12**. The high band assumes the overlap largely fails — a single-threaded encode contending with the rest of the task — which is why the band spread widens more than the mid case moves.
+
+**The estimate stack is the model's weak point.** Every wall-clock figure above is reasoned, not measured, and the whole compute line — 57% of the total, now including the proxy — rests on them. The first real end-to-end run must recheck them; ADR-0002 already carries that as a consequence.
 
 ## 3. Per source hour, line by line
 
@@ -48,24 +53,29 @@ Base case: 10 Clips, mid band, granted retention, one Fargate task per Render, b
 
 | Line | Cost | Share | Note |
 |---|---|---|---|
-| Render tasks (10 × 2.0 min) | $0.0402 | 42.4% | of which ~$0.0148 is task startup |
-| ASR | $0.0270 | 28.4% | DeepInfra, measured |
-| Analysis task (5.5 min) | $0.0109 | 11.4% | mostly blocked on ASR/LLM APIs |
-| S3 — Source Video, 7 days | $0.0097 | 10.2% | was $0.0014 at 1 day |
-| LLM | $0.0050 | 5.3% | estimate |
-| S3 — Clips, 7 days | $0.0017 | 1.8% | |
-| S3 requests | $0.0004 | 0.5% | |
+| Render tasks (10 × 2.0 min) | $0.0402 | 37.6% | of which ~$0.0148 is task startup |
+| ASR | $0.0270 | 25.3% | DeepInfra, measured |
+| Analysis task (5.5 min) | $0.0109 | 10.2% | mostly blocked on ASR/LLM APIs |
+| Preview proxy (net 5 min) | $0.0099 | 9.2% | ADR-0005; net of the overlap above |
+| S3 — Source Video, 7 days | $0.0097 | 9.1% | was $0.0014 at 1 day |
+| LLM | $0.0050 | 4.7% | estimate |
+| S3 — proxy, 7 days | $0.0021 | 1.9% | dies with its Source Video |
+| S3 — Clips, 7 days | $0.0017 | 1.6% | |
+| S3 requests | $0.0004 | 0.4% | |
 | Egress to ASR (28.8 MB) | $0.0000 | — | $0.0026 once past 100 GB/mo |
 | CloudFront, 10 Clip downloads | $0.0000 | — | $0.0249 once past 1 TB/mo |
-| **Total** | **$0.0950** | | **$0.1224** with both egress lines paid |
+| CloudFront, preview playback | $0.0000 | — | $0.0062 once past 1 TB/mo — **$0.0301 if the 1080p original were streamed instead** |
+| **Total** | **$0.1069** | | **$0.1406** with every egress line paid |
 
 | Band | Total | Driver |
 |---|---|---|
-| Low | $0.0777 | 30 s starts, encode parallelises across both vCPUs |
-| Mid | **$0.0950** | |
-| High | $0.1301 | 90 s starts, encode effectively single-threaded |
+| Low | $0.0857 | 30 s starts, encode parallelises across both vCPUs, proxy hides in the API wait |
+| Mid | **$0.1069** | |
+| High | $0.1559 | 90 s starts, encode effectively single-threaded, proxy overlap fails |
 
-Per Credit (one source minute): **$0.00158**. ADR-0002's $0.06–$0.10 band sits under this one; the difference is startup, public-IPv4 and the rebased source retention, none of which it carried.
+Per Credit (one source minute): **$0.00178**. ADR-0002's $0.06–$0.10 band sits under this one; the difference is startup, public-IPv4, the rebased source retention and the preview proxy, none of which it carried.
+
+**Past the CloudFront free tier the proxy partly pays for itself.** Streaming 750 s of review at 480p costs $0.0062 per source hour against $0.0301 for the same review against the 1080p original — so at scale the mechanism recovers $0.024 of the $0.0119 it adds. Inside the free tier, which is the whole tester phase, it is a pure add.
 
 ## 4. Per Clip
 
@@ -73,10 +83,10 @@ Per Credit (one source minute): **$0.00158**. ADR-0002's $0.06–$0.10 band sits
 |---|---|---|
 | Marginal cost, one more 75 s Clip (mid) | **$0.0042** | $0.0027 |
 | — low / high band | $0.0029 / $0.0066 | $0.0019 / $0.0037 |
-| Fully loaded (source hour ÷ 10) | **$0.0095** | $0.0082 |
+| Fully loaded (source hour ÷ 10) | **$0.0107** | $0.0094 |
 | Add if past the CloudFront free tier | +$0.0025 | +$0.0025 |
 
-A Clip is ~5% of a source hour's cost. Clip count is therefore a quality lever, not a cost lever, until ~30 Clips/hour.
+A Clip is ~4% of a source hour's cost. Clip count is therefore a quality lever, not a cost lever, until ~30 Clips/hour.
 
 ## 5. Sensitivity — Clips per source hour
 
@@ -84,12 +94,14 @@ Mid band, free tiers applied. "Analysis only" (n=0) is what a source costs if th
 
 | Clips/hour | One task per Render | All Renders in one task | Saving |
 |---|---|---|---|
-| 0 (Analysis only) | $0.0528 | — | — |
-| 5 | $0.0739 | $0.0680 | $0.0059 (8%) |
-| **10 (default)** | **$0.0950** | $0.0816 | $0.0133 (14%) |
-| 15 | $0.1160 | $0.0953 | $0.0207 (18%) |
-| 20 | $0.1371 | $0.1089 | $0.0282 (21%) |
-| 30 | **$0.1792** | $0.1363 | $0.0430 (24%) |
+| 0 (Analysis only) | $0.0647 | — | — |
+| 5 | $0.0858 | $0.0799 | $0.0059 (7%) |
+| **10 (default)** | **$0.1069** | $0.0936 | $0.0133 (12%) |
+| 15 | $0.1280 | $0.1072 | $0.0208 (16%) |
+| 20 | $0.1490 | $0.1209 | $0.0281 (19%) |
+| 30 | **$0.1912** | $0.1482 | $0.0430 (22%) |
+
+"Analysis only" now carries the proxy: a user who keeps nothing still pays for a preview they used to decide that.
 
 **Batching Renders is the single cheapest lever in the model** — it deletes N−1 image pulls and N−1 one-minute minimums. It costs the per-Clip failure isolation and the incremental "first Clip ready" UX that one-task-per-Render gives, so it is a real trade, not free. Not ADR-0002's decision to revisit here; recorded as a lever worth ~15–25%.
 
@@ -97,19 +109,19 @@ Mid band, free tiers applied. "Analysis only" (n=0) is what a source costs if th
 
 Fixed $38.31 + variable, assuming half of sources arrive by URL import (adds ~$0.0025/hour of importer task) and 10 Clips/hour.
 
-| Source-hours/month | Monthly | All-in per source hour | Clip egress |
+| Source-hours/month | Monthly | All-in per source hour | CloudFront egress |
 |---|---|---|---|
-| 10 | $39.28 | $3.93 | 3 GB |
-| 100 | $48.05 | $0.481 | 29 GB |
-| 500 | $87.02 | $0.174 | 146 GB |
-| 1,000 | $135.73 | $0.136 | 293 GB |
-| 2,500 | $281.87 | $0.113 | 732 GB |
-| 5,000 | $566.87 | $0.113 | 1,465 GB |
-| 10,000 | $1,191.46 | $0.119 | 2,930 GB |
+| 10 | $39.40 | $3.94 | 4 GB |
+| 100 | $49.25 | $0.493 | 37 GB |
+| 500 | $92.99 | $0.186 | 183 GB |
+| 1,000 | $147.67 | $0.148 | 366 GB |
+| 2,500 | $311.72 | $0.125 | 915 GB |
+| 5,000 | $657.58 | $0.132 | 1,830 GB |
+| 10,000 | $1,372.89 | $0.137 | 3,660 GB |
 
-**Two free-tier cliffs land almost together**, at 10 Clips/hour: CloudFront at **~3,495** source-hours/month, data-transfer-out at **~3,472**. Past them the all-in cost per hour turns back upward. Both scale with Clips/hour — at 20 Clips/hour the CloudFront cliff halves to ~1,750 hours.
+**The CloudFront cliff moved in**, because preview playback now shares that line with Clip downloads: **~2,798** source-hours/month at 10 Clips/hour, against ~3,495 before; data-transfer-out is untouched at **~3,472**. Past them the all-in cost per hour turns back upward. The CloudFront cliff scales with Clips/hour — at 20 Clips/hour it falls to ~1,554 hours.
 
-Fixed cost dominates below ~500 hours/month, which is the whole tester phase. The tester phase is a **fixed-cost problem, not a unit-cost one**: 100 source-hours/month costs $48, of which $38 is the idle stack.
+Fixed cost dominates below ~500 hours/month, which is the whole tester phase. The tester phase is a **fixed-cost problem, not a unit-cost one**: 100 source-hours/month costs $49, of which $38 is the idle stack.
 
 Not modelled above: App Runner leaves memory-only idle billing once real traffic arrives (up to $66/month at 1 vCPU/2 GB continuously active), and RDS will outgrow `t4g.micro` somewhere past this range.
 
@@ -117,21 +129,21 @@ Not modelled above: App Runner leaves memory-only idle billing once real traffic
 
 | ASR (ADR-0003 order) | Per source hour | ASR share |
 |---|---|---|
-| **DeepInfra `whisper-large-v3`** | **$0.0950** | 28% |
-| Groq `whisper-large-v3` (escape hatch; buys a real Art. 28 DPA chain) | $0.1790 | 62% |
-| Deepgram Nova-3 (second fallback) | $0.3260 | 78% |
+| **DeepInfra `whisper-large-v3`** | **$0.1069** | 25% |
+| Groq `whisper-large-v3` (escape hatch; buys a real Art. 28 DPA chain) | $0.1909 | 58% |
+| Deepgram Nova-3 (second fallback) | $0.3379 | 76% |
 
-Falling back to Groq costs **1.9×** the unit cost; Deepgram 3.4×. KAN-46 resolved 2026-09-16 and **this line no longer hangs on it**: DeepInfra's ToS §7(b) gives contractual non-training plus default Zero Data Retention, so DeepInfra stands and **$0.0950** holds. Groq now buys only the GDPR processor chain (auto-binding DPA, EU SCCs, sub-processor notice), which is KAN-81's call, not a cost one. Note the collision if it is ever taken: **$0.1790 is past KAN-78's >$0.17 trip-wire**, so switching to Groq re-opens ADR 0002 and KAN-48 on arrival. KAN-23 found the wire is broken in three further ways and that thirty Clips ($0.1792) trips it too; repairing it is KAN-83.
+Falling back to Groq costs **1.8×** the unit cost; Deepgram 3.2×. KAN-46 resolved 2026-09-16 and **this line no longer hangs on it**: DeepInfra's ToS §7(b) gives contractual non-training plus default Zero Data Retention, so DeepInfra stands and **$0.1069** holds. Groq now buys only the GDPR processor chain (auto-binding DPA, EU SCCs, sub-processor notice), which is KAN-81's call, not a cost one. Note the collision if it is ever taken: **$0.1909 is past KAN-78's >$0.17 trip-wire**, so switching to Groq re-opens ADR 0002 and KAN-48 on arrival. KAN-23 found the wire is broken in three further ways and that thirty Clips ($0.1912) trips it too — and KAN-87's proxy pushed the high band to **$0.1559**, close enough that a bad estimate alone could trip it; repairing it is KAN-83.
 
 | Retention (Source Video / Clips) | Storage | Total |
 |---|---|---|
-| 1 day / 7 days (the old granted default) | $0.0031 | $0.0866 |
-| **7 days / 7 days** (granted accounts, KAN-23) | $0.0114 | **$0.0950** |
-| 1 day / 30 days | $0.0086 | $0.0921 |
-| 7 days / 30 days | $0.0169 | $0.1005 |
-| 30 days / 30 days | $0.0488 | $0.1324 |
+| 1 day / 7 days (the old granted default) | $0.0034 | $0.0968 |
+| **7 days / 7 days** (granted accounts, KAN-23) | $0.0135 | **$0.1069** |
+| 1 day / 30 days | $0.0089 | $0.1023 |
+| 7 days / 30 days | $0.0190 | $0.1124 |
+| 30 days / 30 days | $0.0576 | $0.1511 |
 
-Retention is cheap: the most generous policy here adds $0.046/hour, under half the base cost. **Retention should be set by user value and legal exposure, not by this model.** The interaction this section used to flag — a Source Video expiring in 1 day means a Clip cannot be re-rendered after day 1, which the free-re-render rule implicitly promises — was taken up by KAN-23 and **fixed at the source**: the granted default now holds the Source Video as long as the Clip, so re-render and every "adjust" control work for a Clip's whole life.
+Storage now covers the proxy as well as the source and the Clips; the proxy shares the Source Video's clock, so retention scales all three together. Retention is still cheap: the most generous policy here adds $0.044/hour, under half the base cost. **Retention should be set by user value and legal exposure, not by this model.** The interaction this section used to flag — a Source Video expiring in 1 day means a Clip cannot be re-rendered after day 1, which the free-re-render rule implicitly promises — was taken up by KAN-23 and **fixed at the source**: the granted default now holds the Source Video as long as the Clip, so re-render and every "adjust" control work for a Clip's whole life.
 
 ## 8. Free-of-Credit work, and failures
 
@@ -139,13 +151,13 @@ Credits are charged once per Analysis (ADR-0001). Everything else rides on that 
 
 | Free work | Cost each | Worst case per charged hour |
 |---|---|---|
-| Segmentation Re-run (cached transcript, no ASR) | $0.0098 | **$0.0295** if all three allowed re-runs are used — 31% on top of the base |
+| Segmentation Re-run (cached transcript, no ASR) | $0.0098 | **$0.0295** if all three allowed re-runs are used — 28% on top of the base. **Unchanged by ADR-0005:** a Re-run reuses the existing proxy, because the proxy covers the whole Source Video rather than a Candidate range |
 | Re-render of a kept Candidate | $0.0040 | **now bounded per Candidate** (KAN-23, config); 10 re-renders ≈ +$0.040 |
 | Import Job | $0.0049 | free and uncapped except by the per-account GB cap |
 
 | Failure | Effect on the charged hour |
 |---|---|
-| Analysis failure (Refund written, $0.0528 already spent) | +2.9% at 5% failure, +6.2% at 10%, +13.9% at 20% |
+| Analysis failure (Refund written, $0.0647 already spent — the proxy is encoded before the Candidate count is known) | +3.2% at 5% failure, +6.7% at 10%, +15.1% at 20% |
 | Import failure (never charged, task time wasted) | +$0.0005 to $0.0049 per imported hour at 10–50% failure |
 
 **Import failure rate is the model's largest unmeasured quantity and it barely matters in dollars** — an unproxied import is ~$0.005, so even a 50% failure rate costs half a cent. It matters as a UX and conversion risk (KAN-41 would measure it), not as COGS. The bounded re-run allowance is the larger COGS exposure.
@@ -155,10 +167,11 @@ Credits are charged once per Analysis (ADR-0001). Everything else rides on that 
 | Event | Effect |
 |---|---|
 | **Stage-2 proxy turned on** (KAN-43) | Static/ISP ~$0.03/GB: **+$0.05**/imported hour (≈ doubles it). Webshare rotating residential $1.40–3.50/GB: **+$2.38 to $5.95**/imported hour — **27× to 69× the entire MVP unit cost**. The ~60× vendor spread means stage-2 modelling must not assume either end. |
-| Render CPU budget wrong by 2× | ±$0.030/hour (±35%) — the single largest modelling risk |
+| Render CPU budget wrong by 2× | ±$0.030/hour (±28%) — the single largest modelling risk |
+| **Preview-proxy overlap does not materialise** | The net 5 min becomes the gross 12: **+$0.0139/hour (+13%)**. Cheapest thing to disprove — one timed Analysis with and without the proxy |
 | Task startup 90 s not 45 s | +$0.016/hour at 10 Clips (+19%) |
 | ASR vendor change | Up to +$0.231/hour (§7) |
-| Volume past ~3,500 hours/month | Both egress lines start billing; +$0.027/hour at 10 Clips |
+| Volume past ~2,800 hours/month | CloudFront starts billing (preview playback pulled this in from ~3,500); +$0.031/hour at 10 Clips once data-transfer-out follows at ~3,472 |
 | Sources longer than 60 min | Chunking (ADR-0003) doubles LLM calls per hour, not ASR bytes — second-order |
 
 ## 10. Not modelled

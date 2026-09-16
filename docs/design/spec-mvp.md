@@ -2,7 +2,7 @@
 
 **Ticket:** KAN-85 · **Date:** 2026-09-16 · **Status:** the build spec the PRD deferred until the map closed. Whole MVP, one document, to be broken into tickets.
 
-**Inputs, not restated here:** `CONTEXT.md` (vocabulary, used exactly), `prd.md`, ADR 0001–0004, `unit-costs.md`, `red-team.md` (F1–F45). This adds only modules, ports, contracts, schema, invariants, and where the tests bite.
+**Inputs, not restated here:** `CONTEXT.md` (vocabulary, used exactly), `prd.md`, ADR 0001–0005, `unit-costs.md`, `red-team.md` (F1–F45). This adds only modules, ports, contracts, schema, invariants, and where the tests bite.
 
 ---
 
@@ -159,7 +159,7 @@ One Python repository plus a Next.js frontend. **The API is FastAPI** (App Runne
 | Module | Holds | I/O |
 |---|---|---|
 | `domain` | Credit Ledger arithmetic, retention clocks, tier derivation, the Candidate-count offer table, the guard chain, Source Video / Candidate / Job state machines | **none** |
-| `engine` | Analysis orchestration (transcribe → segment → guards → persist) and Render orchestration (cut → crop → caption → hook layer → SRT) | ports only |
+| `engine` | Analysis orchestration (transcribe → segment → guards → persist, with the preview proxy encoded alongside) and Render orchestration (cut → crop → caption → hook layer → SRT) | ports only |
 | `ports` | the eight Protocols below, one adapter per vendor | all of it |
 | `jobs` | `JobRunner` — dequeue, dispatch, attempt records, visibility extension, terminal transition | queue + DB |
 | `api` | HTTP contracts, auth, authorization, enqueue | DB, S3, SQS only |
@@ -174,7 +174,7 @@ One Python repository plus a Next.js frontend. **The API is FastAPI** (App Runne
 |---|---|---|
 | `Transcription` | audio + language hint → word-timestamped transcript | DeepInfra `whisper-large-v3`, per-request OpenAI-shaped endpoint. **Never the Batch/bulk API** (longer on-disk storage, outside the ToS Zero Data Retention commitment). Fallbacks: Groq, then Deepgram |
 | `Segmentation` | transcript window + params → raw candidate proposals, optional critic pass | DeepSeek V4 Flash via OpenRouter; critic **off** by default; reasoning tokens pinned per model |
-| `Media` | probe · extract audio · detect scenes · detect faces · cut, crop, burn captions and hook layer · write SRT | ffmpeg + libass, PySceneDetect AdaptiveDetector, MediaPipe BlazeFace |
+| `Media` | probe · extract audio · **emit preview proxy** · detect scenes · detect faces · cut, crop, burn captions and hook layer · write SRT | ffmpeg + libass, PySceneDetect AdaptiveDetector, MediaPipe BlazeFace |
 | `SourceFetch` | platform URL → media file + metadata | yt-dlp, direct egress, no proxy; proxy endpoint present as **unwired config** so stage 2 needs no rebuild |
 | `BlobStore` | put · get · presign multipart · signed download URL · delete | S3 + CloudFront signed URLs |
 | `JobQueue` | enqueue · receive · extend visibility · ack · dead-letter | SQS Standard + DLQ |
@@ -189,7 +189,7 @@ Resource-level; shapes, not routes-as-files.
 
 **Admin.** List and read users · list Jobs with per-attempt vendor cost · retry a Job · refund an Analysis (idempotent) · write an Adjustment or Credit Grant · create and list Invite Links · set Feature Flags · take down a Source Video or Clip · suspend an account · cost-per-Job view.
 
-`/config` is a first-class contract: the standing UI rule is only true if the frontend reads suggestion count, length presets, tier labels, stage names, limits and copy from the server.
+`/config` is a first-class contract: the standing UI rule is only true if the frontend reads suggestion count, length presets, tier labels, stage names, limits and copy from the server. It also carries the **three Caption Style token sets** (font, size, position, colors, highlight mode), read by both the libass generator and the browser preview overlay so the two cannot drift on parameters (ADR 0005).
 
 ### Schema
 
@@ -199,7 +199,7 @@ Tables and the columns that carry a rule.
 - **feature_flag** — (account_id, name); a **string-keyed set** with exactly one recognized name, `hooks`. Unrecognized names are ignored in both UIs, so rotating the slot is config, not migration.
 - **credit_entry** — append-only: account_id, kind (charge | refund | grant | adjustment), signed amount, actor, reference type and id, note, created_at. Balance is the sum. **No updates, no deletes.**
 - **magic_link_token**, **invite_link**, **invite_redemption** (identity key survives account deletion).
-- **source_video** — state, language, duration_seconds, bytes, origin (upload | platform + url), rights_attested_at, ready_at, expires_at.
+- **source_video** — state, language, duration_seconds, bytes, origin (upload | platform + url), rights_attested_at, ready_at, expires_at, **preview proxy object key** (ADR 0005; nullable — a missing proxy is not a failure).
 - **job** — kind (import | analysis | segmentation_rerun | render | mail), status, attempt number, idempotency key, queue receipt, vendor_cost_cents, timings, error. **One row per attempt**; a Source Video's stage derives from its latest Job.
 - **analysis** — params (lo/hi seconds, requested count, language override), model, prompt version, critic on/off, rerun_count, state.
 - **transcript** — words with start/end, cached against the Analysis so a retry skips paid transcription; carries its own retention date.
@@ -223,6 +223,8 @@ Plus state (proposed | kept | rejected) and full provenance: model, prompt versi
 ### Engine
 
 **Guards, in build order:** word snap with 0.15 s pad · duration clamp with one retry · overlap dedupe · pause snap, free from the gaps between ASR word timestamps · scene-change snap on ±2 s windows around each boundary only (≈13 CPU-s per Analysis, not ≈10 per source minute). **Speaker-turn snap does not ship.**
+
+**Preview (ADR 0005).** The Analysis task emits one **854×480 H.264/AAC `+faststart` proxy** per Source Video, encoded concurrently with the transcription and segmentation calls — wall clock Fargate already bills while blocked on DeepInfra and OpenRouter. Every Candidate plays in place by seeking that one object over HTTP ranges, so there is no codec matrix in the frontend, boundary nudge cannot fall off the end of a cut, and the three free Segmentation Re-runs reuse it. **Caption Style preview is a browser overlay** off the transcript's word timestamps and the `/config` style tokens — not a render. A proxy that fails to encode does not fail the Analysis; the review screen states plainly that preview is unavailable and Keep/Skip still works.
 
 **Chunking.** The threshold is **derived, not the round 60 minutes the ADR wrote**: `vendor_byte_cap ÷ encode_bitrate`, minus margin. At 25 MB and 16 kHz mono 64 kbps mp3 (28.8 MB/source hour) the real cap is 52.1 minutes, so a 55-minute podcast — the modal length of the stated wedge — returns 413 with no chunking path (F8). **Overlap is ≥ the window maximum (300 s), not 60 s** (F9), or a Clip longer than the overlap cannot be found across a seam. Chunks rank globally; seam duplicates fall to the overlap guard.
 
@@ -248,7 +250,7 @@ Free and bounded, both as config: Import · Render · re-renders (per-Candidate 
 Per-account, therefore **not** an S3 lifecycle rule: a scheduled sweep deletes expired objects, with a bucket lifecycle rule at the longest policy as a backstop against leaks.
 
 - Granted accounts: Source Video **7 days after ready**, Clip **7 days after render**. The clock starts at Analysis completion; confirmation does not restart it (F18).
-- **Invariant: a Source Video outlives every Clip made from it** — enforced, not merely configured.
+- **Invariant: a Source Video outlives every Clip made from it** — enforced, not merely configured. The preview proxy shares the Source Video's clock and is swept with it.
 - Transcripts and Candidate quote text carry their own retention date and are swept with the rest (F19); otherwise an erasure request is answered wrongly.
 - Deleting an object invalidates its signed URLs. Expiry skips a Source Video with a running Job.
 
@@ -291,7 +293,7 @@ TESTS ──▶ FastAPI app  ──▶  Postgres
 
 ### What the one seam must prove
 
-Money (charge once under a double submit; exactly one Refund under duplicated queue delivery; balance never negative; an Adjustment below zero refused; a retry charged again and net zero) · guards (nothing crosses a word boundary, every duration inside the window, no two Candidates overlap, seam duplicates removed) · the derived chunk threshold, asserted against the vendor byte cap and the encode bitrate rather than hard-coded (F8) · the overlap-≥-window-maximum rule (F9) · failure semantics (zero Candidates fails and refunds; a critic error or dropped Candidates still succeeds; the CTA withdrawn on the second consecutive zero) · retention (a Source Video outlives every Clip made from it; a running Job blocks expiry; signed URLs die with the object) · flags (gate creation, never viewing; a Clip made under a lost flag still downloads) · authorization (no account reaches another's Source Video, Candidate, Clip or ledger; no creator reaches an admin contract).
+Money (charge once under a double submit; exactly one Refund under duplicated queue delivery; balance never negative; an Adjustment below zero refused; a retry charged again and net zero) · guards (nothing crosses a word boundary, every duration inside the window, no two Candidates overlap, seam duplicates removed) · the derived chunk threshold, asserted against the vendor byte cap and the encode bitrate rather than hard-coded (F8) · the overlap-≥-window-maximum rule (F9) · failure semantics (zero Candidates fails and refunds; a critic error or dropped Candidates still succeeds; the CTA withdrawn on the second consecutive zero) · retention (a Source Video outlives every Clip made from it; a running Job blocks expiry; signed URLs die with the object) · preview (an Analysis whose proxy failed to encode still succeeds, and the Candidates are still keepable) · flags (gate creation, never viewing; a Clip made under a lost flag still downloads) · authorization (no account reaches another's Source Video, Candidate, Clip or ledger; no creator reaches an admin contract).
 
 ### Where faking stops being honest
 
@@ -325,10 +327,11 @@ From this spec: frontend component tests · a per-module test suite · paid-tier
 
 ## Further Notes
 
-**Two decisions are still open and both land inside this build.**
+**One decision remains open inside this build.**
 
-1. **What plays when a Candidate "plays in place"** (KAN-50). On the core screen the only video that exists is the raw upload or a yt-dlp WebM — neither reliably browser-playable nor seekable to a Candidate range. Priced options: fMP4 remux (near-free, falls through on VP9/Opus imports) · a 480p proxy from the Analysis task (+20–25 % per source hour) · render-first-then-review (no new stage, changes the flow). **The largest schedule unknown here; settle it before the review screen is built, not during.**
-2. **Output resolution for the 16:9 → 9:16 crop** (KAN-80). A 1080p source yields a ~608 px wide crop, so the pipeline needs an upscale step or an explicit quality floor. Interacts with the 1080p import cap.
+1. **Output resolution for the 16:9 → 9:16 crop** (KAN-80). A 1080p source yields a ~608 px wide crop, so the pipeline needs an upscale step or an explicit quality floor. Interacts with the 1080p import cap.
+
+**Settled since this spec was written.** What plays when a Candidate "plays in place" — **[ADR 0005](../adr/0005-candidate-preview-proxy.md), KAN-87**: one 854×480 H.264/AAC `+faststart` proxy per Source Video, emitted by the Analysis task in the wall clock it already spends blocked on the ASR and LLM APIs, with Caption Style preview as a browser overlay off the `/config` style tokens rather than media. **+$0.0119 per source hour (+12.6 %), $0.0950 → $0.1069** — well under the +20–25 % the option was priced at, because the encode hides in billed idle time and 480p playback costs a fifth of streaming the 1080p original. fMP4 remux was rejected as not actually near-free (a second full-size copy is +$0.0097, the same order) and not standalone (HEVC, ProRes, MKV and 10-bit fall through it as surely as VP9/Opus); render-first was rejected for reversing the KAN-15 flow. **There is no fallthrough case:** every Source Video plays as its proxy whatever came in, so KAN-91's format selection is unconstrained and a failed proxy degrades to "preview unavailable" rather than failing the Analysis.
 
 **Nothing in the design pack is a binding quality bar** — deliberately, decided by the founder: no product-level go/no-go and no binding entry gate. The calibration run records where the engine stands and routes work; it does not block the tester invite. Two trip-wires remain live: import failure >25 % on any one platform over ≥20 imports, and measured marginal cost per source hour above the repaired threshold.
 
