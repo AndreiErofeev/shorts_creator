@@ -10,7 +10,12 @@ from uuid import UUID, uuid4
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
-from vidrezo.domain.credit_ledger import BalanceWouldGoNegative, CreditEntryKind, would_go_negative
+from vidrezo.domain.credit_ledger import (
+    BalanceWouldGoNegative,
+    CreditEntryKind,
+    UnsafeConnectionForLedgerWrite,
+    would_go_negative,
+)
 
 
 def hash_token(token: str) -> str:
@@ -127,11 +132,51 @@ def insert_credit_entry(
     kind: str,
     amount: int,
     actor: str,
-    reference_type: str | None = None,
-    reference_id: UUID | None = None,
     note: str,
     now: datetime,
+    refusal_message: str | None = None,
+    reference_type: str | None = None,
+    reference_id: UUID | None = None,
 ) -> UUID:
+    """The single choke point every ledger write goes through.
+
+    Any entry whose amount is negative is checked against the account's current
+    balance before it is written — regardless of kind. The below-zero rule used to
+    live only on the Adjustment path, which meant a plain grant_credits(amount=-50)
+    call walked straight past it (KAN-88 repair, defect 1): a mislabelled Grant now
+    gets exactly the same guard as an Adjustment, because it goes through exactly
+    the same code. (A negative amount that would *not* take the balance below zero —
+    a small mislabelled Grant against a large balance, say — is not this function's
+    concern: the database's kind/sign CHECK constraint refuses it outright,
+    independent of the current balance. See migrations/0004_credit_entry_signs.sql.)
+
+    Race-safety (KAN-88 repair, defect 2): a transaction-scoped advisory lock keyed
+    on the account serialises the read-balance/insert pair with any other
+    negative-amount write for that account, so two concurrent calls can never both
+    read the same balance and both succeed. That lock only protects a real
+    transaction — a connection in autocommit mode commits each statement on its own,
+    so the lock would release before the balance is even read. Rather than document
+    that precondition and hope every future caller (KAN-90's admin surface among
+    them) respects it, this refuses outright: a negative-amount write on an
+    autocommit connection raises UnsafeConnectionForLedgerWrite before touching the
+    database at all.
+    """
+    if amount < 0:
+        if conn.autocommit:
+            raise UnsafeConnectionForLedgerWrite(
+                "a negative-amount ledger write needs a real transaction to check the"
+                " balance safely; this connection has autocommit=True"
+            )
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(account_id),))
+        current_balance = balance_for_account(conn, account_id=account_id)
+        if would_go_negative(current_balance=current_balance, amount=amount):
+            if refusal_message is None:
+                raise ValueError(
+                    "refusal_message is required when the write would take the balance"
+                    " below zero"
+                )
+            raise BalanceWouldGoNegative(refusal_message)
+
     entry_id = uuid4()
     conn.execute(
         "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
@@ -148,18 +193,24 @@ def grant_credits(
     account_id: UUID,
     amount: int,
     actor: str,
-    reference_type: str | None = None,
-    reference_id: UUID | None = None,
     note: str,
     now: datetime,
+    refusal_message: str | None = None,
+    reference_type: str | None = None,
+    reference_id: UUID | None = None,
 ) -> UUID:
-    """A Credit Grant: always raises the balance. No pipeline, no below-zero check."""
+    """A Credit Grant. Ordinarily always positive; if `amount` is negative (a
+    mislabelled debit), it goes through insert_credit_entry's below-zero guard and
+    the database's kind/sign CHECK constraint exactly like any other entry — there
+    is no separate, weaker path for Grant.
+    """
     return insert_credit_entry(
         conn,
         account_id=account_id,
         kind=CreditEntryKind.GRANT,
         amount=amount,
         actor=actor,
+        refusal_message=refusal_message,
         reference_type=reference_type,
         reference_id=reference_id,
         note=note,
@@ -181,29 +232,16 @@ def insert_adjustment(
 ) -> UUID:
     """An Adjustment: refused, not clamped, if it would take the balance below zero.
 
-    `refusal_message` is the caller-resolved copy for that refusal (from
-    `config.setting("credit_ledger", "adjustment_below_zero_message")`) — user-visible
-    strings live in defaults.toml, not here, so this function never hardcodes one.
-
-    Race-safe under concurrent Adjustments on the same account: this call must run
-    inside the same transaction as the caller's `with pool.connection()` block (every
-    store function assumes this — see redeem_magic_link_token's single-use guarantee
-    for the same idiom). A transaction-scoped advisory lock keyed on the account
-    serialises the read-balance/insert pair with any other Adjustment for that
-    account, so two concurrent below-zero checks can never both read the same
-    balance and both succeed. The lock is released automatically when the
-    transaction commits or rolls back.
+    A thin wrapper — insert_credit_entry is the actual choke point; see its
+    docstring for the race-safety and autocommit-refusal guarantees.
     """
-    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(account_id),))
-    current_balance = balance_for_account(conn, account_id=account_id)
-    if would_go_negative(current_balance=current_balance, amount=amount):
-        raise BalanceWouldGoNegative(refusal_message)
     return insert_credit_entry(
         conn,
         account_id=account_id,
         kind=CreditEntryKind.ADJUSTMENT,
         amount=amount,
         actor=actor,
+        refusal_message=refusal_message,
         reference_type=reference_type,
         reference_id=reference_id,
         note=note,
