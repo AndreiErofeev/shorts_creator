@@ -11,8 +11,16 @@ class TestConfigContract:
         assert sign_in["submit"] == "Email me a sign-in link"
         assert "90 seconds" in sign_in["sent_notice"]
 
+    def test_serves_the_account_copy_the_account_screen_renders(self, client):
+        account = client.get("/config").json()["copy"]["account"]
+
+        assert account["balance_label"] == "Credit balance"
+        assert "{days}" in account["source_video_retention_label"]
+        assert "{days}" in account["clip_retention_label"]
+
     def test_never_serves_server_side_tunables(self, client):
         body = client.get("/config").json()
 
         assert "magic_link" not in body
         assert "jobs" not in body
+        assert "credit_ledger" not in body

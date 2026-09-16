@@ -27,6 +27,14 @@ title = "Signing you in"
 expired = "This link has expired or has already been used. Ask for a new one."
 success = "You are signed in."
 
+[public.copy.account]
+title = "Your account"
+balance_label = "Credit balance"
+source_video_retention_label = "Source videos are kept for {days} days"
+clip_retention_label = "Clips are kept for {days} days"
+not_signed_in = "Sign in to see your account."
+request_failed = "We could not reach Vidrezo just then. Try again."
+
 [server.magic_link]
 token_ttl_seconds = 900
 session_ttl_seconds = 1209600
