@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+
+@dataclass(frozen=True)
+class UploadPart:
+    part_number: int
+    url: str
+
+
+class BlobStore(Protocol):
+    def put(self, key: str, data: bytes) -> None: ...
+
+    def get(self, key: str) -> bytes: ...
+
+    def create_multipart_upload(self, key: str) -> str: ...
+
+    def presign_part(self, key: str, upload_id: str, part_number: int) -> str: ...
+
+    def list_parts(self, key: str, upload_id: str) -> list[int]: ...
+
+    def complete_multipart_upload(
+        self, key: str, upload_id: str, parts: list[dict[str, Any]]
+    ) -> None: ...
+
+    def abort_multipart_upload(self, key: str, upload_id: str) -> None: ...
+
+    def signed_download_url(self, key: str, *, expires_in: int) -> str: ...
+
+    def delete(self, key: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class S3BlobStore:
+    """S3 via the VPC gateway endpoint (ADR 0002): legal from `api` and from a worker alike.
+
+    `create_multipart_upload`/`presign_part` are what the API calls, synchronously, from the
+    create-Source-Video route. `complete_multipart_upload` and `probe` (FfmpegMedia) are real,
+    potentially slow vendor calls that need ffmpeg, so KAN-89 runs them from the import Job's
+    worker instead of blocking that request.
+    """
+
+    client: Any  # boto3 s3 client
+    bucket: str
+    presign_expires_in: int = 3600
+
+    def put(self, key: str, data: bytes) -> None:
+        self.client.put_object(Bucket=self.bucket, Key=key, Body=data)
+
+    def get(self, key: str) -> bytes:
+        return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+
+    def create_multipart_upload(self, key: str) -> str:
+        response = self.client.create_multipart_upload(Bucket=self.bucket, Key=key)
+        return response["UploadId"]
+
+    def presign_part(self, key: str, upload_id: str, part_number: int) -> str:
+        return self.client.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": self.bucket,
+                "Key": key,
+                "UploadId": upload_id,
+                "PartNumber": part_number,
+            },
+            ExpiresIn=self.presign_expires_in,
+        )
+
+    def list_parts(self, key: str, upload_id: str) -> list[int]:
+        numbers: list[int] = []
+        marker: int | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": self.bucket, "Key": key, "UploadId": upload_id}
+            if marker is not None:
+                kwargs["PartNumberMarker"] = marker
+            response = self.client.list_parts(**kwargs)
+            numbers.extend(part["PartNumber"] for part in response.get("Parts", []))
+            if not response.get("IsTruncated"):
+                return numbers
+            marker = response.get("NextPartNumberMarker")
+
+    def complete_multipart_upload(
+        self, key: str, upload_id: str, parts: list[dict[str, Any]]
+    ) -> None:
+        # The port keeps list_parts to bare part numbers (see tests/fakes.py), so the ETag
+        # each completed part needs is looked up here rather than threaded through the caller.
+        response = self.client.list_parts(Bucket=self.bucket, Key=key, UploadId=upload_id)
+        etags = {part["PartNumber"]: part["ETag"] for part in response.get("Parts", [])}
+        wanted = sorted({part["PartNumber"] for part in parts})
+        self.client.complete_multipart_upload(
+            Bucket=self.bucket,
+            Key=key,
+            UploadId=upload_id,
+            MultipartUpload={
+                "Parts": [{"PartNumber": number, "ETag": etags[number]} for number in wanted]
+            },
+        )
+
+    def abort_multipart_upload(self, key: str, upload_id: str) -> None:
+        self.client.abort_multipart_upload(Bucket=self.bucket, Key=key, UploadId=upload_id)
+
+    def signed_download_url(self, key: str, *, expires_in: int) -> str:
+        return self.client.generate_presigned_url(
+            "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=expires_in
+        )
+
+    def delete(self, key: str) -> None:
+        self.client.delete_object(Bucket=self.bucket, Key=key)

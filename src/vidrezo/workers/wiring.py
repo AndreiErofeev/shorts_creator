@@ -6,7 +6,7 @@ import os
 
 from psycopg_pool import ConnectionPool
 
-from vidrezo.ports import Ports, SmtpMailer, SqsJobQueue, SystemClock
+from vidrezo.ports import FfmpegMedia, Ports, S3BlobStore, SmtpMailer, SqsJobQueue, SystemClock
 
 
 def build_pool() -> ConnectionPool:
@@ -16,6 +16,9 @@ def build_pool() -> ConnectionPool:
 def build_ports() -> Ports:
     import boto3
 
+    blob_store = S3BlobStore(
+        client=boto3.client("s3"), bucket=os.environ["VIDREZO_MEDIA_BUCKET"]
+    )
     return Ports(
         clock=SystemClock(),
         mailer=SmtpMailer(
@@ -31,4 +34,6 @@ def build_ports() -> Ports:
             queue_url=os.environ["VIDREZO_QUEUE_URL"],
             dead_letter_queue_url=os.environ["VIDREZO_DEAD_LETTER_QUEUE_URL"],
         ),
+        blob_store=blob_store,
+        media=FfmpegMedia(blob_store=blob_store),
     )

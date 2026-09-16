@@ -27,6 +27,18 @@ title = "Signing you in"
 expired = "This link has expired or has already been used. Ask for a new one."
 success = "You are signed in."
 
+[public.copy.source_video]
+rights_attestation_label = "I hold the rights to this video, or permission to use it."
+submit = "Upload"
+too_large = "This video is larger than the {max_gb} GB we can accept here."
+too_long = "This video is longer than the {max_hours} hour limit we can process here."
+upload_failed = "We could not reach Vidrezo just then. Try again."
+
+[public.source_video]
+# The browser slices a file into parts matching this exactly, so it is protocol, not
+# copy — it has to be public even though it lives beside the server-only limits below.
+part_size_bytes = 8388608   # 8 MB, well over S3's 5 MB multipart-part minimum
+
 [server.magic_link]
 token_ttl_seconds = 900
 session_ttl_seconds = 1209600
@@ -48,6 +60,10 @@ session_cookie_secure = true
 [server.account]
 default_source_video_retention_days = 7
 default_clip_retention_days = 7
+
+[server.source_video]
+max_bytes = 5368709120      # 5 GB
+max_duration_seconds = 10800  # 3 hours
 
 [server.mail.magic_link]
 subject = "Your Vidrezo sign-in link"
