@@ -40,3 +40,26 @@ class TestApiIsolation:
         me = client.get("/auth/me")
 
         assert me.status_code == 200
+
+    def test_the_source_video_create_and_presign_path_reaches_no_socket_either(
+        self, client, no_outbound_network, sign_in_as
+    ):
+        """AC2: presigning (create_multipart_upload, presign_part) is local SigV4 math, not
+        a vendor call — this proves it under the same guard, with only ports faked."""
+        sign_in_as("creator@example.com")
+
+        created = client.post(
+            "/source-videos",
+            json={
+                "kind": "upload",
+                "filename": "clip.mp4",
+                "declared_bytes": 1000,
+                "rights_attested": True,
+            },
+        )
+        assert created.status_code == 201
+        source_video_id = created.json()["id"]
+
+        assert client.get(f"/source-videos/{source_video_id}/upload").status_code == 200
+        assert client.post(f"/source-videos/{source_video_id}/complete").status_code == 202
+        assert client.get(f"/source-videos/{source_video_id}").status_code == 200

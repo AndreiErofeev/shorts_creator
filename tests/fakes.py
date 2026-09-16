@@ -1,4 +1,4 @@
-"""In-memory, deterministic stand-ins for the three ports this slice needs."""
+"""In-memory, deterministic stand-ins for the ports the test suite needs."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from vidrezo.ports.mailer import Mail
+from vidrezo.ports.media import ProbeResult
 from vidrezo.ports.queue import QueueMessage
 
 
@@ -77,3 +78,61 @@ class FakeJobQueue:
 
     def bodies(self, kind: str | None = None) -> list[dict[str, Any]]:
         return [m.body for m in self.messages if kind is None or m.body.get("kind") == kind]
+
+
+# --- Source Video (KAN-89) -----------------------------------------------------------
+
+
+@dataclass
+class FakeBlobStore:
+    objects: dict[str, bytes] = field(default_factory=dict)
+    multipart_uploads: dict[str, list[int]] = field(default_factory=dict)
+    aborted: list[str] = field(default_factory=list)
+    _upload_ids: itertools.count = field(default_factory=lambda: itertools.count(1))
+
+    def put(self, key: str, data: bytes) -> None:
+        self.objects[key] = data
+
+    def get(self, key: str) -> bytes:
+        return self.objects[key]
+
+    def create_multipart_upload(self, key: str) -> str:
+        upload_id = f"upload-{next(self._upload_ids)}"
+        self.multipart_uploads[upload_id] = []
+        return upload_id
+
+    def presign_part(self, key: str, upload_id: str, part_number: int) -> str:
+        return f"https://fake-s3/{key}?uploadId={upload_id}&partNumber={part_number}"
+
+    def list_parts(self, key: str, upload_id: str) -> list[int]:
+        return sorted(self.multipart_uploads[upload_id])
+
+    def complete_multipart_upload(
+        self, key: str, upload_id: str, parts: list[dict[str, Any]]
+    ) -> None:
+        self.multipart_uploads[upload_id] = [p["PartNumber"] for p in parts]
+        self.objects[key] = b""
+
+    def abort_multipart_upload(self, key: str, upload_id: str) -> None:
+        self.aborted.append(upload_id)
+        del self.multipart_uploads[upload_id]
+
+    def signed_download_url(self, key: str, *, expires_in: int) -> str:
+        return f"https://fake-s3/{key}?expiresIn={expires_in}"
+
+    def delete(self, key: str) -> None:
+        self.objects.pop(key, None)
+
+    def mark_parts_uploaded(self, upload_id: str, part_numbers: list[int]) -> None:
+        """Test-only: simulate the browser having landed these parts with S3 directly."""
+        self.multipart_uploads[upload_id] = sorted(
+            set(self.multipart_uploads[upload_id]) | set(part_numbers)
+        )
+
+
+@dataclass
+class FakeMedia:
+    probed_duration_seconds: float = 60.0
+
+    def probe(self, key: str) -> ProbeResult:
+        return ProbeResult(duration_seconds=self.probed_duration_seconds)

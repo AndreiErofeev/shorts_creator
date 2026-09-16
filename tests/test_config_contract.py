@@ -16,3 +16,12 @@ class TestConfigContract:
 
         assert "magic_link" not in body
         assert "jobs" not in body
+
+    def test_serves_the_part_size_a_browser_needs_to_slice_an_upload_but_not_the_limits(
+        self, client
+    ):
+        body = client.get("/config").json()
+
+        assert body["source_video"]["part_size_bytes"] == 8388608
+        assert "max_bytes" not in body["source_video"]
+        assert "max_duration_seconds" not in body["source_video"]

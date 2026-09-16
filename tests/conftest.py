@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from psycopg_pool import ConnectionPool
 from testcontainers.community.postgres import PostgresContainer
 
-from tests.fakes import FakeClock, FakeJobQueue, FakeMailer
+from tests.fakes import FakeBlobStore, FakeClock, FakeJobQueue, FakeMailer, FakeMedia
 from vidrezo.api.app import create_app
 from vidrezo.config import load_config
 from vidrezo.domain import magic_link
@@ -111,6 +111,20 @@ def sign_in_token(client, mailer, drain):
 
 
 @pytest.fixture
+def sign_in_as(client, make_account, sign_in_token):
+    """Creates the account, completes the magic-link dance, and leaves `client` signed in."""
+
+    def sign_in(email: str) -> UUID:
+        account_id = make_account(email)
+        token = sign_in_token(email)
+        response = client.post("/auth/session", json={"token": token})
+        assert response.status_code == 200
+        return account_id
+
+    return sign_in
+
+
+@pytest.fixture
 def config():
     return load_config()
 
@@ -131,8 +145,24 @@ def queue():
 
 
 @pytest.fixture
-def ports(clock: FakeClock, mailer: FakeMailer, queue: FakeJobQueue) -> Ports:
-    return Ports(clock=clock, mailer=mailer, queue=queue)
+def blob_store():
+    return FakeBlobStore()
+
+
+@pytest.fixture
+def media():
+    return FakeMedia()
+
+
+@pytest.fixture
+def ports(
+    clock: FakeClock,
+    mailer: FakeMailer,
+    queue: FakeJobQueue,
+    blob_store: FakeBlobStore,
+    media: FakeMedia,
+) -> Ports:
+    return Ports(clock=clock, mailer=mailer, queue=queue, blob_store=blob_store, media=media)
 
 
 @pytest.fixture
