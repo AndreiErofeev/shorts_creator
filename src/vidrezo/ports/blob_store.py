@@ -68,26 +68,29 @@ class S3BlobStore:
             ExpiresIn=self.presign_expires_in,
         )
 
-    def list_parts(self, key: str, upload_id: str) -> list[int]:
-        numbers: list[int] = []
+    def _all_parts(self, key: str, upload_id: str) -> list[dict[str, Any]]:
+        """Every part S3 has for this upload, paginated — real uploads can exceed one page."""
+        parts: list[dict[str, Any]] = []
         marker: int | None = None
         while True:
             kwargs: dict[str, Any] = {"Bucket": self.bucket, "Key": key, "UploadId": upload_id}
             if marker is not None:
                 kwargs["PartNumberMarker"] = marker
             response = self.client.list_parts(**kwargs)
-            numbers.extend(part["PartNumber"] for part in response.get("Parts", []))
+            parts.extend(response.get("Parts", []))
             if not response.get("IsTruncated"):
-                return numbers
+                return parts
             marker = response.get("NextPartNumberMarker")
+
+    def list_parts(self, key: str, upload_id: str) -> list[int]:
+        return [part["PartNumber"] for part in self._all_parts(key, upload_id)]
 
     def complete_multipart_upload(
         self, key: str, upload_id: str, parts: list[dict[str, Any]]
     ) -> None:
         # The port keeps list_parts to bare part numbers (see tests/fakes.py), so the ETag
         # each completed part needs is looked up here rather than threaded through the caller.
-        response = self.client.list_parts(Bucket=self.bucket, Key=key, UploadId=upload_id)
-        etags = {part["PartNumber"]: part["ETag"] for part in response.get("Parts", [])}
+        etags = {part["PartNumber"]: part["ETag"] for part in self._all_parts(key, upload_id)}
         wanted = sorted({part["PartNumber"] for part in parts})
         self.client.complete_multipart_upload(
             Bucket=self.bucket,

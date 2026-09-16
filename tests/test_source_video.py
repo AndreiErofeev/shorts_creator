@@ -1,3 +1,6 @@
+import pytest
+
+
 def _upload_request(**overrides):
     request = {
         "kind": "upload",
@@ -82,11 +85,12 @@ class TestSourceVideoLimits:
         assert "5 GB" in response.json()["detail"]
 
     def test_a_source_over_3_hours_reaches_receive_failed_naming_the_limit(
-        self, client, sign_in_as, drain, media
+        self, client, sign_in_as, blob_store, drain, media
     ):
         sign_in_as("creator@example.com")
         created = client.post("/source-videos", json=_upload_request(filename="long.mp4")).json()
         source_video_id = created["id"]
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
         client.post(f"/source-videos/{source_video_id}/complete")
 
         media.probed_duration_seconds = 10_801.0  # one second over the 3-hour limit
@@ -99,11 +103,12 @@ class TestSourceVideoLimits:
 
 class TestSourceVideoProbe:
     def test_a_probe_job_records_duration_and_the_source_video_reaches_ready(
-        self, client, sign_in_as, drain, media
+        self, client, sign_in_as, blob_store, drain, media
     ):
         sign_in_as("creator@example.com")
         created = client.post("/source-videos", json=_upload_request()).json()
         source_video_id = created["id"]
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
         client.post(f"/source-videos/{source_video_id}/complete")
 
         media.probed_duration_seconds = 42.0
@@ -116,7 +121,7 @@ class TestSourceVideoProbe:
 
 class TestSourceVideoStage:
     def test_stage_is_derived_from_the_latest_job_and_rendered_from_config(
-        self, client, sign_in_as, drain, media, config
+        self, client, sign_in_as, blob_store, drain, media, config
     ):
         sign_in_as("creator@example.com")
         created = client.post("/source-videos", json=_upload_request()).json()
@@ -128,6 +133,7 @@ class TestSourceVideoStage:
         assert receiving["stage_label"] == config.public["stages"]["receiving"]
 
         # The upload is done and the import Job is queued but hasn't run.
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
         client.post(f"/source-videos/{source_video_id}/complete")
         received = client.get(f"/source-videos/{source_video_id}").json()
         assert received["stage"] == "received"
@@ -139,6 +145,53 @@ class TestSourceVideoStage:
         ready = client.get(f"/source-videos/{source_video_id}").json()
         assert ready["stage"] == "ready"
         assert ready["stage_label"] == config.public["stages"]["ready"]
+
+
+class TestIncompleteUpload:
+    def test_completing_with_fewer_parts_than_declared_fails_the_job_not_the_video(
+        self, client, sign_in_as, blob_store, drain, queue
+    ):
+        """A truncated S3 object must never be finalized and probed as if it were whole."""
+        sign_in_as("creator@example.com")
+        part_size = 8 * 1024 * 1024
+        created = client.post(
+            "/source-videos", json=_upload_request(declared_bytes=part_size * 2 + 1000)
+        ).json()
+        source_video_id = created["id"]
+        upload_id = created["upload"]["upload_id"]
+
+        # Only 2 of the 3 required parts ever landed, but the browser calls complete anyway.
+        blob_store.mark_parts_uploaded(upload_id, [1, 2])
+        client.post(f"/source-videos/{source_video_id}/complete")
+
+        drain()
+
+        key = created["upload"]["key"]
+        assert key not in blob_store.objects  # never finalized into an object
+        assert blob_store.multipart_uploads[upload_id] == [1, 2]  # still there, still abortable
+        assert queue.dead_lettered != []
+        assert client.get(f"/source-videos/{source_video_id}").json()["stage"] == "receive_failed"
+
+
+class TestOrphanedUploadOnCreateFailure:
+    def test_a_failed_row_insert_aborts_the_multipart_upload_it_already_started(
+        self, client, sign_in_as, blob_store, monkeypatch
+    ):
+        """No DB row must never mean an unresumable, unabortable, unsweepable S3 upload."""
+        sign_in_as("creator@example.com")
+
+        def broken_insert(*args, **kwargs):
+            raise RuntimeError("db insert failed")
+
+        monkeypatch.setattr(
+            "vidrezo.api.routes.source_video.store.insert_source_video", broken_insert
+        )
+
+        with pytest.raises(RuntimeError):
+            client.post("/source-videos", json=_upload_request())
+
+        assert len(blob_store.aborted) == 1
+        assert blob_store.multipart_uploads == {}
 
 
 class TestAbandonedUpload:

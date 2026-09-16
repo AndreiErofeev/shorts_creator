@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import type { SourceVideoCopy } from "@/lib/config";
+import type { AppConfig, SourceVideoCopy } from "@/lib/config";
 
 type Stage = "picking" | "uploading" | "processing" | "ready" | "failed" | "error";
 
@@ -16,18 +16,20 @@ type ResumeResponse = { completed_parts: number[]; upload: { parts: UploadPart[]
 
 type ReadResponse = { stage: string; stage_label: string; message: string | null };
 
-const POLL_INTERVAL_MS = 2000;
-const MAX_RESUME_ATTEMPTS = 3;
-
 export function UploadForm({
   copy,
   stages,
-  partSizeBytes,
+  sourceVideoConfig,
 }: {
   copy: SourceVideoCopy;
   stages: Record<string, string>;
-  partSizeBytes: number;
+  sourceVideoConfig: AppConfig["source_video"];
 }) {
+  const {
+    part_size_bytes: partSizeBytes,
+    poll_interval_ms: pollIntervalMs,
+    max_resume_attempts: maxResumeAttempts,
+  } = sourceVideoConfig;
   const [file, setFile] = useState<File | null>(null);
   const [rightsAttested, setRightsAttested] = useState(false);
   const [stage, setStage] = useState<Stage>("picking");
@@ -49,7 +51,7 @@ export function UploadForm({
 
   async function uploadWithResume(sourceVideoId: string, parts: UploadPart[]) {
     let remaining = parts;
-    for (let attempt = 0; attempt < MAX_RESUME_ATTEMPTS; attempt++) {
+    for (let attempt = 0; attempt < maxResumeAttempts; attempt++) {
       try {
         await uploadParts(remaining);
         return;
@@ -81,7 +83,7 @@ export function UploadForm({
         setError(read.message ?? copy.upload_failed);
         return;
       }
-      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     }
   }
 

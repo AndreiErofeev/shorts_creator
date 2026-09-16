@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -12,7 +11,7 @@ from vidrezo.api import store
 from vidrezo.api.deps import get_config, get_current_account, get_pool, get_ports
 from vidrezo.config import Config
 from vidrezo.domain.jobs import JobKind
-from vidrezo.domain.source_video import LatestJob, exceeds_byte_limit, stage_for
+from vidrezo.domain.source_video import LatestJob, exceeds_byte_limit, part_count, stage_for
 from vidrezo.ports import Ports
 
 router = APIRouter(prefix="/source-videos")
@@ -30,10 +29,6 @@ class CreateSourceVideoRequest(BaseModel):
         if not value:
             raise ValueError("a rights attestation is required")
         return value
-
-
-def _part_count(declared_bytes: int, part_size_bytes: int) -> int:
-    return max(1, math.ceil(declared_bytes / part_size_bytes))
 
 
 def _presigned_parts(
@@ -74,20 +69,27 @@ def create_source_video(
     key = f"source-videos/{source_video_id}/{request.filename}"
     upload_id = ports.blob_store.create_multipart_upload(key)
     part_size_bytes = config.public["source_video"]["part_size_bytes"]
-    numbers = list(range(1, _part_count(request.declared_bytes, part_size_bytes) + 1))
+    numbers = list(range(1, part_count(request.declared_bytes, part_size_bytes) + 1))
 
-    with pool.connection() as conn:
-        store.insert_source_video(
-            conn,
-            source_video_id=source_video_id,
-            account_id=account_id,
-            kind=request.kind,
-            filename=request.filename,
-            declared_bytes=request.declared_bytes,
-            blob_key=key,
-            upload_id=upload_id,
-            now=now,
-        )
+    try:
+        with pool.connection() as conn:
+            store.insert_source_video(
+                conn,
+                source_video_id=source_video_id,
+                account_id=account_id,
+                kind=request.kind,
+                filename=request.filename,
+                declared_bytes=request.declared_bytes,
+                blob_key=key,
+                upload_id=upload_id,
+                now=now,
+            )
+    except Exception:
+        # The multipart upload above is a real, billable S3 object with no row to make it
+        # resumable, abortable or sweepable (AC7) if this row never lands — clean it up now
+        # rather than leaving an orphan only a bucket lifecycle rule would eventually catch.
+        ports.blob_store.abort_multipart_upload(key, upload_id)
+        raise
 
     return {
         "id": str(source_video_id),
@@ -114,7 +116,7 @@ def resume_upload(
 
     completed = sorted(ports.blob_store.list_parts(row.blob_key, row.upload_id))
     part_size_bytes = config.public["source_video"]["part_size_bytes"]
-    total = _part_count(row.declared_bytes, part_size_bytes)
+    total = part_count(row.declared_bytes, part_size_bytes)
     missing = [number for number in range(1, total + 1) if number not in completed]
 
     return {

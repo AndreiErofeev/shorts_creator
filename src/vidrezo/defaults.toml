@@ -38,6 +38,8 @@ upload_failed = "We could not reach Vidrezo just then. Try again."
 # The browser slices a file into parts matching this exactly, so it is protocol, not
 # copy — it has to be public even though it lives beside the server-only limits below.
 part_size_bytes = 8388608   # 8 MB, well over S3's 5 MB multipart-part minimum
+poll_interval_ms = 2000     # how often the browser polls GET /source-videos/{id} for stage
+max_resume_attempts = 3     # how many times the browser retries a dropped part upload
 
 [server.magic_link]
 token_ttl_seconds = 900

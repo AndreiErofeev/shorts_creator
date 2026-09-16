@@ -10,6 +10,7 @@ from psycopg import Connection
 from vidrezo.api import store as api_store
 from vidrezo.config import Config
 from vidrezo.domain.jobs import JobKind
+from vidrezo.domain.source_video import part_count
 from vidrezo.engine import mail
 from vidrezo.engine import source_video as source_video_engine
 from vidrezo.ports import Ports
@@ -41,16 +42,23 @@ def handle_mail(context: JobContext) -> None:
 
 def handle_import(context: JobContext) -> None:
     """The probe Job (spec's five kinds have no separate `probe` kind — see domain/jobs.py)."""
+    source_video_id = UUID(context.payload["source_video_id"])
+    row = api_store.get_source_video(context.conn, source_video_id=source_video_id)
+    expected_part_count = part_count(
+        row.declared_bytes, context.config.public["source_video"]["part_size_bytes"]
+    )
+
     outcome = source_video_engine.complete_and_probe(
         blob_store=context.ports.blob_store,
         media=context.ports.media,
         config=context.config,
         key=context.payload["blob_key"],
         upload_id=context.payload["upload_id"],
+        expected_part_count=expected_part_count,
     )
     api_store.record_probe_result(
         context.conn,
-        source_video_id=UUID(context.payload["source_video_id"]),
+        source_video_id=source_video_id,
         duration_seconds=outcome.duration_seconds,
         receive_failed_reason=outcome.receive_failed_reason,
     )

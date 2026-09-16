@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from vidrezo.domain.jobs import JobStatus
@@ -38,3 +39,12 @@ def exceeds_byte_limit(*, declared_bytes: int, max_bytes: int) -> bool:
 
 def exceeds_duration_limit(*, duration_seconds: float, max_duration_seconds: int) -> bool:
     return duration_seconds > max_duration_seconds
+
+
+def part_count(declared_bytes: int, part_size_bytes: int) -> int:
+    """How many multipart-upload parts a file of this declared size needs.
+
+    The single source of truth for both what the API presigns (create, resume) and what
+    the import Job requires to be actually present before it will finalize the upload.
+    """
+    return max(1, math.ceil(declared_bytes / part_size_bytes))

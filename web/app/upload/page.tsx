@@ -9,7 +9,7 @@ export default async function UploadPage() {
       <UploadForm
         copy={config.copy.source_video}
         stages={config.stages}
-        partSizeBytes={config.source_video.part_size_bytes}
+        sourceVideoConfig={config.source_video}
       />
     </main>
   );
