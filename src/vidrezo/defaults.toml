@@ -49,6 +49,9 @@ session_cookie_secure = true
 default_source_video_retention_days = 7
 default_clip_retention_days = 7
 
+[server.credit_ledger]
+adjustment_below_zero_message = "This adjustment would take the balance below zero."
+
 [server.mail.magic_link]
 subject = "Your Vidrezo sign-in link"
 body = """Click to sign in to Vidrezo:

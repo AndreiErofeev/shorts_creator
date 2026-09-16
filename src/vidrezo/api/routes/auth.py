@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import secrets
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field, field_validator
 
 from vidrezo.api import store
-from vidrezo.api.deps import get_config, get_pool, get_ports
+from vidrezo.api.deps import SESSION_COOKIE, get_config, get_current_account, get_pool, get_ports
 from vidrezo.config import Config
 from vidrezo.domain import email as email_rules
 from vidrezo.domain import magic_link
@@ -71,9 +72,6 @@ def request_magic_link(
     return {"status": "accepted"}
 
 
-SESSION_COOKIE = "vidrezo_session"
-
-
 class SessionRequest(BaseModel):
     token: str
 
@@ -122,18 +120,7 @@ def redeem_magic_link(
 
 @router.get("/me")
 def read_signed_in_account(
-    request: Request,
-    pool: ConnectionPool = Depends(get_pool),
-    ports: Ports = Depends(get_ports),
+    account: tuple[UUID, str] = Depends(get_current_account),
 ) -> dict[str, str]:
-    token = request.cookies.get(SESSION_COOKIE)
-    if not token:
-        raise HTTPException(status_code=401, detail="not_signed_in")
-
-    with pool.connection() as conn:
-        account = store.account_for_session(conn, token=token, now=ports.clock.now())
-    if account is None:
-        raise HTTPException(status_code=401, detail="not_signed_in")
-
     account_id, email = account
     return {"account_id": str(account_id), "email": email}
