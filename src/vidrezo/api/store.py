@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -86,3 +87,88 @@ def account_for_session(conn: Connection, *, token: str, now: datetime) -> tuple
         (hash_token(token), now),
     ).fetchone()
     return (row[0], row[1]) if row else None
+
+
+# --- Source Video (KAN-89) -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SourceVideoRow:
+    id: UUID
+    account_id: UUID
+    kind: str
+    filename: str
+    declared_bytes: int
+    blob_key: str
+    upload_id: str
+    duration_seconds: float | None
+    receive_failed_reason: str | None
+
+
+def insert_source_video(
+    conn: Connection,
+    *,
+    source_video_id: UUID,
+    account_id: UUID,
+    kind: str,
+    filename: str,
+    declared_bytes: int,
+    blob_key: str,
+    upload_id: str,
+    now: datetime,
+) -> None:
+    conn.execute(
+        "INSERT INTO source_video (id, account_id, kind, filename, declared_bytes,"
+        " rights_attested_at, blob_key, upload_id, created_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            source_video_id,
+            account_id,
+            kind,
+            filename,
+            declared_bytes,
+            now,
+            blob_key,
+            upload_id,
+            now,
+        ),
+    )
+
+
+def get_source_video(conn: Connection, *, source_video_id: UUID) -> SourceVideoRow | None:
+    row = conn.execute(
+        "SELECT id, account_id, kind, filename, declared_bytes, blob_key, upload_id,"
+        " duration_seconds, receive_failed_reason FROM source_video WHERE id = %s",
+        (source_video_id,),
+    ).fetchone()
+    return SourceVideoRow(*row) if row else None
+
+
+def record_probe_result(
+    conn: Connection,
+    *,
+    source_video_id: UUID,
+    duration_seconds: float,
+    receive_failed_reason: str | None,
+) -> None:
+    conn.execute(
+        "UPDATE source_video SET duration_seconds = %s, receive_failed_reason = %s WHERE id = %s",
+        (duration_seconds, receive_failed_reason, source_video_id),
+    )
+
+
+@dataclass(frozen=True)
+class LatestJobRow:
+    kind: str
+    status: str
+
+
+def latest_job_for(
+    conn: Connection, *, reference_type: str, reference_id: UUID
+) -> LatestJobRow | None:
+    row = conn.execute(
+        "SELECT kind, status FROM job WHERE reference_type = %s AND reference_id = %s"
+        " ORDER BY queued_at DESC LIMIT 1",
+        (reference_type, reference_id),
+    ).fetchone()
+    return LatestJobRow(kind=row[0], status=row[1]) if row else None
