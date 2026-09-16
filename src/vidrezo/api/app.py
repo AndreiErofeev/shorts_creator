@@ -1,0 +1,19 @@
+from __future__ import annotations
+
+from fastapi import FastAPI
+from psycopg_pool import ConnectionPool
+
+from vidrezo.api.routes import auth as auth_routes
+from vidrezo.api.routes import config as config_routes
+from vidrezo.config import Config
+from vidrezo.ports import Ports
+
+
+def create_app(*, pool: ConnectionPool, ports: Ports, config: Config) -> FastAPI:
+    app = FastAPI(title="Vidrezo")
+    app.state.pool = pool
+    app.state.ports = ports
+    app.state.config = config
+    app.include_router(config_routes.router)
+    app.include_router(auth_routes.router)
+    return app

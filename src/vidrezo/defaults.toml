@@ -1,0 +1,64 @@
+# Every tunable lives here, not in code: tuning needs no deploy and no migration.
+# `public` is served verbatim at /config and is the only thing the frontend reads.
+# `server` never leaves the process.
+
+[public.stages]
+receiving = "Receiving your video"
+received = "Received"
+analyzing = "Finding moments worth cutting"
+ready = "Ready to review"
+rendering = "Making your clip"
+expired = "Expired"
+receive_failed = "We could not receive this video"
+
+[public.copy.sign_in]
+title = "Sign in to Vidrezo"
+subtitle = "We email you a link. No password to remember."
+email_label = "Email address"
+email_placeholder = "you@example.com"
+submit = "Email me a sign-in link"
+sent_title = "Check your inbox"
+sent_notice = "The email can take up to 90 seconds to arrive. It is worth the wait."
+invalid_email = "That does not look like an email address."
+request_failed = "We could not reach Vidrezo just then. Try again."
+
+[public.copy.redeem]
+title = "Signing you in"
+expired = "This link has expired or has already been used. Ask for a new one."
+success = "You are signed in."
+
+[server.magic_link]
+token_ttl_seconds = 900
+session_ttl_seconds = 1209600
+
+[server.retention]
+source_video_days = 7
+clip_days = 7
+
+[server.jobs]
+visibility_seconds = 900
+receive_batch = 10
+
+[server.web]
+base_url = "http://localhost:3000"
+sign_in_path = "/signin"
+# Browsers treat localhost as a secure context, so this stays true in local dev too.
+session_cookie_secure = true
+
+[server.account]
+default_source_video_retention_days = 7
+default_clip_retention_days = 7
+
+[server.mail.magic_link]
+subject = "Your Vidrezo sign-in link"
+body = """Click to sign in to Vidrezo:
+
+{link}
+
+The link works once and expires in {expires_minutes} minutes."""
+
+[server.mail.no_account]
+subject = "No Vidrezo account for this address"
+body = """Someone asked for a sign-in link for this address, but it has no Vidrezo account.
+
+Vidrezo is invite-only right now. If you were sent an invite link, use that instead."""

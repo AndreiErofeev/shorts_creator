@@ -1,0 +1,62 @@
+# Vidrezo
+
+Turns one long video into many short vertical clips the owner downloads and publishes themselves.
+Vocabulary is `CONTEXT.md`; the build spec is `docs/design/spec-mvp.md`.
+
+## Layout
+
+| Path | Holds |
+|---|---|
+| `src/vidrezo/domain` | rules, no I/O |
+| `src/vidrezo/engine` | Analysis and Render orchestration; ports only |
+| `src/vidrezo/ports` | the Protocols the system touches the outside world through, one adapter each |
+| `src/vidrezo/jobs` | `JobRunner` — dequeue, dispatch, attempt records, visibility, terminal transition |
+| `src/vidrezo/api` | FastAPI: HTTP contracts, auth, enqueue. Makes no outbound internet call (ADR 0002) |
+| `src/vidrezo/workers` | thin entrypoints that build real adapters and hand them to `jobs` |
+| `web` | Next.js; reads `/config` and renders from it |
+| `migrations` | numbered `.sql`, applied in order |
+
+Three of the eight ports exist so far — `Mailer`, `JobQueue`, `Clock`. The rest arrive with the
+slice that first needs them.
+
+## Configuration
+
+Every tunable — stage names, copy, limits, retention defaults — lives in
+`src/vidrezo/defaults.toml`, not in code. `public` is served verbatim at `/config` and is the only
+thing the frontend reads; `server` never leaves the process. Point `VIDREZO_CONFIG_PATH` at another
+file to override without a deploy.
+
+## Setup
+
+```sh
+uv sync                 # Python, needs 3.11+
+cd web && npm install   # frontend
+```
+
+## Tests
+
+```sh
+uv run pytest           # needs a running Docker daemon
+uv run ruff check .
+```
+
+Every behaviour test drives the FastAPI app and calls `JobRunner.drain()` in process: real engine,
+real ledger, real state machines, ports faked. There is no per-module suite. Postgres comes from
+testcontainers; set `VIDREZO_TEST_DATABASE_URL` to use your own instead.
+
+## Running it locally
+
+```sh
+docker run -d --rm --name vidrezo-db -e POSTGRES_PASSWORD=vidrezo -e POSTGRES_USER=vidrezo \
+  -e POSTGRES_DB=vidrezo -p 5433:5432 postgres:16-alpine
+docker exec -i vidrezo-db psql -U vidrezo -d vidrezo < migrations/0001_initial.sql
+
+export VIDREZO_DATABASE_URL=postgresql://vidrezo:vidrezo@localhost:5433/vidrezo
+export VIDREZO_QUEUE_URL=... VIDREZO_DEAD_LETTER_QUEUE_URL=...   # real SQS
+uv run uvicorn vidrezo.api.main:app --port 8000
+cd web && npm run dev   # proxies /api/* to the API, so the session cookie is first-party
+```
+
+The mail worker (`python -m vidrezo.workers.mail`) drains the queue once and exits; it needs
+`VIDREZO_SMTP_HOST` and `VIDREZO_MAIL_SENDER` as well. Nothing deploys until the infrastructure
+slice, so the SQS adapter is unexercised outside a real AWS account.

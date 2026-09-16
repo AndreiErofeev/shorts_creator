@@ -1,0 +1,149 @@
+import os
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from psycopg_pool import ConnectionPool
+from testcontainers.community.postgres import PostgresContainer
+
+from tests.fakes import FakeClock, FakeJobQueue, FakeMailer
+from vidrezo.api.app import create_app
+from vidrezo.config import load_config
+from vidrezo.domain import magic_link
+from vidrezo.jobs.runner import JobRunner
+from vidrezo.ports import Ports
+
+MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
+
+
+@pytest.fixture(scope="session")
+def database_url() -> str:
+    url = os.environ.get("VIDREZO_TEST_DATABASE_URL")
+    if url:
+        yield url
+        return
+    with PostgresContainer("postgres:16-alpine") as pg:
+        yield pg.get_connection_url(driver=None)
+
+
+@pytest.fixture(scope="session")
+def pool(database_url: str):
+    with ConnectionPool(database_url, min_size=1, max_size=4, open=True) as pool:
+        with pool.connection() as conn:
+            conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+            for sql_file in sorted(MIGRATIONS.glob("*.sql")):
+                conn.execute(sql_file.read_text(encoding="utf-8"))
+        yield pool
+
+
+@pytest.fixture
+def clean_database(pool: ConnectionPool):
+    with pool.connection() as conn:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+            ).fetchall()
+        ]
+        if tables:
+            conn.execute(
+                f"TRUNCATE {', '.join(tables)} RESTART IDENTITY CASCADE"  # noqa: S608
+            )
+    return pool
+
+
+@pytest.fixture
+def make_account(clean_database: ConnectionPool, config):
+    """Arrangement only — no contract creates an account until the Invite Link slice."""
+
+    def make(email: str) -> UUID:
+        account_id = uuid4()
+        with clean_database.connection() as conn:
+            conn.execute(
+                "INSERT INTO account (id, email, source_video_retention_days,"
+                " clip_retention_days, created_at) VALUES (%s, %s, %s, %s, now())",
+                (
+                    account_id,
+                    email,
+                    config.setting("account", "default_source_video_retention_days"),
+                    config.setting("account", "default_clip_retention_days"),
+                ),
+            )
+        return account_id
+
+    return make
+
+
+@pytest.fixture
+def insert_token(clean_database: ConnectionPool, ports, config):
+    """Arrangement only — a token the holder got some way other than our mail."""
+
+    def make(email: str, token: str = "arranged-token") -> str:
+        from vidrezo.api import store
+
+        with clean_database.connection() as conn:
+            store.insert_magic_link_token(
+                conn,
+                email=email,
+                token=token,
+                expires_at=magic_link.expiry(
+                    ports.clock.now(), config.setting("magic_link", "token_ttl_seconds")
+                ),
+                now=ports.clock.now(),
+            )
+        return token
+
+    return make
+
+
+@pytest.fixture
+def sign_in_token(client, mailer, drain):
+    """The token the way a user gets it: request a link, let the Job run, read the mail."""
+
+    def get(email: str) -> str:
+        client.post("/auth/magic-link", json={"email": email})
+        drain()
+        body = mailer.sent[-1].body
+        return body.split("?token=")[1].split()[0]
+
+    return get
+
+
+@pytest.fixture
+def config():
+    return load_config()
+
+
+@pytest.fixture
+def clock():
+    return FakeClock()
+
+
+@pytest.fixture
+def mailer():
+    return FakeMailer()
+
+
+@pytest.fixture
+def queue():
+    return FakeJobQueue()
+
+
+@pytest.fixture
+def ports(clock: FakeClock, mailer: FakeMailer, queue: FakeJobQueue) -> Ports:
+    return Ports(clock=clock, mailer=mailer, queue=queue)
+
+
+@pytest.fixture
+def client(clean_database: ConnectionPool, ports: Ports, config):
+    app = create_app(pool=clean_database, ports=ports, config=config)
+    # https, so the Secure session cookie is stored here exactly as a browser stores it.
+    with TestClient(app, base_url="https://testserver") as client:
+        yield client
+
+
+@pytest.fixture
+def drain(clean_database: ConnectionPool, ports: Ports, config):
+    runner = JobRunner(pool=clean_database, ports=ports, config=config)
+    return runner.drain
