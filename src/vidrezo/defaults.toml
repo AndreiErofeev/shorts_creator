@@ -37,6 +37,7 @@ upload_failed = "We could not reach Vidrezo just then. Try again."
 [public.copy.import]
 submit = "Import"
 unsupported_platform = "We do not support that platform yet. Paste a YouTube, VK Video, Rutube or Dzen link."
+invalid_url = "That does not look like a real link for this platform. Paste the video's own URL."
 monthly_cap_exceeded = "You have used this month's import allowance. Upload the file directly instead."
 refused = "We could not import this video — the platform blocked automated access. Please upload the file instead."
 
@@ -89,13 +90,26 @@ max_duration_seconds = 10800  # 3 hours
 
 [server.import]
 # KAN-91/KAN-37: URL import, direct egress, no proxy. supported_platforms/max_height_px
-# gate the API and the fetch itself; monthly_cap_bytes is the per-account AC6 cap.
+# gate the API and the fetch itself; monthly_cap_bytes is the per-account AC6 cap. The
+# per-item byte cap and the duration cap are NOT duplicated here — an import reuses
+# server.source_video.max_bytes/max_duration_seconds (and their copy), the same 5 GB /
+# 3 hour rule an upload already carries (spec story 19 states it as one rule for both
+# origins; KAN-37's "5 GB per Source Video" backstop is that same number, not a second
+# one) — repair cycle 1, blocker 2/should-fix 5.
 supported_platforms = ["youtube", "vk", "rutube", "dzen"]
 max_height_px = 1080
 monthly_cap_bytes = 10737418240  # 10 GB (KAN-37: suggested cap for a granted account)
 # Unwired on purpose (KAN-37/ADR 0002/AC8): declared so stage 2 (KAN-43) can turn proxying
 # on as a config change, but nothing in this codebase reads it yet.
 proxy_url = ""
+
+# SSRF defence (repair cycle 1, blocker 1): a platform is only ever reachable through its
+# own declared hosts — an exact match or a subdomain of one of these.
+[server.import.platform_hosts]
+youtube = ["youtube.com", "youtu.be"]
+vk = ["vk.com", "vkvideo.ru"]
+rutube = ["rutube.ru"]
+dzen = ["dzen.ru"]
 
 [server.credit_ledger]
 adjustment_below_zero_message = "This adjustment would take the balance below zero."

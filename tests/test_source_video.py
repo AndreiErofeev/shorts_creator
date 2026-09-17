@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from vidrezo.ports.source_fetch import FetchResult
@@ -911,7 +913,49 @@ class TestImportNeverChargesCredits:
             assert api_store.entries_for_account(conn, account_id=account_id) == []
 
 
+def _arrange_completed_import(conn, *, account_id, ports, bytes_fetched, platform="youtube"):
+    """Store-level arrangement only (matches conftest's insert_token/grant_credits shape):
+    a source_video + a completed import_attempt with an exact bytes_fetched, and — unlike
+    creating it through the API — no accompanying `job` row, so it contributes nothing to
+    import_capacity_used_bytes's pending-reservation half. Used by the cap boundary tests
+    below to pin `used_bytes` to an exact value with nothing else in play."""
+    from uuid import uuid4
+
+    from vidrezo.api import store as api_store
+
+    source_video_id = uuid4()
+    api_store.insert_source_video(
+        conn,
+        source_video_id=source_video_id,
+        account_id=account_id,
+        kind="import",
+        blob_key=f"source-videos/{source_video_id}/import",
+        platform=platform,
+        source_url="https://youtube.com/watch?v=arranged",
+        now=ports.clock.now(),
+    )
+    api_store.insert_import_attempt(
+        conn,
+        source_video_id=source_video_id,
+        account_id=account_id,
+        platform=platform,
+        client="visionos",
+        outcome="succeeded",
+        bytes_fetched=bytes_fetched,
+        now=ports.clock.now(),
+    )
+
+
 class TestImportMonthlyCap:
+    """AC6, repair cycle 1 blocker 2. R3 proved two distinct failures against the cycle-1
+    check: (a) no reservation — several imports created back-to-back, none drained yet,
+    all read the same unchanged completed-usage total and all passed; (b) a genuine race
+    — two concurrent creates both read the same stale total under a forced Barrier. The
+    fix threads a worst-case reservation (per-item cap) for every not-yet-terminal import
+    Job into the same advisory-locked check the credit ledger already proved this shape
+    for (api/routes/source_video.py:_create_import, api/store.py:import_capacity_used_bytes).
+    """
+
     def test_an_account_under_the_cap_may_still_import(self, client, sign_in_as):
         sign_in_as("creator@example.com")
 
@@ -920,33 +964,112 @@ class TestImportMonthlyCap:
         assert response.status_code == 201
         assert response.json()["stage"] == "received"
 
-    def test_an_account_at_or_over_the_cap_is_refused_with_the_configured_message(
+    def test_one_byte_under_the_cap_is_still_allowed(
         self, client, sign_in_as, clean_database, ports, config
     ):
-        from uuid import UUID
-
-        from vidrezo.api import store as api_store
-
         account_id = sign_in_as("creator@example.com")
-        first = client.post("/source-videos", json=_import_request()).json()
         cap_bytes = config.setting("import", "monthly_cap_bytes")
-
         with clean_database.connection() as conn:
-            api_store.insert_import_attempt(
-                conn,
-                source_video_id=UUID(first["id"]),
-                account_id=account_id,
-                platform="youtube",
-                client="visionos",
-                outcome="succeeded",
-                bytes_fetched=cap_bytes,
-                now=ports.clock.now(),
+            _arrange_completed_import(
+                conn, account_id=account_id, ports=ports, bytes_fetched=cap_bytes - 1
+            )
+
+        response = client.post("/source-videos", json=_import_request())
+
+        assert response.status_code == 201
+
+    def test_exactly_at_the_cap_is_refused(
+        self, client, sign_in_as, clean_database, ports, config
+    ):
+        account_id = sign_in_as("creator@example.com")
+        cap_bytes = config.setting("import", "monthly_cap_bytes")
+        with clean_database.connection() as conn:
+            _arrange_completed_import(
+                conn, account_id=account_id, ports=ports, bytes_fetched=cap_bytes
             )
 
         response = client.post("/source-videos", json=_import_request())
 
         assert response.status_code == 422
         assert response.json()["detail"] == config.public["copy"]["import"]["monthly_cap_exceeded"]
+
+    def test_one_byte_over_the_cap_is_refused(
+        self, client, sign_in_as, clean_database, ports, config
+    ):
+        account_id = sign_in_as("creator@example.com")
+        cap_bytes = config.setting("import", "monthly_cap_bytes")
+        with clean_database.connection() as conn:
+            _arrange_completed_import(
+                conn, account_id=account_id, ports=ports, bytes_fetched=cap_bytes + 1
+            )
+
+        response = client.post("/source-videos", json=_import_request())
+
+        assert response.status_code == 422
+
+    def test_repeated_sequential_imports_are_refused_once_reservations_reach_the_cap(
+        self, client, sign_in_as, config
+    ):
+        """R3's first proof, reproduced and closed: 5 ordinary sequential imports (no
+        concurrency, nothing drained) reached 26.8 GB against a 10 GB cap under the old
+        completed-usage-only check. Each import Job now counts as a worst-case
+        (max_item_bytes) reservation against the cap from the moment it is *created*, so
+        a burst of creates is bounded without any of them needing to finish first."""
+        sign_in_as("creator@example.com")
+        cap_bytes = config.setting("import", "monthly_cap_bytes")
+        max_item_bytes = config.setting("source_video", "max_bytes")
+        max_possible = cap_bytes // max_item_bytes
+
+        statuses = [
+            client.post("/source-videos", json=_import_request()).status_code
+            for _ in range(max_possible + 2)
+        ]
+
+        assert statuses.count(201) == max_possible
+        assert statuses[max_possible:] == [422] * (len(statuses) - max_possible)
+
+    def test_concurrent_imports_do_not_race_past_the_cap(
+        self, sign_in_as, clean_database, ports, config
+    ):
+        """R3's second proof, reproduced and closed: two concurrent creates both passing
+        the same stale check under a forced Barrier. Driven directly at the route
+        function with each thread's own connection — the same "bypass the ASGI/TestClient
+        layer, hit the real pool from real threads" shape
+        test_concurrent_adjustments_hold_under_much_higher_contention uses for
+        insert_adjustment (tests/test_credit_ledger.py) — rather than through TestClient,
+        whose own thread-safety under concurrent calls is no part of what this is meant
+        to prove. 20 racers against room for exactly 2 makes an accidental pass, without
+        the advisory lock actually serialising the reservation, extremely unlikely to
+        land on the right number by chance.
+        """
+        from fastapi import HTTPException
+
+        from vidrezo.api.routes.source_video import CreateSourceVideoRequest, create_source_video
+
+        account_id = sign_in_as("creator@example.com")
+        cap_bytes = config.setting("import", "monthly_cap_bytes")
+        max_item_bytes = config.setting("source_video", "max_bytes")
+        max_possible = cap_bytes // max_item_bytes
+        request = CreateSourceVideoRequest(**_import_request())
+
+        def attempt() -> bool:
+            try:
+                create_source_video(
+                    request,
+                    pool=clean_database,
+                    ports=ports,
+                    config=config,
+                    account=(account_id, "creator@example.com"),
+                )
+                return True
+            except HTTPException:
+                return False
+
+        with ThreadPoolExecutor(max_workers=20) as pool_exec:
+            results = list(pool_exec.map(lambda _: attempt(), range(20)))
+
+        assert results.count(True) == max_possible
+        assert results.count(False) == 20 - max_possible
 
 
 class TestImportAttemptQueryablePerPlatform:
@@ -975,6 +1098,37 @@ class TestImportAttemptQueryablePerPlatform:
         assert vk_attempts[0].outcome == "refused"
         assert vk_attempts[0].client == "some-client"
 
+    def test_a_successful_import_on_a_non_default_platform_records_that_platform(
+        self, client, sign_in_as, drain, source_fetch, clean_database
+    ):
+        """R2 (repair cycle 1, blocker 3): every prior success-path test used the
+        default platform (youtube) — mutating handlers.py's `platform=row.platform` to a
+        hardcoded "youtube" on the success path still passed the whole 108-test suite,
+        because the only non-default-platform test scripted a refusal, not a success.
+        This drives a real success on `vk` and pins the recorded row to it specifically,
+        which that mutation would flip."""
+        from vidrezo.api import store as api_store
+
+        sign_in_as("creator@example.com")
+        vk_url = "https://vk.com/video-1_1"
+        source_fetch.results[vk_url] = FetchResult(
+            duration_seconds=30.0, bytes_fetched=555_000, client="vk-client"
+        )
+
+        created = client.post(
+            "/source-videos", json=_import_request(platform="vk", url=vk_url)
+        ).json()
+        drain()
+
+        assert client.get(f"/source-videos/{created['id']}").json()["stage"] == "ready"
+        with clean_database.connection() as conn:
+            vk_attempts = api_store.import_attempts_for_platform(conn, platform="vk")
+            youtube_attempts = api_store.import_attempts_for_platform(conn, platform="youtube")
+        assert len(vk_attempts) == 1
+        assert vk_attempts[0].outcome == "succeeded"
+        assert vk_attempts[0].client == "vk-client"
+        assert youtube_attempts == []
+
 
 class TestImportRouteGuards:
     """An import-origin row has no upload_id/multipart upload to resume or complete —
@@ -1002,3 +1156,238 @@ class TestImportProxyConfig:
         """AC8: present as config, empty — no code path reads it (grepped by hand; see
         the implementation report), so there is nothing to wire a test against."""
         assert config.setting("import", "proxy_url") == ""
+
+
+class TestImportUrlSafety:
+    """Repair cycle 1, blocker 1 (SSRF). R3 proved `platform="youtube"` paired with a
+    literal cloud metadata IP was accepted and stored verbatim, and the importer's
+    direct, unproxied egress (ADR 0002/KAN-37) would shell straight out to it. One test
+    per rejection class, plus R3's exact repro string, plus a positive control."""
+
+    def test_rejects_a_non_https_scheme(self, client, sign_in_as, config):
+        sign_in_as("creator@example.com")
+
+        response = client.post(
+            "/source-videos", json=_import_request(url="http://youtube.com/watch?v=abc123")
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == config.public["copy"]["import"]["invalid_url"]
+
+    def test_rejects_a_host_that_does_not_match_the_declared_platform(
+        self, client, sign_in_as, config
+    ):
+        sign_in_as("creator@example.com")
+
+        response = client.post(
+            "/source-videos",
+            json=_import_request(platform="youtube", url="https://evil.example.com/watch"),
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == config.public["copy"]["import"]["invalid_url"]
+
+    def test_rejects_a_literal_cloud_metadata_ip_as_the_host(self, client, sign_in_as, config):
+        sign_in_as("creator@example.com")
+
+        response = client.post(
+            "/source-videos",
+            json=_import_request(platform="youtube", url="https://169.254.169.254/"),
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == config.public["copy"]["import"]["invalid_url"]
+
+    def test_rejects_the_exact_r3_metadata_endpoint_repro_string(
+        self, client, sign_in_as, config
+    ):
+        """Verbatim regression test for R3's repro."""
+        sign_in_as("creator@example.com")
+
+        response = client.post(
+            "/source-videos",
+            json=_import_request(
+                platform="youtube",
+                url="http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+            ),
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == config.public["copy"]["import"]["invalid_url"]
+
+    def test_rejects_a_literal_private_ip_as_the_host(self, client, sign_in_as, config):
+        sign_in_as("creator@example.com")
+
+        response = client.post(
+            "/source-videos",
+            json=_import_request(platform="youtube", url="https://10.0.0.5/watch"),
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == config.public["copy"]["import"]["invalid_url"]
+
+    def test_rejects_an_allowed_hostname_that_resolves_inward(
+        self, client, sign_in_as, config, monkeypatch
+    ):
+        """A hostname can pass the platform-host allowlist and still resolve to an
+        internal address (DNS rebinding, a stale/misconfigured allowlist entry, ...) —
+        belt and braces beyond the string-only checks above."""
+        sign_in_as("creator@example.com")
+        monkeypatch.setattr(
+            "vidrezo.api.routes.source_video._resolve_addresses",
+            lambda host: ["169.254.169.254"],
+        )
+
+        response = client.post("/source-videos", json=_import_request())
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == config.public["copy"]["import"]["invalid_url"]
+
+    def test_accepts_a_valid_https_url_for_its_declared_platform(self, client, sign_in_as):
+        sign_in_as("creator@example.com")
+
+        response = client.post("/source-videos", json=_import_request())
+
+        assert response.status_code == 201
+
+
+class TestImportSizeAndDurationCaps:
+    """Repair cycle 1: blocker 2's per-item ceiling and should-fix 5's duration cap.
+    Both are only knowable after the fetch (an import has no declared_bytes the way an
+    upload does), so — decision, stated: reject after measuring, not abort mid-fetch.
+    Aborting mid-download needs the real yt-dlp adapter to track progress and kill the
+    subprocess partway through, which is real vendor-specific mechanics this suite could
+    not verify either way (only FakeSourceFetch runs in tests) — reject-after-measuring
+    is the same shape the upload path already uses (probe completes, then the limit is
+    checked), keeps engine/source_video.py's two probe functions symmetric, and records
+    an accurate bytes_fetched/duration_seconds for the audit trail regardless of outcome.
+    """
+
+    def test_a_fetch_over_the_5gb_backstop_reaches_receive_failed_naming_the_limit(
+        self, client, sign_in_as, drain, source_fetch, config
+    ):
+        sign_in_as("creator@example.com")
+        max_bytes = config.setting("source_video", "max_bytes")
+        url = _import_request()["url"]
+        source_fetch.results[url] = FetchResult(
+            duration_seconds=60.0, bytes_fetched=max_bytes + 1, client="visionos"
+        )
+
+        created = client.post("/source-videos", json=_import_request()).json()
+        drain()
+
+        read = client.get(f"/source-videos/{created['id']}").json()
+        assert read["stage"] == "receive_failed"
+        assert "5 GB" in read["message"]
+
+    def test_a_fetch_exactly_at_the_5gb_backstop_reaches_ready(
+        self, client, sign_in_as, drain, source_fetch, config
+    ):
+        sign_in_as("creator@example.com")
+        max_bytes = config.setting("source_video", "max_bytes")
+        url = _import_request()["url"]
+        source_fetch.results[url] = FetchResult(
+            duration_seconds=60.0, bytes_fetched=max_bytes, client="visionos"
+        )
+
+        created = client.post("/source-videos", json=_import_request()).json()
+        drain()
+
+        assert client.get(f"/source-videos/{created['id']}").json()["stage"] == "ready"
+
+    def test_an_oversized_fetch_is_still_recorded_as_succeeded_not_a_platform_refusal(
+        self, client, sign_in_as, drain, source_fetch, config, clean_database
+    ):
+        """The fetch itself worked — the Source Video is refused on policy grounds, not
+        because the platform blocked anything. Recording this as "refused" would pollute
+        AC7's per-platform bot-wall signal (KAN-78's 25% trip-wire) with a self-inflicted
+        policy rejection that has nothing to do with platform reliability."""
+        from vidrezo.api import store as api_store
+
+        sign_in_as("creator@example.com")
+        max_bytes = config.setting("source_video", "max_bytes")
+        url = _import_request()["url"]
+        source_fetch.results[url] = FetchResult(
+            duration_seconds=60.0, bytes_fetched=max_bytes + 1, client="visionos"
+        )
+
+        client.post("/source-videos", json=_import_request())
+        drain()
+
+        with clean_database.connection() as conn:
+            attempts = api_store.import_attempts_for_platform(conn, platform="youtube")
+        assert attempts[0].outcome == "succeeded"
+        assert attempts[0].bytes_fetched == max_bytes + 1
+
+    def test_a_15_hour_fetch_reaches_receive_failed_naming_the_limit(
+        self, client, sign_in_as, drain, source_fetch, config
+    ):
+        """R3: a 15-hour fetch was marked ready with no failure reason under the
+        cycle-1 code — imports inherited no duration cap at all."""
+        sign_in_as("creator@example.com")
+        url = _import_request()["url"]
+        source_fetch.results[url] = FetchResult(
+            duration_seconds=15 * 3600, bytes_fetched=1_000_000, client="visionos"
+        )
+
+        created = client.post("/source-videos", json=_import_request()).json()
+        drain()
+
+        read = client.get(f"/source-videos/{created['id']}").json()
+        assert read["stage"] == "receive_failed"
+        assert "3 hour" in read["message"]
+
+    def test_a_fetch_exactly_at_the_duration_limit_reaches_ready(
+        self, client, sign_in_as, drain, source_fetch, config
+    ):
+        sign_in_as("creator@example.com")
+        max_seconds = config.setting("source_video", "max_duration_seconds")
+        url = _import_request()["url"]
+        source_fetch.results[url] = FetchResult(
+            duration_seconds=float(max_seconds), bytes_fetched=1_000_000, client="visionos"
+        )
+
+        created = client.post("/source-videos", json=_import_request()).json()
+        drain()
+
+        assert client.get(f"/source-videos/{created['id']}").json()["stage"] == "ready"
+
+
+class TestImportAttemptAppendOnly:
+    """Repair cycle 1, blocker 4: D3 called import_attempt append-only, but nothing
+    enforced it — a plain UPDATE/DELETE succeeded. Both AC6 (the monthly cap) and
+    KAN-78's 25% trip-wire read this table as ground truth; it must be un-rewritable,
+    the identical guarantee credit_entry already carries (see TestAppendOnly,
+    tests/test_credit_ledger.py)."""
+
+    def test_updating_an_import_attempt_row_is_rejected_by_the_database(
+        self, client, sign_in_as, drain, clean_database
+    ):
+        from vidrezo.api import store as api_store
+
+        sign_in_as("creator@example.com")
+        client.post("/source-videos", json=_import_request())
+        drain()
+        with clean_database.connection() as conn:
+            attempt_id = api_store.import_attempts_for_platform(conn, platform="youtube")[0].id
+
+        with pytest.raises(Exception, match="append-only"):
+            with clean_database.connection() as conn:
+                conn.execute(
+                    "UPDATE import_attempt SET bytes_fetched = 0 WHERE id = %s", (attempt_id,)
+                )
+
+    def test_deleting_an_import_attempt_row_is_rejected_by_the_database(
+        self, client, sign_in_as, drain, clean_database
+    ):
+        from vidrezo.api import store as api_store
+
+        sign_in_as("creator@example.com")
+        client.post("/source-videos", json=_import_request())
+        drain()
+        with clean_database.connection() as conn:
+            attempt_id = api_store.import_attempts_for_platform(conn, platform="youtube")[0].id
+
+        with pytest.raises(Exception, match="append-only"):
+            with clean_database.connection() as conn:
+                conn.execute("DELETE FROM import_attempt WHERE id = %s", (attempt_id,))

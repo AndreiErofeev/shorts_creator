@@ -108,6 +108,12 @@ def _handle_platform_fetch(context: JobContext, row: api_store.SourceVideoRow) -
         )
         return
 
+    # Repair cycle 1, blocker 2/should-fix 5: the fetch itself succeeded (outcome stays
+    # "succeeded" — this is not a platform refusal, so it must not pollute AC7's per-
+    # platform bot-wall signal), but fetch_and_probe may still have found the result over
+    # the 5 GB/3-hour Source Video limits, in which case receive_failed_reason carries
+    # that message and the Source Video reaches receive_failed exactly like an oversized
+    # or overlong upload does.
     api_store.insert_import_attempt(
         context.conn,
         source_video_id=row.id,
@@ -122,7 +128,7 @@ def _handle_platform_fetch(context: JobContext, row: api_store.SourceVideoRow) -
         context.conn,
         source_video_id=row.id,
         duration_seconds=result.duration_seconds,
-        receive_failed_reason=None,
+        receive_failed_reason=result.receive_failed_reason,
     )
 
 

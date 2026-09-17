@@ -136,6 +136,20 @@ def config():
     return load_config()
 
 
+@pytest.fixture(autouse=True)
+def _fake_import_dns(monkeypatch):
+    """SSRF defence (repair cycle 1, blocker 1) does one real DNS lookup per import
+    creation — faked here so the whole suite stays hermetic and independent of outbound
+    network access, exactly like every vendor call this suite fakes at a port. "8.8.8.8"
+    is a real, unambiguously public address (not private/loopback/link-local/reserved/
+    multicast). TestImportUrlSafety overrides this per-test to drive the "resolves
+    inward" rejection path deliberately.
+    """
+    monkeypatch.setattr(
+        "vidrezo.api.routes.source_video._resolve_addresses", lambda host: ["8.8.8.8"]
+    )
+
+
 @pytest.fixture
 def clock():
     return FakeClock()

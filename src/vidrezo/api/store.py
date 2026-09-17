@@ -279,18 +279,39 @@ def import_attempts_for_platform(conn: Connection, *, platform: str) -> list[Imp
     return [ImportAttemptRow(*row) for row in rows]
 
 
-def import_bytes_for_account_since(
-    conn: Connection, *, account_id: UUID, since: datetime, until: datetime
+def import_capacity_used_bytes(
+    conn: Connection, *, account_id: UUID, since: datetime, until: datetime, max_item_bytes: int
 ) -> int:
-    """The monthly cap's own read (AC6) — same account-scoped SUM shape as
-    balance_for_account, below, scoped additionally to [since, until).
+    """The monthly cap's own read (AC6): completed usage this month, plus a worst-case
+    reservation (`max_item_bytes`) for every import Job this account has created but not
+    yet finished (queued/running).
+
+    Repair cycle 1, blocker 2 (R3): a completed-usage-only SUM left a gap open with *no
+    race required* — several imports created back-to-back, none of them drained yet, all
+    read the same unchanged completed total and all passed. A job now counts against the
+    cap the instant it is created, not once its fetch finishes; it drops out of the
+    reservation the moment it reaches a terminal status, at which point its real
+    bytes_fetched (if any) is already counted by the completed half instead — "pending"
+    and "completed" are mutually exclusive by construction, so nothing is double-counted.
+    Call this only inside the advisory-lock scope in api/routes/source_video.py
+    (_create_import) — mirrors insert_credit_entry's lock-then-SUM pattern (api/store.py)
+    so a concurrent second caller's read reflects the first caller's Job insert instead of
+    racing it.
     """
-    row = conn.execute(
+    completed_row = conn.execute(
         "SELECT COALESCE(SUM(bytes_fetched), 0) FROM import_attempt"
         " WHERE account_id = %s AND created_at >= %s AND created_at < %s",
         (account_id, since, until),
     ).fetchone()
-    return row[0]
+    pending_row = conn.execute(
+        "SELECT COUNT(*) FROM job"
+        " JOIN source_video ON source_video.id = job.reference_id"
+        " WHERE job.reference_type = 'source_video' AND job.kind = 'import'"
+        "   AND job.status IN ('queued', 'running')"
+        "   AND source_video.account_id = %s AND source_video.kind = 'import'",
+        (account_id,),
+    ).fetchone()
+    return completed_row[0] + pending_row[0] * max_item_bytes
 
 
 @dataclass(frozen=True)
