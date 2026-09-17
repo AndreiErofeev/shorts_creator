@@ -11,6 +11,8 @@ from uuid import UUID, uuid4
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
+from vidrezo.domain.jobs import JobStatus
+
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
@@ -48,28 +50,54 @@ def insert_job(
     """Insert a queued Job, or hand back the id of the Job an earlier call already made.
 
     `job`'s `UNIQUE (kind, idempotency_key, attempt)` constraint (migrations/0001) is what
-    makes this safe: a caller that supplies the same idempotency_key for the same kind
-    collides on INSERT instead of minting a second row, and DO NOTHING + the fallback SELECT
-    turn that collision into "return the existing Job" rather than an IntegrityError. Callers
-    that pass no idempotency_key (e.g. mail Jobs) are unaffected — NULL never conflicts with
-    NULL, so every call inserts. attempt is never set explicitly here (nothing in this
-    codebase yet retries a Job), so it is always the column default of 1; the fallback SELECT
-    matches on that same default.
+    makes this safe, but only once `attempt` is actually used: a caller that supplies the
+    same idempotency_key for the same kind must collide on INSERT while an earlier attempt
+    for that key is still queued/running/succeeded (duplicate suppression), but must be able
+    to mint a new attempt once the latest one has reached terminal `failed` — otherwise a
+    failed import could never be retried (KAN-89 regression). So this first looks up the
+    latest attempt for (kind, idempotency_key): non-failed means "return it unchanged";
+    failed means "insert attempt + 1". Only then does the INSERT run, still guarded by
+    ON CONFLICT DO NOTHING + a fallback SELECT so a second caller racing the same decision
+    collides onto the first caller's row instead of minting a duplicate. Callers that pass
+    no idempotency_key (e.g. mail Jobs) never take the lookup branch — NULL never conflicts
+    with NULL, so every call inserts a fresh attempt-1 row, exactly as before.
     """
+    attempt = 1
+    if idempotency_key is not None:
+        latest = conn.execute(
+            "SELECT id, status, attempt FROM job WHERE kind = %s AND idempotency_key = %s"
+            " ORDER BY attempt DESC LIMIT 1",
+            (kind, idempotency_key),
+        ).fetchone()
+        if latest is not None:
+            latest_id, latest_status, latest_attempt = latest
+            if latest_status != JobStatus.FAILED:
+                return latest_id
+            attempt = latest_attempt + 1
+
     job_id = uuid4()
     row = conn.execute(
         "INSERT INTO job (id, kind, status, payload, reference_type, reference_id,"
-        " idempotency_key, queued_at)"
-        " VALUES (%s, %s, 'queued', %s, %s, %s, %s, %s)"
+        " idempotency_key, attempt, queued_at)"
+        " VALUES (%s, %s, 'queued', %s, %s, %s, %s, %s, %s)"
         " ON CONFLICT (kind, idempotency_key, attempt) DO NOTHING"
         " RETURNING id",
-        (job_id, kind, Jsonb(payload), reference_type, reference_id, idempotency_key, now),
+        (
+            job_id,
+            kind,
+            Jsonb(payload),
+            reference_type,
+            reference_id,
+            idempotency_key,
+            attempt,
+            now,
+        ),
     ).fetchone()
     if row is not None:
         return row[0]
     existing = conn.execute(
-        "SELECT id FROM job WHERE kind = %s AND idempotency_key = %s AND attempt = 1",
-        (kind, idempotency_key),
+        "SELECT id FROM job WHERE kind = %s AND idempotency_key = %s AND attempt = %s",
+        (kind, idempotency_key, attempt),
     ).fetchone()
     return existing[0]
 

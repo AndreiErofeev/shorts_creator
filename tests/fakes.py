@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from vidrezo.ports.blob_store import NoSuchUpload
 from vidrezo.ports.mailer import Mail
 from vidrezo.ports.media import ProbeResult
 from vidrezo.ports.queue import QueueMessage
@@ -105,12 +106,17 @@ class FakeBlobStore:
         return f"https://fake-s3/{key}?uploadId={upload_id}&partNumber={part_number}"
 
     def list_parts(self, key: str, upload_id: str) -> list[int]:
+        # Real S3 raises NoSuchUpload from ListParts once an upload is finalized or
+        # aborted; complete_multipart_upload/abort_multipart_upload below both drop the
+        # upload_id for exactly that reason, so this models the same failure.
+        if upload_id not in self.multipart_uploads:
+            raise NoSuchUpload(f"no such upload: {upload_id}")
         return sorted(self.multipart_uploads[upload_id])
 
     def complete_multipart_upload(
         self, key: str, upload_id: str, parts: list[dict[str, Any]]
     ) -> None:
-        self.multipart_uploads[upload_id] = [p["PartNumber"] for p in parts]
+        del self.multipart_uploads[upload_id]
         self.objects[key] = b""
 
     def abort_multipart_upload(self, key: str, upload_id: str) -> None:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from vidrezo.ports.blob_store import BlobStore, S3BlobStore, UploadPart
+from vidrezo.ports.blob_store import BlobStore, NoSuchUpload, S3BlobStore, UploadPart
 from vidrezo.ports.clock import Clock, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer, SmtpMailer
 from vidrezo.ports.media import FfmpegMedia, Media, ProbeResult
@@ -22,6 +22,7 @@ __all__ = [
     "Mail",
     "Mailer",
     "Media",
+    "NoSuchUpload",
     "Ports",
     "ProbeResult",
     "QueueMessage",

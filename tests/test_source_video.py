@@ -193,6 +193,31 @@ class TestOrphanedUploadOnCreateFailure:
         assert len(blob_store.aborted) == 1
         assert blob_store.multipart_uploads == {}
 
+    def test_a_failing_abort_does_not_mask_the_original_insert_error(
+        self, client, sign_in_as, blob_store, monkeypatch
+    ):
+        """R3 (KAN-89 repair 2): the cleanup abort in create_source_video's except block used
+        to be a bare call followed by `raise` — if the abort itself raised (real S3
+        NoSuchUpload/ClientError/network), that bare `raise` was never reached and the
+        original DB error was only reachable via `__context__`. The abort must be
+        best-effort so the original exception is always what actually propagates.
+        """
+        sign_in_as("creator@example.com")
+
+        def broken_insert(*args, **kwargs):
+            raise RuntimeError("db insert failed")
+
+        def broken_abort(*args, **kwargs):
+            raise RuntimeError("NoSuchUpload: abort failed too")
+
+        monkeypatch.setattr(
+            "vidrezo.api.routes.source_video.store.insert_source_video", broken_insert
+        )
+        monkeypatch.setattr(blob_store, "abort_multipart_upload", broken_abort)
+
+        with pytest.raises(RuntimeError, match="db insert failed"):
+            client.post("/source-videos", json=_upload_request())
+
 
 class TestAbandonedUpload:
     def test_an_abandoned_upload_is_abortable_and_leaves_no_charge(
@@ -294,11 +319,12 @@ class TestUploadResumeEdgeCases:
     def test_resume_after_the_upload_already_completed_does_not_error(
         self, client, sign_in_as, blob_store, drain, media
     ):
-        """Documents current behaviour only. Real S3 raises NoSuchUpload from ListParts once
-        an upload has been finalized with CompleteMultipartUpload; FakeBlobStore does not
-        model that (list_parts just reads the dict complete_multipart_upload last wrote), so
-        a 200 here proves the route survives a late resume request against the fake — it
-        does NOT prove parity with real S3's post-completion behaviour. See the test report.
+        """R2 (KAN-89 repair 2): FakeBlobStore.list_parts now raises NoSuchUpload once an
+        upload has been finalized, the way real S3's ListParts does — it used to return the
+        dict complete_multipart_upload last wrote, which hid that resume_upload had no
+        try/except around list_parts and would 500 against real S3. The route now catches
+        NoSuchUpload and returns the same graceful "nothing left to upload" answer, so this
+        200 proves actual parity with S3, not just survival against a lenient fake.
         """
         sign_in_as("creator@example.com")
         created = client.post("/source-videos", json=_upload_request()).json()
@@ -307,6 +333,29 @@ class TestUploadResumeEdgeCases:
         client.post(f"/source-videos/{source_video_id}/complete")
         drain()
         assert client.get(f"/source-videos/{source_video_id}").json()["stage"] == "ready"
+
+        resumed = client.get(f"/source-videos/{source_video_id}/upload")
+
+        assert resumed.status_code == 200
+        assert resumed.json() == {
+            "completed_parts": [],
+            "upload": {
+                "key": created["upload"]["key"],
+                "upload_id": created["upload"]["upload_id"],
+                "parts": [],
+            },
+        }
+
+    def test_resume_after_the_upload_was_aborted_does_not_error(
+        self, client, sign_in_as, blob_store
+    ):
+        """The same NoSuchUpload path, reached via abort instead of completion — S3 raises
+        it from ListParts after AbortMultipartUpload too, not just after a successful
+        finalize."""
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = created["id"]
+        blob_store.abort_multipart_upload(created["upload"]["key"], created["upload"]["upload_id"])
 
         resumed = client.get(f"/source-videos/{source_video_id}/upload")
 
@@ -442,6 +491,54 @@ class TestImportHandlerFailure:
         assert read["duration_seconds"] is None
 
 
+class TestFailedImportCanBeRetried:
+    """R1 (KAN-89 repair 2): insert_job used to always insert at attempt=1, so
+    `UNIQUE (kind, idempotency_key, attempt)` bound a Source Video to exactly one Job row
+    for its whole lifetime — including after that Job reached terminal `failed`. A client
+    that did exactly what AC3 promises (upload the missing part, call /complete again) got
+    202 back, but insert_job's ON CONFLICT DO NOTHING just handed back the same failed row;
+    the route re-enqueued it, and claim()'s `WHERE status = 'queued'` refused it, so the
+    retry was silently dropped and the video stayed `receive_failed` forever. This drives
+    the full sequence — fail, resume, complete again, drain — and checks it actually reaches
+    `ready`.
+    """
+
+    def test_a_failed_import_can_be_retried_after_the_missing_part_lands(
+        self, client, sign_in_as, blob_store, drain, queue, media
+    ):
+        sign_in_as("creator@example.com")
+        part_size = 8 * 1024 * 1024
+        created = client.post(
+            "/source-videos", json=_upload_request(declared_bytes=part_size * 2 + 1000)
+        ).json()
+        source_video_id = created["id"]
+        upload_id = created["upload"]["upload_id"]
+
+        # Only 2 of the 3 required parts land, so the import Job fails.
+        blob_store.mark_parts_uploaded(upload_id, [1, 2])
+        first_complete = client.post(f"/source-videos/{source_video_id}/complete")
+        assert first_complete.status_code == 202
+        drain()
+
+        failed = client.get(f"/source-videos/{source_video_id}").json()
+        assert failed["stage"] == "receive_failed"
+        assert queue.dead_lettered != []
+
+        # The client does exactly what AC3 promises: resume, land the missing part, complete.
+        resumed = client.get(f"/source-videos/{source_video_id}/upload").json()
+        assert [p["part_number"] for p in resumed["upload"]["parts"]] == [3]
+        blob_store.mark_parts_uploaded(upload_id, [3])
+
+        second_complete = client.post(f"/source-videos/{source_video_id}/complete")
+        assert second_complete.status_code == 202
+
+        handled = drain()
+        assert handled == 1  # the retry's new attempt was actually claimed and run
+
+        ready = client.get(f"/source-videos/{source_video_id}").json()
+        assert ready["stage"] == "ready"
+
+
 class TestImportJobRedelivery:
     def test_a_second_delivery_of_the_same_import_job_does_not_reprobe(
         self, client, sign_in_as, blob_store, queue, drain, media
@@ -541,6 +638,23 @@ class TestLatestJobOrdering:
     (the same "arrangement, not the thing under test" use of `store` as conftest's
     `insert_token`), then pins the derived stage to the Job inserted *second*. seq
     (migrations/0005) is what makes that pin a guarantee rather than an accident.
+
+    R4 (KAN-89 repair 2): as originally written this test could not fail. `job_reference_idx`
+    is `(reference_type, reference_id, queued_at DESC, seq DESC)` from migrations/0005, which
+    ships in this same branch — so in every real test run Postgres serves this query via an
+    Index Scan on that index, and an Index Scan walks rows in the index's own order (seq DESC
+    among ties) *regardless of what the query's ORDER BY clause actually lists*. That means
+    even the unfixed `"ORDER BY queued_at DESC"` (no seq) came back correct by accident of
+    the chosen plan, not because the query text pins a tiebreaker — a reviewer confirmed the
+    old query returns the wrong (older) row 20/20 trials once the planner is forced off that
+    index. `SET LOCAL enable_indexscan/enable_bitmapscan = off` below forces the same
+    Seq Scan + explicit Sort a cost-based planner is always free to choose (a bigger table, a
+    different Postgres version, a stale ANALYZE), so the assertion is now driven by the query
+    text alone. `SET LOCAL` is scoped to this transaction, so nothing leaks onto the shared
+    session-scoped pool for other tests. `latest_job_for` is called directly (not through
+    `client.get`, which would run on its own transaction/connection and drop the forced
+    plan) so the forced-plan assertion is airtight; the original end-to-end stage assertion
+    is kept alongside it, unforced, as it stood before.
     """
 
     def test_a_queued_at_tie_is_broken_by_insertion_order_not_left_undefined(
@@ -587,7 +701,16 @@ class TestLatestJobOrdering:
             )
             job_store.mark_failed(conn, job_id=newer_job_id, error="boom", now=now)
 
+            # Force Seq Scan + Sort so the tie is broken by the query text's own ORDER BY,
+            # not by whichever order an Index Scan happens to walk job_reference_idx in.
+            conn.execute("SET LOCAL enable_indexscan = off")
+            conn.execute("SET LOCAL enable_bitmapscan = off")
+            latest = api_store.latest_job_for(
+                conn, reference_type="source_video", reference_id=source_video_id
+            )
+            # An undefined tie could read back "succeeded" (the older Job). seq
+            # (migrations/0005) makes the later, failed insert win instead, every time.
+            assert latest.status == "failed"
+
         read = client.get(f"/source-videos/{source_video_id}").json()
-        # An undefined tie could read back "ready" (the older, succeeded Job). seq
-        # (migrations/0005) makes the later insert win instead, every time.
         assert read["stage"] == "receive_failed"

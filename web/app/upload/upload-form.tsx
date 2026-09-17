@@ -80,6 +80,8 @@ export function UploadForm({
       }
       if (read.stage === "receive_failed") {
         setStage("failed");
+        // read.message is the one case where the API sends a full sentence instead of a
+        // reason code to map through `copy` — see the note on SourceVideoCopy in config.ts.
         setError(read.message ?? copy.upload_failed);
         return;
       }
@@ -108,6 +110,7 @@ export function UploadForm({
       });
       if (!createResponse.ok) {
         const body = await createResponse.json().catch(() => null);
+        // Same departure as read.message below: the size-limit rejection is server-rendered.
         setError(typeof body?.detail === "string" ? body.detail : copy.upload_failed);
         setStage("error");
         return;

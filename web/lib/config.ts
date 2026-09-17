@@ -19,9 +19,12 @@ export type RedeemCopy = {
 export type SourceVideoCopy = {
   rights_attestation_label: string;
   submit: string;
-  too_large: string;
-  too_long: string;
   upload_failed: string;
+  // No too_large/too_long here, unlike every other copy key: max_bytes and
+  // max_duration_seconds are deliberately excluded from /config (server/source_video in
+  // defaults.toml, enforced by a backend test), so there is no number for a client-held
+  // template to interpolate. The API formats those two full sentences server-side instead
+  // and the frontend echoes response.detail / read.message verbatim — see upload-form.tsx.
 };
 
 export type AppConfig = {

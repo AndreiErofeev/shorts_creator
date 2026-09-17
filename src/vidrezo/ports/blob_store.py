@@ -3,6 +3,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from botocore.exceptions import ClientError
+
+
+class NoSuchUpload(Exception):
+    """The multipart upload id no longer exists: it was already completed or aborted.
+
+    Real S3 raises this (as a ClientError with code NoSuchUpload) from ListParts once a
+    multipart upload is finalized — a resume issued after the fact must not surface that
+    as a server error.
+    """
+
 
 @dataclass(frozen=True)
 class UploadPart:
@@ -76,7 +87,12 @@ class S3BlobStore:
             kwargs: dict[str, Any] = {"Bucket": self.bucket, "Key": key, "UploadId": upload_id}
             if marker is not None:
                 kwargs["PartNumberMarker"] = marker
-            response = self.client.list_parts(**kwargs)
+            try:
+                response = self.client.list_parts(**kwargs)
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "NoSuchUpload":
+                    raise NoSuchUpload(str(error)) from error
+                raise
             parts.extend(response.get("Parts", []))
             if not response.get("IsTruncated"):
                 return parts

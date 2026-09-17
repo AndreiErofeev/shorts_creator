@@ -12,7 +12,7 @@ from vidrezo.api.deps import get_config, get_current_account, get_pool, get_port
 from vidrezo.config import Config
 from vidrezo.domain.jobs import JobKind
 from vidrezo.domain.source_video import LatestJob, exceeds_byte_limit, part_count, stage_for
-from vidrezo.ports import Ports
+from vidrezo.ports import NoSuchUpload, Ports
 
 router = APIRouter(prefix="/source-videos")
 
@@ -88,7 +88,12 @@ def create_source_video(
         # The multipart upload above is a real, billable S3 object with no row to make it
         # resumable, abortable or sweepable (AC7) if this row never lands — clean it up now
         # rather than leaving an orphan only a bucket lifecycle rule would eventually catch.
-        ports.blob_store.abort_multipart_upload(key, upload_id)
+        # Best-effort: if the abort itself fails (real S3 NoSuchUpload/ClientError/network),
+        # the original exception below must still be the one that propagates.
+        try:
+            ports.blob_store.abort_multipart_upload(key, upload_id)
+        except Exception:
+            pass
         raise
 
     return {
@@ -114,7 +119,15 @@ def resume_upload(
     with pool.connection() as conn:
         row = _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
 
-    completed = sorted(ports.blob_store.list_parts(row.blob_key, row.upload_id))
+    try:
+        completed = sorted(ports.blob_store.list_parts(row.blob_key, row.upload_id))
+    except NoSuchUpload:
+        # The upload was already finalized (or aborted) — real S3 raises NoSuchUpload from
+        # ListParts once that happens. Nothing is left to resume.
+        return {
+            "completed_parts": [],
+            "upload": {"key": row.blob_key, "upload_id": row.upload_id, "parts": []},
+        }
     part_size_bytes = config.public["source_video"]["part_size_bytes"]
     total = part_count(row.declared_bytes, part_size_bytes)
     missing = [number for number in range(1, total + 1) if number not in completed]
