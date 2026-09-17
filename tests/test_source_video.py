@@ -523,3 +523,71 @@ class TestDuplicateCompleteRequest:
         read = client.get(f"/source-videos/{source_video_id}").json()
         assert read["duration_seconds"] == 55.0
         assert read["stage"] == "ready"  # no regression to receive_failed
+
+
+class TestLatestJobOrdering:
+    """D2: `latest_job_for`'s "ORDER BY queued_at DESC" ties whenever two Jobs share a
+    queued_at — a coarse wall clock, or two inserts sharing one caller-supplied `now`, as
+    below. SQL's ORDER BY makes no promise about tie order beyond the columns actually
+    listed (Postgres is free to return either row, and a different query plan — a parallel
+    or bitmap scan, a different index, a future Postgres version — can pick differently);
+    AC6's stage derivation depends on "the latest Job" being well-defined, so an unlisted
+    tiebreaker leaves that derivation unspecified even though this one, single-connection,
+    no-concurrency harness happens to come back "correct" today with or without the fix —
+    which is exactly the failure mode: a tie's outcome not being something the code controls.
+
+    D1's fix means the public API can now only ever produce one Job per Source Video, so a
+    tie can no longer be driven through it — this arranges one directly via `store.insert_job`
+    (the same "arrangement, not the thing under test" use of `store` as conftest's
+    `insert_token`), then pins the derived stage to the Job inserted *second*. seq
+    (migrations/0005) is what makes that pin a guarantee rather than an accident.
+    """
+
+    def test_a_queued_at_tie_is_broken_by_insertion_order_not_left_undefined(
+        self, client, sign_in_as, clean_database, ports
+    ):
+        from uuid import UUID
+
+        from vidrezo.api import store as api_store
+        from vidrezo.domain.jobs import JobKind
+        from vidrezo.jobs import store as job_store
+
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = UUID(created["id"])
+
+        now = ports.clock.now()  # both Jobs below share this instant — a genuine tie
+        with clean_database.connection() as conn:
+            older_job_id = api_store.insert_job(
+                conn,
+                kind=JobKind.IMPORT,
+                payload={},
+                reference_type="source_video",
+                reference_id=source_video_id,
+                idempotency_key="older",
+                now=now,
+            )
+            job_store.mark_succeeded(conn, job_id=older_job_id, now=now)
+            api_store.record_probe_result(
+                conn,
+                source_video_id=source_video_id,
+                duration_seconds=55.0,
+                receive_failed_reason=None,
+            )
+
+            # Inserted after the row above, same queued_at: this is the true "latest".
+            newer_job_id = api_store.insert_job(
+                conn,
+                kind=JobKind.IMPORT,
+                payload={},
+                reference_type="source_video",
+                reference_id=source_video_id,
+                idempotency_key="newer",
+                now=now,
+            )
+            job_store.mark_failed(conn, job_id=newer_job_id, error="boom", now=now)
+
+        read = client.get(f"/source-videos/{source_video_id}").json()
+        # An undefined tie could read back "ready" (the older, succeeded Job). seq
+        # (migrations/0005) makes the later insert win instead, every time.
+        assert read["stage"] == "receive_failed"

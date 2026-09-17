@@ -187,9 +187,15 @@ class LatestJobRow:
 def latest_job_for(
     conn: Connection, *, reference_type: str, reference_id: UUID
 ) -> LatestJobRow | None:
+    """The most recently queued Job for this reference.
+
+    `seq` (migrations/0005) breaks ties queued_at alone cannot: it is assigned by Postgres
+    at insert time and strictly increases with insertion order, so "queued_at DESC, seq DESC"
+    always has exactly one answer, even when two Jobs share a queued_at.
+    """
     row = conn.execute(
         "SELECT kind, status FROM job WHERE reference_type = %s AND reference_id = %s"
-        " ORDER BY queued_at DESC LIMIT 1",
+        " ORDER BY queued_at DESC, seq DESC LIMIT 1",
         (reference_type, reference_id),
     ).fetchone()
     return LatestJobRow(kind=row[0], status=row[1]) if row else None
