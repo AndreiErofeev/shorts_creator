@@ -153,6 +153,10 @@ def complete_source_video_upload(
             payload=payload,
             reference_type="source_video",
             reference_id=row.id,
+            # One import per Source Video: a duplicate complete (browser retry, or the
+            # eventual SQS-driven caller) collides on this key instead of minting a second
+            # Job that would race the first one against real S3 (D1 / KAN-89).
+            idempotency_key=str(row.id),
             now=now,
         )
 

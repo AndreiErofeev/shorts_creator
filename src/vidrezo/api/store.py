@@ -42,15 +42,36 @@ def insert_job(
     payload: dict[str, Any],
     reference_type: str | None = None,
     reference_id: UUID | None = None,
+    idempotency_key: str | None = None,
     now: datetime,
 ) -> UUID:
+    """Insert a queued Job, or hand back the id of the Job an earlier call already made.
+
+    `job`'s `UNIQUE (kind, idempotency_key, attempt)` constraint (migrations/0001) is what
+    makes this safe: a caller that supplies the same idempotency_key for the same kind
+    collides on INSERT instead of minting a second row, and DO NOTHING + the fallback SELECT
+    turn that collision into "return the existing Job" rather than an IntegrityError. Callers
+    that pass no idempotency_key (e.g. mail Jobs) are unaffected — NULL never conflicts with
+    NULL, so every call inserts. attempt is never set explicitly here (nothing in this
+    codebase yet retries a Job), so it is always the column default of 1; the fallback SELECT
+    matches on that same default.
+    """
     job_id = uuid4()
-    conn.execute(
-        "INSERT INTO job (id, kind, status, payload, reference_type, reference_id, queued_at)"
-        " VALUES (%s, %s, 'queued', %s, %s, %s, %s)",
-        (job_id, kind, Jsonb(payload), reference_type, reference_id, now),
-    )
-    return job_id
+    row = conn.execute(
+        "INSERT INTO job (id, kind, status, payload, reference_type, reference_id,"
+        " idempotency_key, queued_at)"
+        " VALUES (%s, %s, 'queued', %s, %s, %s, %s, %s)"
+        " ON CONFLICT (kind, idempotency_key, attempt) DO NOTHING"
+        " RETURNING id",
+        (job_id, kind, Jsonb(payload), reference_type, reference_id, idempotency_key, now),
+    ).fetchone()
+    if row is not None:
+        return row[0]
+    existing = conn.execute(
+        "SELECT id FROM job WHERE kind = %s AND idempotency_key = %s AND attempt = 1",
+        (kind, idempotency_key),
+    ).fetchone()
+    return existing[0]
 
 
 def redeem_magic_link_token(conn: Connection, *, token: str, now: datetime) -> str | None:

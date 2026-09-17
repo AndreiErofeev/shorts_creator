@@ -475,23 +475,20 @@ class TestImportJobRedelivery:
 class TestDuplicateCompleteRequest:
     """Not an acceptance criterion by name, but a real gap the objective asked for: what
     happens if the *client* — not SQS — is the one that duplicates a completed Job, by
-    calling POST .../complete twice (a slow-but-successful first response, say)? Unlike a
-    redelivered Job (TestImportJobRedelivery), this makes two distinct Job rows, both
-    legitimately 'queued', both of which run.
+    calling POST .../complete twice (a slow-but-successful first response, say)?
 
-    FakeBlobStore's complete_multipart_upload is plain dict reassignment, so a second call
-    against the same upload_id silently "succeeds" again. Real S3 does not: a second
-    CompleteMultipartUpload against an upload that no longer exists raises NoSuchUpload.
-    This test forces that real failure mode via monkeypatch to show the actual consequence
-    on this codebase today: the second (later-queued) Job fails, and because
-    `latest_job_for` just takes the newest Job row with no notion of "this duplicates
-    already-completed work", the Source Video's derived stage regresses from ready back to
-    receive_failed — even though duration_seconds is already correctly recorded and nothing
-    is actually wrong with the video. This is a genuine defect, not a proof of safety; see
-    the test report.
+    `complete_source_video_upload` now scopes the import Job's `idempotency_key` to the
+    Source Video id, and `job`'s `UNIQUE (kind, idempotency_key, attempt)` constraint (already
+    in migrations/0001) makes the second insert a no-op that hands back the first Job's id
+    instead of minting a second row. So a second POST .../complete never produces two
+    competing Job rows — the real-S3 NoSuchUpload failure mode this test used to force (a
+    second, independent CompleteMultipartUpload call) can no longer happen, because there is
+    only ever one Job, hence only ever one call to complete_multipart_upload. The monkeypatch
+    stays as a tripwire: if a regression ever did create a second Job, this would catch it by
+    raising, and the test would go red instead of silently passing.
     """
 
-    def test_a_second_complete_request_can_regress_a_ready_video_to_receive_failed(
+    def test_a_second_complete_request_is_idempotent_and_ready_stays_ready(
         self, client, sign_in_as, blob_store, queue, drain, media, clock, monkeypatch
     ):
         sign_in_as("creator@example.com")
@@ -499,9 +496,11 @@ class TestDuplicateCompleteRequest:
         source_video_id = created["id"]
         blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
 
-        assert client.post(f"/source-videos/{source_video_id}/complete").status_code == 202
-        clock.advance(1)  # so the second Job is unambiguously the "latest" one
-        assert client.post(f"/source-videos/{source_video_id}/complete").status_code == 202
+        first = client.post(f"/source-videos/{source_video_id}/complete")
+        clock.advance(1)  # a real duplicate can arrive any time later, not just same-tick
+        second = client.post(f"/source-videos/{source_video_id}/complete")
+        assert first.status_code == 202
+        assert second.status_code == 202  # duplicate is accepted, not rejected
 
         real_complete = blob_store.complete_multipart_upload
         calls = {"n": 0}
@@ -519,7 +518,8 @@ class TestDuplicateCompleteRequest:
 
         drain()
 
-        assert queue.dead_lettered != []  # the duplicate Job failed, as real S3 would make it
+        assert queue.dead_lettered == []  # no Job ever hit the NoSuchUpload path
+        assert calls["n"] == 1  # only one Job, so only one real finalize call was ever made
         read = client.get(f"/source-videos/{source_video_id}").json()
-        assert read["duration_seconds"] == 55.0  # the correct probe result is still there
-        assert read["stage"] == "receive_failed"  # but the derived stage says otherwise
+        assert read["duration_seconds"] == 55.0
+        assert read["stage"] == "ready"  # no regression to receive_failed
