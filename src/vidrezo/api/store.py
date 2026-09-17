@@ -9,8 +9,16 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg import Connection
+from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
+from vidrezo.domain.credit_ledger import (
+    BELOW_ZERO_SQLSTATE,
+    BalanceWouldGoNegative,
+    CreditEntryKind,
+    UnsafeConnectionForLedgerWrite,
+    would_go_negative,
+)
 from vidrezo.domain.jobs import JobStatus
 
 
@@ -227,3 +235,176 @@ def latest_job_for(
         (reference_type, reference_id),
     ).fetchone()
     return LatestJobRow(kind=row[0], status=row[1]) if row else None
+
+
+def retention_for_account(conn: Connection, *, account_id: UUID) -> tuple[int, int] | None:
+    row = conn.execute(
+        "SELECT source_video_retention_days, clip_retention_days FROM account WHERE id = %s",
+        (account_id,),
+    ).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+# --- Credit Ledger (KAN-88) -------------------------------------------------
+# Append-only: the table itself refuses UPDATE/DELETE (migration 0002).
+# Balance is never a stored column — every read here sums the ledger.
+
+
+def balance_for_account(conn: Connection, *, account_id: UUID) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(amount), 0) FROM credit_entry WHERE account_id = %s",
+        (account_id,),
+    ).fetchone()
+    return row[0]
+
+
+def entries_for_account(conn: Connection, *, account_id: UUID) -> list[tuple]:
+    """The ledger history for an account, newest first — every rule must read from this alone."""
+    return conn.execute(
+        "SELECT id, kind, amount, actor, reference_type, reference_id, note, created_at"
+        " FROM credit_entry WHERE account_id = %s ORDER BY created_at DESC",
+        (account_id,),
+    ).fetchall()
+
+
+def insert_credit_entry(
+    conn: Connection,
+    *,
+    account_id: UUID,
+    kind: str,
+    amount: int,
+    actor: str,
+    reference_type: str,
+    note: str,
+    now: datetime,
+    refusal_message: str | None = None,
+    reference_id: UUID | None = None,
+) -> UUID:
+    """The single choke point every ledger write goes through.
+
+    Any entry whose amount is negative is checked against the account's current
+    balance before it is written — regardless of kind. The below-zero rule used to
+    live only on the Adjustment path, which meant a plain grant_credits(amount=-50)
+    call walked straight past it (KAN-88 repair, defect 1): a mislabelled Grant now
+    gets exactly the same guard as an Adjustment, because it goes through exactly
+    the same code. (A negative amount that would *not* take the balance below zero —
+    a small mislabelled Grant against a large balance, say — is not this function's
+    concern: the database's kind/sign CHECK constraint refuses it outright,
+    independent of the current balance. See migrations/0004_credit_entry_signs.sql.)
+
+    Race-safety (KAN-88 repair, defect 2): a transaction-scoped advisory lock keyed
+    on the account serialises the read-balance/insert pair with any other
+    negative-amount write for that account, so two concurrent calls can never both
+    read the same balance and both succeed. That lock only protects a real
+    transaction — a connection in autocommit mode commits each statement on its own,
+    so the lock would release before the balance is even read. Rather than document
+    that precondition and hope every future caller (KAN-90's admin surface among
+    them) respects it, this refuses outright: a negative-amount write on an
+    autocommit connection raises UnsafeConnectionForLedgerWrite before touching the
+    database at all.
+
+    Defence in depth (KAN-88 repair, decision D-A): the check above is a precondition
+    a caller can still be routed around — a raw INSERT issued on this same connection,
+    bypassing this function entirely, skips it completely. migrations/0007 adds a
+    BEFORE INSERT trigger that recomputes the balance including the new row and RAISEs
+    (SQLSTATE BELOW_ZERO_SQLSTATE) if it would go negative, so no INSERT reaches the
+    table without passing the same rule, applied from live committed state at write
+    time. That trigger is caught here and re-raised as BalanceWouldGoNegative, so a
+    caller of this function sees the identical exception and config-sourced message
+    on both the normal path and the backstop path. The advisory lock above is still
+    required alongside it: under READ COMMITTED a BEFORE INSERT trigger's own SUM
+    only sees committed rows, so two genuinely concurrent transactions can each pass
+    the trigger against the same pre-race balance and both commit — the trigger stops
+    bypass and stale reads, the lock stops that race. Neither layer is redundant.
+    """
+    if amount < 0:
+        if conn.autocommit:
+            raise UnsafeConnectionForLedgerWrite(
+                "a negative-amount ledger write needs a real transaction to check the"
+                " balance safely; this connection has autocommit=True"
+            )
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(account_id),))
+        current_balance = balance_for_account(conn, account_id=account_id)
+        if would_go_negative(current_balance=current_balance, amount=amount):
+            if refusal_message is None:
+                raise ValueError(
+                    "refusal_message is required when the write would take the balance"
+                    " below zero"
+                )
+            raise BalanceWouldGoNegative(refusal_message)
+
+    entry_id = uuid4()
+    try:
+        conn.execute(
+            "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+            " reference_type, reference_id, note, created_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (entry_id, account_id, kind, amount, actor, reference_type, reference_id, note, now),
+        )
+    except pg_errors.DatabaseError as exc:
+        if exc.sqlstate == BELOW_ZERO_SQLSTATE and refusal_message is not None:
+            raise BalanceWouldGoNegative(refusal_message) from exc
+        raise
+    return entry_id
+
+
+def grant_credits(
+    conn: Connection,
+    *,
+    account_id: UUID,
+    amount: int,
+    actor: str,
+    reference_type: str,
+    note: str,
+    now: datetime,
+    refusal_message: str | None = None,
+    reference_id: UUID | None = None,
+) -> UUID:
+    """A Credit Grant. Ordinarily always positive; if `amount` is negative (a
+    mislabelled debit), it goes through insert_credit_entry's below-zero guard and
+    the database's kind/sign CHECK constraint exactly like any other entry — there
+    is no separate, weaker path for Grant.
+    """
+    return insert_credit_entry(
+        conn,
+        account_id=account_id,
+        kind=CreditEntryKind.GRANT,
+        amount=amount,
+        actor=actor,
+        refusal_message=refusal_message,
+        reference_type=reference_type,
+        reference_id=reference_id,
+        note=note,
+        now=now,
+    )
+
+
+def insert_adjustment(
+    conn: Connection,
+    *,
+    account_id: UUID,
+    amount: int,
+    actor: str,
+    refusal_message: str,
+    reference_type: str,
+    reference_id: UUID | None = None,
+    note: str,
+    now: datetime,
+) -> UUID:
+    """An Adjustment: refused, not clamped, if it would take the balance below zero.
+
+    A thin wrapper — insert_credit_entry is the actual choke point; see its
+    docstring for the race-safety and autocommit-refusal guarantees.
+    """
+    return insert_credit_entry(
+        conn,
+        account_id=account_id,
+        kind=CreditEntryKind.ADJUSTMENT,
+        amount=amount,
+        actor=actor,
+        refusal_message=refusal_message,
+        reference_type=reference_type,
+        reference_id=reference_id,
+        note=note,
+        now=now,
+    )

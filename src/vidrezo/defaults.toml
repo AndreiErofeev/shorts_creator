@@ -41,6 +41,14 @@ part_size_bytes = 8388608   # 8 MB, well over S3's 5 MB multipart-part minimum
 poll_interval_ms = 2000     # how often the browser polls GET /source-videos/{id} for stage
 max_resume_attempts = 3     # how many times the browser retries a dropped part upload
 
+[public.copy.account]
+title = "Your account"
+balance_label = "Credit balance"
+source_video_retention_label = "Source videos are kept for {days} days"
+clip_retention_label = "Clips are kept for {days} days"
+not_signed_in = "Sign in to see your account."
+request_failed = "We could not reach Vidrezo just then. Try again."
+
 [server.magic_link]
 token_ttl_seconds = 900
 session_ttl_seconds = 1209600
@@ -66,6 +74,9 @@ default_clip_retention_days = 7
 [server.source_video]
 max_bytes = 5368709120      # 5 GB
 max_duration_seconds = 10800  # 3 hours
+
+[server.credit_ledger]
+adjustment_below_zero_message = "This adjustment would take the balance below zero."
 
 [server.mail.magic_link]
 subject = "Your Vidrezo sign-in link"

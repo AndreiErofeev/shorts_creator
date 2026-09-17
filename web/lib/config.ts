@@ -27,9 +27,23 @@ export type SourceVideoCopy = {
   // and the frontend echoes response.detail / read.message verbatim — see upload-form.tsx.
 };
 
+export type AccountCopy = {
+  title: string;
+  balance_label: string;
+  source_video_retention_label: string;
+  clip_retention_label: string;
+  not_signed_in: string;
+  request_failed: string;
+};
+
 export type AppConfig = {
   stages: Record<string, string>;
-  copy: { sign_in: SignInCopy; redeem: RedeemCopy; source_video: SourceVideoCopy };
+  copy: {
+    sign_in: SignInCopy;
+    redeem: RedeemCopy;
+    source_video: SourceVideoCopy;
+    account: AccountCopy;
+  };
   source_video: {
     part_size_bytes: number;
     poll_interval_ms: number;
