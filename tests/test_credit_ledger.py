@@ -454,6 +454,97 @@ class TestAdjustment:
         assert balance == 10  # unchanged
 
 
+class TestRefusalMessageDefaultsFromConfig:
+    """KAN-111: refusal_message is optional on grant_credits/insert_credit_entry — only
+    insert_adjustment makes it mandatory. A caller that omits it used to get a raw
+    ValueError on the precondition path and a raw psycopg DatabaseError on the trigger
+    backstop path, instead of BalanceWouldGoNegative on either. Both raise sites now
+    fall back to the same config-sourced default (adjustment_below_zero_message) when
+    refusal_message is None, so the docstring's promise — the identical exception on
+    both the normal path and the backstop path — holds even when nothing supplies the
+    string.
+    """
+
+    def test_the_precondition_check_raises_the_domain_exception_not_valueerror_when_omitted(
+        self, clean_database, make_account, grant_credits, ports, config
+    ):
+        """The non-racing path: would_go_negative is decided from a balance read inside
+        this same call, no staleness involved. Before the fix this raised ValueError."""
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 10)
+        refusal_message = config.setting("credit_ledger", "adjustment_below_zero_message")
+
+        with pytest.raises(BalanceWouldGoNegative) as excinfo:
+            with clean_database.connection() as conn:
+                # The pool doesn't reset connection-level state between checkouts, and
+                # another test in this file deliberately leaves a pooled connection with
+                # autocommit=True — this test needs a real transaction, so it cannot
+                # assume the flag's value on a reused one.
+                conn.autocommit = False
+                store.insert_credit_entry(
+                    conn, account_id=account_id, kind="adjustment", amount=-11,
+                    actor="admin:ops", reference_type="admin_note",
+                    note="no refusal_message supplied", now=ports.clock.now(),
+                )
+        assert str(excinfo.value) == refusal_message  # config default, not empty/None
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+        assert balance == 10  # unchanged — the refused write never landed
+
+    def test_the_trigger_backstop_maps_to_the_domain_exception_when_the_message_is_omitted(
+        self, clean_database, make_account, grant_credits, ports, config, monkeypatch
+    ):
+        """Drives the exact divergence KAN-111 was filed for: insert_credit_entry's own
+        precondition check must see a *safe* balance so it walks past the precondition
+        raise and reaches the actual INSERT, where the trigger — checking live committed
+        state, not the precondition's stale read — refuses it. That staleness is forced
+        deterministically, not by hoping a race lands: `balance_for_account` (the exact
+        call insert_credit_entry's precondition makes) is monkeypatched so that, after it
+        captures the true balance, it commits an independent negative write on a second,
+        separate connection — bypassing insert_credit_entry entirely, so it never takes
+        the advisory lock — before handing the now-stale balance back. Same stale-read
+        shape as TestNoOverdraftTrigger.test_the_trigger_refuses_a_write_whose_
+        precondition_check_used_a_stale_balance above, except driven through
+        insert_credit_entry itself, with refusal_message omitted, so only the trigger's
+        SQLSTATE mapping decides what the caller sees.
+        """
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 10)
+        refusal_message = config.setting("credit_ledger", "adjustment_below_zero_message")
+
+        real_balance_for_account = store.balance_for_account
+
+        def stale_balance_for_account(conn, *, account_id):
+            balance = real_balance_for_account(conn, account_id=account_id)
+            with clean_database.connection() as other_conn:
+                other_conn.execute(
+                    "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+                    " reference_type, reference_id, note, created_at)"
+                    " VALUES (%s, %s, 'adjustment', -8, 'racer', 'admin_note', NULL,"
+                    " 'lands inside the precondition window', now())",
+                    (uuid4(), account_id),
+                )
+            return balance  # the reading insert_credit_entry's precondition acts on is now stale
+
+        monkeypatch.setattr(store, "balance_for_account", stale_balance_for_account)
+
+        with pytest.raises(BalanceWouldGoNegative) as excinfo:
+            with clean_database.connection() as conn:
+                conn.autocommit = False  # see the sibling test above — pooled connections leak this
+                store.insert_credit_entry(
+                    conn, account_id=account_id, kind="adjustment", amount=-7,
+                    actor="admin:ops", reference_type="admin_note",
+                    note="stale precondition, no refusal_message", now=ports.clock.now(),
+                )  # refusal_message omitted — exactly the gap KAN-111 closes
+        assert str(excinfo.value) == refusal_message  # config default, not a DatabaseError
+
+        monkeypatch.undo()  # stop stealing an extra -8 on every future balance read
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+        assert balance == 2  # only the -8 racer landed; the stale-precondition write did not
+
+
 class TestNoOverdraftTrigger:
     """KAN-88 repair, decision D-A: a BEFORE INSERT trigger (migrations/0007) is the
     database-level backstop insert_credit_entry's Python guard cannot be. These tests
