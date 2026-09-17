@@ -45,7 +45,8 @@ class BalanceWouldGoNegative(Exception):
     SQLSTATE (BELOW_ZERO_SQLSTATE) is caught and translated at the store seam, so
     callers never see the difference.
 
-    The message is a caller-supplied, user-visible string — per house rule it lives
+    The message is a user-visible string, caller-supplied where a caller passes
+    refusal_message or else the config-sourced default (KAN-111) — either way it lives
     in defaults.toml (`server.credit_ledger.adjustment_below_zero_message`), not here.
     """
 

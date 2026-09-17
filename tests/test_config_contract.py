@@ -33,3 +33,15 @@ class TestConfigContract:
         assert body["source_video"]["part_size_bytes"] == 8388608
         assert "max_bytes" not in body["source_video"]
         assert "max_duration_seconds" not in body["source_video"]
+
+    def test_the_below_zero_refusal_message_key_exists_and_is_non_empty(self, config):
+        """KAN-111 repair, cycle 1: insert_credit_entry's below-zero fallback reads this
+        key straight off an injected Config (server.credit_ledger.adjustment_below_zero_
+        message) with no default and no I/O of its own. A missing key would surface as a
+        raw KeyError in place of BalanceWouldGoNegative — this pins the key's presence
+        and non-emptiness, not just its absence from the public /config surface (see
+        test_never_serves_server_side_tunables above, which only proves the opposite)."""
+        message = config.setting("credit_ledger", "adjustment_below_zero_message")
+
+        assert isinstance(message, str)
+        assert message.strip() != ""

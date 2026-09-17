@@ -22,11 +22,13 @@ class TestBalance:
             store.grant_credits(
                 conn, account_id=account_id, amount=10, actor="admin:ops",
                 reference_type="admin_note", note="starter grant", now=ports.clock.now(),
+                config=config,
             )
             store.insert_adjustment(
                 conn, account_id=account_id, amount=-3, actor="admin:ops",
                 reference_type="admin_note", note="correcting a mischarge", now=ports.clock.now(),
                 refusal_message=config.setting("credit_ledger", "adjustment_below_zero_message"),
+                config=config,
             )
 
         with clean_database.connection() as conn:
@@ -49,7 +51,7 @@ class TestBalance:
 
 class TestLedgerEntry:
     def test_an_entry_carries_kind_amount_actor_reference_and_note(
-        self, clean_database, make_account, ports
+        self, clean_database, make_account, ports, config
     ):
         account_id = make_account("creator@example.com")
         reference_id = make_account("referenced-by-invite@example.com")
@@ -64,6 +66,7 @@ class TestLedgerEntry:
                 reference_id=reference_id,
                 note="invite bonus",
                 now=ports.clock.now(),
+                config=config,
             )
 
         with clean_database.connection() as conn:
@@ -78,7 +81,7 @@ class TestLedgerEntry:
         assert note == "invite bonus"
 
     def test_an_ad_hoc_entry_with_no_upstream_object_round_trips_with_admin_note_type(
-        self, clean_database, make_account, ports
+        self, clean_database, make_account, ports, config
     ):
         """KAN-88 repair (decision D-C): reference_type is now NOT NULL — AC2 and ADR
         0001 both read "every entry carries ... a reference" as always-present. An
@@ -93,7 +96,7 @@ class TestLedgerEntry:
             store.grant_credits(
                 conn, account_id=account_id, amount=5, actor="admin:ops",
                 reference_type="admin_note", note="no upstream object here",
-                now=ports.clock.now(),
+                now=ports.clock.now(), config=config,
             )
 
         with clean_database.connection() as conn:
@@ -104,7 +107,7 @@ class TestLedgerEntry:
         assert ref_id is None
 
     def test_a_reference_id_pointing_at_nothing_is_still_a_valid_entry(
-        self, clean_database, make_account, ports
+        self, clean_database, make_account, ports, config
     ):
         """reference_type/reference_id are polymorphic (job, invite, analysis, ...) so the
         column can't carry a real foreign key to any one table — the ledger trusts the
@@ -117,6 +120,7 @@ class TestLedgerEntry:
                 conn, account_id=account_id, amount=5, actor="admin:ops",
                 reference_type="job", reference_id=nowhere,
                 note="references a job row that was never created", now=ports.clock.now(),
+                config=config,
             )
 
         with clean_database.connection() as conn:
@@ -125,7 +129,9 @@ class TestLedgerEntry:
         assert entry[4] == "job"
         assert entry[5] == nowhere
 
-    def test_kind_is_restricted_to_the_four_known_values(self, clean_database, make_account, ports):
+    def test_kind_is_restricted_to_the_four_known_values(
+        self, clean_database, make_account, ports, config
+    ):
         account_id = make_account("creator@example.com")
 
         with pytest.raises(CheckViolation):
@@ -133,10 +139,10 @@ class TestLedgerEntry:
                 store.insert_credit_entry(
                     conn, account_id=account_id, kind="bonus", amount=5, actor="admin:ops",
                     reference_type="admin_note", note="not one of the four kinds",
-                    now=ports.clock.now(),
+                    now=ports.clock.now(), config=config,
                 )
 
-    def test_amount_cannot_be_zero(self, clean_database, make_account, ports):
+    def test_amount_cannot_be_zero(self, clean_database, make_account, ports, config):
         """A no-op entry proves nothing about the history — the schema refuses it,
         not just convention (migrations/0002_credit_ledger.sql)."""
         account_id = make_account("creator@example.com")
@@ -146,6 +152,7 @@ class TestLedgerEntry:
                 store.insert_credit_entry(
                     conn, account_id=account_id, kind="grant", amount=0, actor="admin:ops",
                     reference_type="admin_note", note="zero", now=ports.clock.now(),
+                    config=config,
                 )
 
     def test_actor_is_required(self, clean_database, make_account, ports):
@@ -200,7 +207,7 @@ class TestLedgerEntry:
 
 class TestGrant:
     def test_a_grant_raises_the_balance_and_appears_in_the_history_with_its_actor(
-        self, clean_database, make_account, ports
+        self, clean_database, make_account, ports, config
     ):
         account_id = make_account("creator@example.com")
 
@@ -208,6 +215,7 @@ class TestGrant:
             store.grant_credits(
                 conn, account_id=account_id, amount=20, actor="admin:launch",
                 reference_type="admin_note", note="launch bonus", now=ports.clock.now(),
+                config=config,
             )
 
         with clean_database.connection() as conn:
@@ -219,7 +227,7 @@ class TestGrant:
         assert entry[3] == "admin:launch"
 
     def test_a_grant_on_an_account_with_a_very_large_balance_still_sums_correctly(
-        self, clean_database, make_account, ports
+        self, clean_database, make_account, ports, config
     ):
         """amount is a 32-bit int column; SUM() must widen so a near-max grant, plus a
         second one, doesn't wrap or truncate."""
@@ -230,10 +238,12 @@ class TestGrant:
             store.grant_credits(
                 conn, account_id=account_id, amount=near_int32_max, actor="admin:ops",
                 reference_type="admin_note", note="first large grant", now=ports.clock.now(),
+                config=config,
             )
             store.grant_credits(
                 conn, account_id=account_id, amount=near_int32_max, actor="admin:ops",
                 reference_type="admin_note", note="second large grant", now=ports.clock.now(),
+                config=config,
             )
 
         with clean_database.connection() as conn:
@@ -255,6 +265,7 @@ class TestGrant:
             store.grant_credits(
                 conn, account_id=account_id, amount=10, actor="admin:ops",
                 reference_type="admin_note", note="starter grant", now=ports.clock.now(),
+                config=config,
             )
 
         # A "grant" that is actually a large debit — refused by insert_credit_entry's
@@ -264,7 +275,7 @@ class TestGrant:
                 store.grant_credits(
                     conn, account_id=account_id, amount=-50, actor="admin:ops",
                     reference_type="admin_note", note="mislabeled debit", now=ports.clock.now(),
-                    refusal_message=refusal_message,
+                    refusal_message=refusal_message, config=config,
                 )
         assert str(excinfo.value) == refusal_message
 
@@ -276,7 +287,7 @@ class TestGrant:
         assert len(entries) == 1
 
     def test_a_negative_grant_that_would_stay_non_negative_is_still_refused(
-        self, clean_database, make_account, ports
+        self, clean_database, make_account, ports, config
     ):
         """FIXED (KAN-88 repair, defect 1): a negative Grant is refused even when the
         resulting balance would stay non-negative — the below-zero guard alone would let
@@ -290,6 +301,7 @@ class TestGrant:
             store.grant_credits(
                 conn, account_id=account_id, amount=110, actor="admin:ops",
                 reference_type="admin_note", note="starter grant", now=ports.clock.now(),
+                config=config,
             )
 
         with pytest.raises(CheckViolation):
@@ -297,7 +309,7 @@ class TestGrant:
                 store.grant_credits(
                     conn, account_id=account_id, amount=-10, actor="admin:ops",
                     reference_type="admin_note", note="mislabeled small debit",
-                    now=ports.clock.now(),
+                    now=ports.clock.now(), config=config,
                 )
 
         with clean_database.connection() as conn:
@@ -319,7 +331,7 @@ class TestAdjustment:
                 store.insert_adjustment(
                     conn, account_id=account_id, amount=-11, actor="admin:ops",
                     reference_type="admin_note", note="correcting a mischarge",
-                    now=ports.clock.now(), refusal_message=refusal_message,
+                    now=ports.clock.now(), refusal_message=refusal_message, config=config,
                 )
         assert str(excinfo.value) == refusal_message  # the configured copy, not a code string
 
@@ -341,6 +353,7 @@ class TestAdjustment:
                 conn, account_id=account_id, amount=-10, actor="admin:ops",
                 reference_type="admin_note", note="zeroing out", now=ports.clock.now(),
                 refusal_message=config.setting("credit_ledger", "adjustment_below_zero_message"),
+                config=config,
             )
 
         with clean_database.connection() as conn:
@@ -365,7 +378,7 @@ class TestAdjustment:
                     store.insert_adjustment(
                         conn, account_id=account_id, amount=-3, actor="admin:ops",
                         reference_type="admin_note", note="concurrent spend",
-                        now=ports.clock.now(), refusal_message=refusal_message,
+                        now=ports.clock.now(), refusal_message=refusal_message, config=config,
                     )
                 return True
             except BalanceWouldGoNegative:
@@ -399,7 +412,7 @@ class TestAdjustment:
                     store.insert_adjustment(
                         conn, account_id=account_id, amount=-1, actor="admin:ops",
                         reference_type="admin_note", note="high-contention spend",
-                        now=ports.clock.now(), refusal_message=refusal_message,
+                        now=ports.clock.now(), refusal_message=refusal_message, config=config,
                     )
                 return True
             except BalanceWouldGoNegative:
@@ -438,7 +451,7 @@ class TestAdjustment:
                     store.insert_adjustment(
                         conn, account_id=account_id, amount=-1, actor="admin:ops",
                         reference_type="admin_note", note="autocommit spend",
-                        now=ports.clock.now(), refusal_message=refusal_message,
+                        now=ports.clock.now(), refusal_message=refusal_message, config=config,
                     )
                 return True
             except UnsafeConnectionForLedgerWrite:
@@ -452,6 +465,151 @@ class TestAdjustment:
 
         assert results.count(True) == 0  # every attempt refused outright, none raced
         assert balance == 10  # unchanged
+
+
+class TestRefusalMessageDefaultsFromConfig:
+    """KAN-111: refusal_message is optional on grant_credits/insert_credit_entry — only
+    insert_adjustment makes it mandatory. A caller that omits it used to get a raw
+    ValueError on the precondition path and a raw psycopg DatabaseError on the trigger
+    backstop path, instead of BalanceWouldGoNegative on either. Both raise sites now
+    fall back to the same config-sourced default (adjustment_below_zero_message) when
+    refusal_message is None, so the docstring's promise — the identical exception on
+    both the normal path and the backstop path — holds even when nothing supplies the
+    string. The third test below proves the other half of that promise: the
+    trigger-backstop path also maps correctly when refusal_message *is* supplied.
+    """
+
+    def test_the_precondition_check_raises_the_domain_exception_not_valueerror_when_omitted(
+        self, clean_database, make_account, grant_credits, ports, config
+    ):
+        """The non-racing path: would_go_negative is decided from a balance read inside
+        this same call, no staleness involved. Before the fix this raised ValueError."""
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 10)
+        refusal_message = config.setting("credit_ledger", "adjustment_below_zero_message")
+
+        with pytest.raises(BalanceWouldGoNegative) as excinfo:
+            with clean_database.connection() as conn:
+                # The pool doesn't reset connection-level state between checkouts, and
+                # another test in this file deliberately leaves a pooled connection with
+                # autocommit=True — this test needs a real transaction, so it cannot
+                # assume the flag's value on a reused one.
+                conn.autocommit = False
+                store.insert_credit_entry(
+                    conn, account_id=account_id, kind="adjustment", amount=-11,
+                    actor="admin:ops", reference_type="admin_note",
+                    note="no refusal_message supplied", now=ports.clock.now(),
+                    config=config,
+                )
+        assert str(excinfo.value) == refusal_message  # config default, not empty/None
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+        assert balance == 10  # unchanged — the refused write never landed
+
+    def test_the_trigger_backstop_maps_to_the_domain_exception_when_the_message_is_omitted(
+        self, clean_database, make_account, grant_credits, ports, config, monkeypatch
+    ):
+        """Drives the exact divergence KAN-111 was filed for: insert_credit_entry's own
+        precondition check must see a *safe* balance so it walks past the precondition
+        raise and reaches the actual INSERT, where the trigger — checking live committed
+        state, not the precondition's stale read — refuses it. That staleness is forced
+        deterministically, not by hoping a race lands: `balance_for_account` (the exact
+        call insert_credit_entry's precondition makes) is monkeypatched so that, after it
+        captures the true balance, it commits an independent negative write on a second,
+        separate connection — bypassing insert_credit_entry entirely, so it never takes
+        the advisory lock — before handing the now-stale balance back. Same stale-read
+        shape as TestNoOverdraftTrigger.test_the_trigger_refuses_a_write_whose_
+        precondition_check_used_a_stale_balance above, except driven through
+        insert_credit_entry itself, with refusal_message omitted, so only the trigger's
+        SQLSTATE mapping decides what the caller sees.
+        """
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 10)
+        refusal_message = config.setting("credit_ledger", "adjustment_below_zero_message")
+
+        real_balance_for_account = store.balance_for_account
+
+        def stale_balance_for_account(conn, *, account_id):
+            balance = real_balance_for_account(conn, account_id=account_id)
+            with clean_database.connection() as other_conn:
+                other_conn.execute(
+                    "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+                    " reference_type, reference_id, note, created_at)"
+                    " VALUES (%s, %s, 'adjustment', -8, 'racer', 'admin_note', NULL,"
+                    " 'lands inside the precondition window', now())",
+                    (uuid4(), account_id),
+                )
+            return balance  # the reading insert_credit_entry's precondition acts on is now stale
+
+        monkeypatch.setattr(store, "balance_for_account", stale_balance_for_account)
+
+        with pytest.raises(BalanceWouldGoNegative) as excinfo:
+            with clean_database.connection() as conn:
+                conn.autocommit = False  # see the sibling test above — pooled connections leak this
+                store.insert_credit_entry(
+                    conn, account_id=account_id, kind="adjustment", amount=-7,
+                    actor="admin:ops", reference_type="admin_note",
+                    note="stale precondition, no refusal_message", now=ports.clock.now(),
+                    config=config,
+                )  # refusal_message omitted — exactly the gap KAN-111 closes
+        assert str(excinfo.value) == refusal_message  # config default, not a DatabaseError
+
+        monkeypatch.undo()  # stop stealing an extra -8 on every future balance read
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+        assert balance == 2  # only the -8 racer landed; the stale-precondition write did not
+
+    def test_the_trigger_backstop_maps_to_the_domain_exception_when_the_message_is_supplied(
+        self, clean_database, make_account, grant_credits, ports, config, monkeypatch
+    ):
+        """R2 should-fix (repair cycle 1): the sibling test above proves the fallback
+        half of "identical exception on both paths"; this proves the caller-supplied
+        half against the real trigger too — before this, only the precondition path
+        (TestAdjustment/TestGrant) exercised a supplied refusal_message end-to-end, and
+        the trigger-backstop except block's `and refusal_message is not None` clause
+        (removed in the original KAN-111 fix) had never been driven by a passing test.
+        Reuses the exact same forced-race mechanism as the sibling test — monkeypatch
+        `balance_for_account` to land an independent bypass write inside
+        insert_credit_entry's own read-then-insert window — but supplies a
+        refusal_message distinct from the config default, so a pass cannot be an
+        accident of both strings happening to match.
+        """
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 10)
+        custom_message = "a caller-supplied message, not the config default"
+
+        real_balance_for_account = store.balance_for_account
+
+        def stale_balance_for_account(conn, *, account_id):
+            balance = real_balance_for_account(conn, account_id=account_id)
+            with clean_database.connection() as other_conn:
+                other_conn.execute(
+                    "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+                    " reference_type, reference_id, note, created_at)"
+                    " VALUES (%s, %s, 'adjustment', -8, 'racer', 'admin_note', NULL,"
+                    " 'lands inside the precondition window', now())",
+                    (uuid4(), account_id),
+                )
+            return balance
+
+        monkeypatch.setattr(store, "balance_for_account", stale_balance_for_account)
+
+        with pytest.raises(BalanceWouldGoNegative) as excinfo:
+            with clean_database.connection() as conn:
+                conn.autocommit = False
+                store.insert_credit_entry(
+                    conn, account_id=account_id, kind="adjustment", amount=-7,
+                    actor="admin:ops", reference_type="admin_note",
+                    note="stale precondition, refusal_message supplied",
+                    now=ports.clock.now(), refusal_message=custom_message, config=config,
+                )
+        assert str(excinfo.value) == custom_message  # the caller's string, not the config default
+
+        monkeypatch.undo()
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+        assert balance == 2  # only the -8 racer landed; the stale-precondition write did not
 
 
 class TestNoOverdraftTrigger:
@@ -589,13 +747,14 @@ class TestNoOverdraftTrigger:
 
 class TestAppendOnly:
     def test_updating_a_ledger_row_is_rejected_by_the_database(
-        self, clean_database, make_account, ports
+        self, clean_database, make_account, ports, config
     ):
         account_id = make_account("creator@example.com")
         with clean_database.connection() as conn:
             entry_id = store.grant_credits(
                 conn, account_id=account_id, amount=5, actor="admin:ops",
                 reference_type="admin_note", note="seed", now=ports.clock.now(),
+                config=config,
             )
 
         with pytest.raises(Exception, match="append-only"):
@@ -607,13 +766,14 @@ class TestAppendOnly:
         assert balance == 5  # the rejected UPDATE changed nothing
 
     def test_deleting_a_ledger_row_is_rejected_by_the_database(
-        self, clean_database, make_account, ports
+        self, clean_database, make_account, ports, config
     ):
         account_id = make_account("creator@example.com")
         with clean_database.connection() as conn:
             entry_id = store.grant_credits(
                 conn, account_id=account_id, amount=5, actor="admin:ops",
                 reference_type="admin_note", note="seed", now=ports.clock.now(),
+                config=config,
             )
 
         with pytest.raises(Exception, match="append-only"):
@@ -625,7 +785,7 @@ class TestAppendOnly:
         assert len(entries) == 1  # the rejected DELETE changed nothing
 
     def test_truncate_bypasses_the_row_level_append_only_trigger(
-        self, clean_database, make_account, ports
+        self, clean_database, make_account, ports, config
     ):
         """FINDING, not a requirement violation: migration 0002 defines BEFORE UPDATE/DELETE
         FOR EACH ROW triggers. Postgres never fires row-level triggers for TRUNCATE — only a
@@ -643,6 +803,7 @@ class TestAppendOnly:
             store.grant_credits(
                 conn, account_id=account_id, amount=5, actor="admin:ops",
                 reference_type="admin_note", note="seed", now=ports.clock.now(),
+                config=config,
             )
 
         with clean_database.connection() as conn:
