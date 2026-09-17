@@ -11,6 +11,7 @@ from vidrezo.ports.blob_store import NoSuchUpload
 from vidrezo.ports.mailer import Mail
 from vidrezo.ports.media import ProbeResult
 from vidrezo.ports.queue import QueueMessage
+from vidrezo.ports.source_fetch import FetchResult, SourceFetchRefused
 
 
 @dataclass
@@ -142,3 +143,32 @@ class FakeMedia:
 
     def probe(self, key: str) -> ProbeResult:
         return ProbeResult(duration_seconds=self.probed_duration_seconds)
+
+
+# --- Import (KAN-91) -------------------------------------------------------------------
+
+
+@dataclass
+class FakeSourceFetch:
+    """Deterministic stand-in for yt-dlp. Script per-URL outcomes: `results[url]` for a
+    successful fetch, `refusals[url]` (the client that refused) for a bot-wall refusal —
+    scripted per URL rather than a single global `fail_with` (FakeMailer's shape) because
+    a single test often needs both a happy-path platform and a refused one side by side.
+    `calls` records every invocation so a test can assert what max_height_px (AC5) and
+    blob_key it was actually called with.
+    """
+
+    results: dict[str, FetchResult] = field(default_factory=dict)
+    refusals: dict[str, str] = field(default_factory=dict)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    default_result: FetchResult = field(
+        default_factory=lambda: FetchResult(
+            duration_seconds=60.0, bytes_fetched=1_000_000, client="visionos"
+        )
+    )
+
+    def fetch(self, *, url: str, blob_key: str, max_height_px: int) -> FetchResult:
+        self.calls.append({"url": url, "blob_key": blob_key, "max_height_px": max_height_px})
+        if url in self.refusals:
+            raise SourceFetchRefused(f"refused: {url}", client=self.refusals[url])
+        return self.results.get(url, self.default_result)

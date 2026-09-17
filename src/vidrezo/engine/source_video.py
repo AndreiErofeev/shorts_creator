@@ -6,13 +6,20 @@ from dataclasses import dataclass
 
 from vidrezo.config import Config
 from vidrezo.domain.source_video import exceeds_duration_limit
-from vidrezo.ports import BlobStore, Media
+from vidrezo.ports import BlobStore, Media, SourceFetch
 
 
 @dataclass(frozen=True)
 class ProbeOutcome:
     duration_seconds: float
     receive_failed_reason: str | None
+
+
+@dataclass(frozen=True)
+class FetchOutcome:
+    duration_seconds: float
+    bytes_fetched: int
+    client: str
 
 
 class UploadIncomplete(Exception):
@@ -53,4 +60,20 @@ def complete_and_probe(
         )
     return ProbeOutcome(
         duration_seconds=result.duration_seconds, receive_failed_reason=receive_failed_reason
+    )
+
+
+def fetch_and_probe(
+    *, source_fetch: SourceFetch, config: Config, url: str, blob_key: str
+) -> FetchOutcome:
+    """Fetch an import-origin Source Video. May raise SourceFetchRefused (the designed
+    "upload instead" fallback, AC4) — that is the caller's (handle_import's) to catch;
+    this layer stays ports-only, same as complete_and_probe above.
+    """
+    max_height_px = config.setting("import", "max_height_px")
+    result = source_fetch.fetch(url=url, blob_key=blob_key, max_height_px=max_height_px)
+    return FetchOutcome(
+        duration_seconds=result.duration_seconds,
+        bytes_fetched=result.bytes_fetched,
+        client=result.client,
     )

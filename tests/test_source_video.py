@@ -1,11 +1,24 @@
 import pytest
 
+from vidrezo.ports.source_fetch import FetchResult
+
 
 def _upload_request(**overrides):
     request = {
         "kind": "upload",
         "filename": "clip.mp4",
         "declared_bytes": 1000,
+        "rights_attested": True,
+    }
+    request.update(overrides)
+    return request
+
+
+def _import_request(**overrides):
+    request = {
+        "kind": "import",
+        "platform": "youtube",
+        "url": "https://youtube.com/watch?v=abc123",
         "rights_attested": True,
     }
     request.update(overrides)
@@ -714,3 +727,278 @@ class TestLatestJobOrdering:
 
         read = client.get(f"/source-videos/{source_video_id}").json()
         assert read["stage"] == "receive_failed"
+
+
+# --- Import (KAN-91) -------------------------------------------------------------------
+
+
+class TestImportCreation:
+    def test_rejects_creation_without_a_truthy_rights_attestation(self, client, sign_in_as):
+        sign_in_as("creator@example.com")
+
+        response = client.post("/source-videos", json=_import_request(rights_attested=False))
+
+        assert response.status_code == 422
+
+    def test_returns_received_and_enqueues_exactly_one_import_job(self, client, sign_in_as, queue):
+        """AC1's rights-attestation rule is the same Pydantic validator either kind takes
+        (see the test above) — this proves the rest of the import-creation contract: no
+        presigned multipart parts (there is nothing to PUT straight to S3 for a URL), and
+        the fetch is queued immediately rather than waiting on a separate /complete call."""
+        sign_in_as("creator@example.com")
+
+        response = client.post("/source-videos", json=_import_request())
+
+        assert response.status_code == 201
+        body = response.json()
+        assert body["stage"] == "received"
+        assert "upload" not in body
+        assert len(queue.bodies(kind="import")) == 1
+
+    def test_rejects_an_unsupported_platform_naming_the_configured_message(
+        self, client, sign_in_as, config
+    ):
+        sign_in_as("creator@example.com")
+
+        response = client.post("/source-videos", json=_import_request(platform="tiktok"))
+
+        assert response.status_code == 422
+        assert (
+            response.json()["detail"] == config.public["copy"]["import"]["unsupported_platform"]
+        )
+
+    def test_rejects_import_fields_mixed_into_an_upload_request(self, client, sign_in_as):
+        sign_in_as("creator@example.com")
+
+        response = client.post(
+            "/source-videos", json=_upload_request(platform="youtube", url="https://x/1")
+        )
+
+        assert response.status_code == 422
+
+    def test_rejects_upload_fields_mixed_into_an_import_request(self, client, sign_in_as):
+        sign_in_as("creator@example.com")
+
+        response = client.post("/source-videos", json=_import_request(filename="clip.mp4"))
+
+        assert response.status_code == 422
+
+
+class TestImportFetch:
+    def test_a_successful_fetch_reaches_ready_and_records_the_attempt(
+        self, client, sign_in_as, drain, source_fetch, clean_database
+    ):
+        from vidrezo.api import store as api_store
+
+        sign_in_as("creator@example.com")
+        url = _import_request()["url"]
+        source_fetch.results[url] = FetchResult(
+            duration_seconds=42.0, bytes_fetched=123_456, client="visionos"
+        )
+
+        created = client.post("/source-videos", json=_import_request()).json()
+        drain()
+
+        read = client.get(f"/source-videos/{created['id']}").json()
+        assert read["stage"] == "ready"
+        assert read["duration_seconds"] == 42.0
+
+        with clean_database.connection() as conn:
+            attempts = api_store.import_attempts_for_platform(conn, platform="youtube")
+        assert len(attempts) == 1
+        assert attempts[0].client == "visionos"
+        assert attempts[0].outcome == "succeeded"
+        assert attempts[0].bytes_fetched == 123_456
+        assert str(attempts[0].source_video_id) == created["id"]
+
+    def test_the_fetch_is_called_with_the_configured_1080p_cap(
+        self, client, sign_in_as, drain, source_fetch, config
+    ):
+        """AC5: real yt-dlp format selection is unexercised by this suite (only
+        FakeSourceFetch is), so the proof available here is that the configured cap is
+        what actually reaches the port call, same limitation FfmpegMedia/S3 already have.
+        """
+        sign_in_as("creator@example.com")
+
+        client.post("/source-videos", json=_import_request())
+        drain()
+
+        assert config.setting("import", "max_height_px") == 1080
+        assert len(source_fetch.calls) == 1
+        assert source_fetch.calls[0]["max_height_px"] == 1080
+
+    def test_the_old_upload_finalize_path_is_unaffected_by_the_new_branch(
+        self, client, sign_in_as, blob_store, drain, media
+    ):
+        """D1: handle_import now branches on origin — this re-proves the upload branch
+        with no new port involved, same shape as TestSourceVideoProbe, guarding against a
+        regression the branch split could introduce."""
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_upload_request()).json()
+        source_video_id = created["id"]
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1])
+        client.post(f"/source-videos/{source_video_id}/complete")
+
+        media.probed_duration_seconds = 99.0
+        drain()
+
+        read = client.get(f"/source-videos/{source_video_id}").json()
+        assert read["stage"] == "ready"
+        assert read["duration_seconds"] == 99.0
+
+
+class TestImportRefusal:
+    def test_a_refused_import_ends_receive_failed_with_the_upload_instead_message(
+        self, client, sign_in_as, drain, source_fetch, queue, config, clean_database
+    ):
+        """AC4: D4's soft-success design — the Job must SUCCEED (nothing dead-lettered),
+        with the configured "upload instead" copy as the message, not a bare
+        receive_failed/None the way TestImportHandlerFailure's genuine crash produces."""
+        from vidrezo.api import store as api_store
+
+        sign_in_as("creator@example.com")
+        url = _import_request()["url"]
+        source_fetch.refusals[url] = "visionos"
+
+        created = client.post("/source-videos", json=_import_request()).json()
+        drain()
+
+        assert queue.dead_lettered == []
+        read = client.get(f"/source-videos/{created['id']}").json()
+        assert read["stage"] == "receive_failed"
+        assert read["message"] == config.public["copy"]["import"]["refused"]
+        assert read["duration_seconds"] is None
+
+        with clean_database.connection() as conn:
+            attempts = api_store.import_attempts_for_platform(conn, platform="youtube")
+        assert len(attempts) == 1
+        assert attempts[0].outcome == "refused"
+        assert attempts[0].client == "visionos"
+        assert attempts[0].bytes_fetched == 0
+
+
+class TestImportNeverChargesCredits:
+    """AC3: no path — success or refusal — may write a Credit Ledger entry."""
+
+    def test_a_successful_import_writes_no_credit_ledger_entry(
+        self, client, sign_in_as, drain, clean_database
+    ):
+        from vidrezo.api import store as api_store
+
+        account_id = sign_in_as("creator@example.com")
+
+        client.post("/source-videos", json=_import_request())
+        drain()
+
+        with clean_database.connection() as conn:
+            assert api_store.balance_for_account(conn, account_id=account_id) == 0
+            assert api_store.entries_for_account(conn, account_id=account_id) == []
+
+    def test_a_refused_import_writes_no_credit_ledger_entry(
+        self, client, sign_in_as, drain, source_fetch, clean_database
+    ):
+        from vidrezo.api import store as api_store
+
+        account_id = sign_in_as("creator@example.com")
+        url = _import_request()["url"]
+        source_fetch.refusals[url] = "visionos"
+
+        client.post("/source-videos", json=_import_request())
+        drain()
+
+        with clean_database.connection() as conn:
+            assert api_store.balance_for_account(conn, account_id=account_id) == 0
+            assert api_store.entries_for_account(conn, account_id=account_id) == []
+
+
+class TestImportMonthlyCap:
+    def test_an_account_under_the_cap_may_still_import(self, client, sign_in_as):
+        sign_in_as("creator@example.com")
+
+        response = client.post("/source-videos", json=_import_request())
+
+        assert response.status_code == 201
+        assert response.json()["stage"] == "received"
+
+    def test_an_account_at_or_over_the_cap_is_refused_with_the_configured_message(
+        self, client, sign_in_as, clean_database, ports, config
+    ):
+        from uuid import UUID
+
+        from vidrezo.api import store as api_store
+
+        account_id = sign_in_as("creator@example.com")
+        first = client.post("/source-videos", json=_import_request()).json()
+        cap_bytes = config.setting("import", "monthly_cap_bytes")
+
+        with clean_database.connection() as conn:
+            api_store.insert_import_attempt(
+                conn,
+                source_video_id=UUID(first["id"]),
+                account_id=account_id,
+                platform="youtube",
+                client="visionos",
+                outcome="succeeded",
+                bytes_fetched=cap_bytes,
+                now=ports.clock.now(),
+            )
+
+        response = client.post("/source-videos", json=_import_request())
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == config.public["copy"]["import"]["monthly_cap_exceeded"]
+
+
+class TestImportAttemptQueryablePerPlatform:
+    """AC7: platform, client and outcome, queryable per platform — not just written."""
+
+    def test_attempts_on_different_platforms_are_isolated_by_platform_query(
+        self, client, sign_in_as, drain, source_fetch, clean_database
+    ):
+        from vidrezo.api import store as api_store
+
+        sign_in_as("creator@example.com")
+        vk_url = "https://vk.com/video-1_1"
+        source_fetch.refusals[vk_url] = "some-client"
+
+        client.post("/source-videos", json=_import_request())  # youtube, succeeds
+        client.post("/source-videos", json=_import_request(platform="vk", url=vk_url))
+        drain()
+
+        with clean_database.connection() as conn:
+            youtube_attempts = api_store.import_attempts_for_platform(conn, platform="youtube")
+            vk_attempts = api_store.import_attempts_for_platform(conn, platform="vk")
+
+        assert len(youtube_attempts) == 1
+        assert youtube_attempts[0].outcome == "succeeded"
+        assert len(vk_attempts) == 1
+        assert vk_attempts[0].outcome == "refused"
+        assert vk_attempts[0].client == "some-client"
+
+
+class TestImportRouteGuards:
+    """An import-origin row has no upload_id/multipart upload to resume or complete —
+    these routes must refuse it cleanly rather than crash on a None upload_id."""
+
+    def test_resume_upload_404s_for_an_import_kind_source_video(self, client, sign_in_as):
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_import_request()).json()
+
+        response = client.get(f"/source-videos/{created['id']}/upload")
+
+        assert response.status_code == 404
+
+    def test_complete_404s_for_an_import_kind_source_video(self, client, sign_in_as):
+        sign_in_as("creator@example.com")
+        created = client.post("/source-videos", json=_import_request()).json()
+
+        response = client.post(f"/source-videos/{created['id']}/complete")
+
+        assert response.status_code == 404
+
+
+class TestImportProxyConfig:
+    def test_the_proxy_endpoint_is_declared_and_unset(self, config):
+        """AC8: present as config, empty — no code path reads it (grepped by hand; see
+        the implementation report), so there is nothing to wire a test against."""
+        assert config.setting("import", "proxy_url") == ""

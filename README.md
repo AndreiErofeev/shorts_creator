@@ -16,8 +16,8 @@ Vocabulary is `CONTEXT.md`; the build spec is `docs/design/spec-mvp.md`.
 | `web` | Next.js; reads `/config` and renders from it |
 | `migrations` | numbered `.sql`, applied in order |
 
-Three of the eight ports exist so far — `Mailer`, `JobQueue`, `Clock`. The rest arrive with the
-slice that first needs them.
+Six of the eight ports exist so far — `Mailer`, `JobQueue`, `Clock`, `BlobStore`, `Media`,
+`SourceFetch`. The rest arrive with the slice that first needs them.
 
 ## Configuration
 
@@ -58,5 +58,10 @@ cd web && npm run dev   # proxies /api/* to the API, so the session cookie is fi
 ```
 
 The mail worker (`python -m vidrezo.workers.mail`) drains the queue once and exits; it needs
-`VIDREZO_SMTP_HOST` and `VIDREZO_MAIL_SENDER` as well. Nothing deploys until the infrastructure
-slice, so the SQS adapter is unexercised outside a real AWS account.
+`VIDREZO_SMTP_HOST` and `VIDREZO_MAIL_SENDER` as well. The import worker
+(`python -m vidrezo.workers.importer`) is the same shape and needs no extra env vars — it
+fetches a platform URL with yt-dlp, direct egress, no proxy (KAN-37), and writes straight to
+`VIDREZO_MEDIA_BUCKET`. Both currently run any Job kind their shared `JobRunner` dispatches;
+task-type isolation is a deploy-time split, not a code split. Nothing deploys until the
+infrastructure slice, so the SQS adapter and the real yt-dlp call path are unexercised outside
+a real AWS account.

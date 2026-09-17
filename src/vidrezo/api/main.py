@@ -12,6 +12,7 @@ from vidrezo.config import load_config
 from vidrezo.ports import Ports, S3BlobStore, SqsJobQueue, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer
 from vidrezo.ports.media import Media, ProbeResult
+from vidrezo.ports.source_fetch import FetchResult, SourceFetch
 
 
 class ApiHasNoMailer(Mailer):
@@ -26,6 +27,14 @@ class ApiHasNoMedia(Media):
 
     def probe(self, key: str) -> ProbeResult:
         raise RuntimeError("the API must not probe media; an import Job does")
+
+
+class ApiHasNoSourceFetch(SourceFetch):
+    """yt-dlp egress is exactly the vendor call ADR 0002 keeps off the API; the import
+    Job's handler fetches, not the API (KAN-91 D6)."""
+
+    def fetch(self, *, url: str, blob_key: str, max_height_px: int) -> FetchResult:
+        raise RuntimeError("the API must not fetch source media; an import Job does")
 
 
 def build_app():
@@ -45,6 +54,7 @@ def build_app():
                 client=boto3.client("s3"), bucket=os.environ["VIDREZO_MEDIA_BUCKET"]
             ),
             media=ApiHasNoMedia(),
+            source_fetch=ApiHasNoSourceFetch(),
         ),
         config=load_config(),
     )

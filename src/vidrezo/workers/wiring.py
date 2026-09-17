@@ -6,7 +6,15 @@ import os
 
 from psycopg_pool import ConnectionPool
 
-from vidrezo.ports import FfmpegMedia, Ports, S3BlobStore, SmtpMailer, SqsJobQueue, SystemClock
+from vidrezo.ports import (
+    FfmpegMedia,
+    Ports,
+    S3BlobStore,
+    SmtpMailer,
+    SqsJobQueue,
+    SystemClock,
+    YtDlpSourceFetch,
+)
 
 
 def build_pool() -> ConnectionPool:
@@ -36,4 +44,5 @@ def build_ports() -> Ports:
         ),
         blob_store=blob_store,
         media=FfmpegMedia(blob_store=blob_store),
+        source_fetch=YtDlpSourceFetch(blob_store=blob_store),
     )

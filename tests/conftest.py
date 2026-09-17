@@ -7,7 +7,14 @@ from fastapi.testclient import TestClient
 from psycopg_pool import ConnectionPool
 from testcontainers.community.postgres import PostgresContainer
 
-from tests.fakes import FakeBlobStore, FakeClock, FakeJobQueue, FakeMailer, FakeMedia
+from tests.fakes import (
+    FakeBlobStore,
+    FakeClock,
+    FakeJobQueue,
+    FakeMailer,
+    FakeMedia,
+    FakeSourceFetch,
+)
 from vidrezo.api.app import create_app
 from vidrezo.config import load_config
 from vidrezo.domain import magic_link
@@ -155,14 +162,27 @@ def media():
 
 
 @pytest.fixture
+def source_fetch():
+    return FakeSourceFetch()
+
+
+@pytest.fixture
 def ports(
     clock: FakeClock,
     mailer: FakeMailer,
     queue: FakeJobQueue,
     blob_store: FakeBlobStore,
     media: FakeMedia,
+    source_fetch: FakeSourceFetch,
 ) -> Ports:
-    return Ports(clock=clock, mailer=mailer, queue=queue, blob_store=blob_store, media=media)
+    return Ports(
+        clock=clock,
+        mailer=mailer,
+        queue=queue,
+        blob_store=blob_store,
+        media=media,
+        source_fetch=source_fetch,
+    )
 
 
 @pytest.fixture
