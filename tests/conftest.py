@@ -197,7 +197,7 @@ def drain(clean_database: ConnectionPool, ports: Ports, config):
 
 
 @pytest.fixture
-def grant_credits(clean_database: ConnectionPool, ports: Ports):
+def grant_credits(clean_database: ConnectionPool, ports: Ports, config):
     """Arrangement only — gives an account a starting balance at the store seam.
 
     No HTTP grant endpoint exists yet (KAN-88's Grant is store-level; the first
@@ -217,6 +217,7 @@ def grant_credits(clean_database: ConnectionPool, ports: Ports):
                 reference_type=ADMIN_NOTE_REFERENCE_TYPE,
                 note="test arrangement",
                 now=ports.clock.now(),
+                config=config,
             )
 
     return grant

@@ -12,7 +12,7 @@ from psycopg import Connection
 from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
-from vidrezo.config import load_config
+from vidrezo.config import Config
 from vidrezo.domain.credit_ledger import (
     BELOW_ZERO_SQLSTATE,
     BalanceWouldGoNegative,
@@ -268,7 +268,7 @@ def entries_for_account(conn: Connection, *, account_id: UUID) -> list[tuple]:
     ).fetchall()
 
 
-def _below_zero_message(refusal_message: str | None) -> str:
+def _below_zero_message(refusal_message: str | None, config: Config) -> str:
     """The message a below-zero refusal carries: the caller-supplied string if one was
     given, otherwise the config-sourced default (KAN-111) — house rule keeps the string
     in defaults.toml, never in code. Reuses `adjustment_below_zero_message` rather than
@@ -276,10 +276,18 @@ def _below_zero_message(refusal_message: str | None) -> str:
     refusals too (see TestGrant.test_a_grant_is_not_allowed_to_lower_the_balance_below_
     zero), so it is already the one home for "a ledger write was refused for going
     below zero," independent of kind.
+
+    Takes an already-loaded Config rather than calling load_config() itself (KAN-111
+    repair, cycle 1): this runs from inside an `except` block on the trigger-backstop
+    path, and a fresh load_config() there can itself raise (a missing file, a missing
+    key) — that exception would replace BalanceWouldGoNegative with FileNotFoundError
+    or KeyError, reintroducing the exact defect this ticket exists to close, just
+    moved to a new trigger condition. A dict read on a Config the caller already holds
+    cannot do I/O and cannot fail this way.
     """
     if refusal_message is not None:
         return refusal_message
-    return load_config().setting("credit_ledger", "adjustment_below_zero_message")
+    return config.setting("credit_ledger", "adjustment_below_zero_message")
 
 
 def insert_credit_entry(
@@ -292,6 +300,7 @@ def insert_credit_entry(
     reference_type: str,
     note: str,
     now: datetime,
+    config: Config,
     refusal_message: str | None = None,
     reference_id: UUID | None = None,
 ) -> UUID:
@@ -345,7 +354,7 @@ def insert_credit_entry(
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(account_id),))
         current_balance = balance_for_account(conn, account_id=account_id)
         if would_go_negative(current_balance=current_balance, amount=amount):
-            raise BalanceWouldGoNegative(_below_zero_message(refusal_message))
+            raise BalanceWouldGoNegative(_below_zero_message(refusal_message, config))
 
     entry_id = uuid4()
     try:
@@ -357,7 +366,7 @@ def insert_credit_entry(
         )
     except pg_errors.DatabaseError as exc:
         if exc.sqlstate == BELOW_ZERO_SQLSTATE:
-            raise BalanceWouldGoNegative(_below_zero_message(refusal_message)) from exc
+            raise BalanceWouldGoNegative(_below_zero_message(refusal_message, config)) from exc
         raise
     return entry_id
 
@@ -371,6 +380,7 @@ def grant_credits(
     reference_type: str,
     note: str,
     now: datetime,
+    config: Config,
     refusal_message: str | None = None,
     reference_id: UUID | None = None,
 ) -> UUID:
@@ -390,6 +400,7 @@ def grant_credits(
         reference_id=reference_id,
         note=note,
         now=now,
+        config=config,
     )
 
 
@@ -404,6 +415,7 @@ def insert_adjustment(
     reference_id: UUID | None = None,
     note: str,
     now: datetime,
+    config: Config,
 ) -> UUID:
     """An Adjustment: refused, not clamped, if it would take the balance below zero.
 
@@ -421,4 +433,5 @@ def insert_adjustment(
         reference_id=reference_id,
         note=note,
         now=now,
+        config=config,
     )
