@@ -176,6 +176,7 @@ def grant_credits(clean_database: ConnectionPool, ports: Ports):
 
     def grant(account_id: UUID, amount: int, *, actor: str = "test:arrange") -> None:
         from vidrezo.api import store
+        from vidrezo.domain.credit_ledger import ADMIN_NOTE_REFERENCE_TYPE
 
         with clean_database.connection() as conn:
             store.grant_credits(
@@ -183,6 +184,7 @@ def grant_credits(clean_database: ConnectionPool, ports: Ports):
                 account_id=account_id,
                 amount=amount,
                 actor=actor,
+                reference_type=ADMIN_NOTE_REFERENCE_TYPE,
                 note="test arrangement",
                 now=ports.clock.now(),
             )

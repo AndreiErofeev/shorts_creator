@@ -8,9 +8,11 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg import Connection
+from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
 from vidrezo.domain.credit_ledger import (
+    BELOW_ZERO_SQLSTATE,
     BalanceWouldGoNegative,
     CreditEntryKind,
     UnsafeConnectionForLedgerWrite,
@@ -132,10 +134,10 @@ def insert_credit_entry(
     kind: str,
     amount: int,
     actor: str,
+    reference_type: str,
     note: str,
     now: datetime,
     refusal_message: str | None = None,
-    reference_type: str | None = None,
     reference_id: UUID | None = None,
 ) -> UUID:
     """The single choke point every ledger write goes through.
@@ -160,6 +162,20 @@ def insert_credit_entry(
     them) respects it, this refuses outright: a negative-amount write on an
     autocommit connection raises UnsafeConnectionForLedgerWrite before touching the
     database at all.
+
+    Defence in depth (KAN-88 repair, decision D-A): the check above is a precondition
+    a caller can still be routed around — a raw INSERT issued on this same connection,
+    bypassing this function entirely, skips it completely. migrations/0007 adds a
+    BEFORE INSERT trigger that recomputes the balance including the new row and RAISEs
+    (SQLSTATE BELOW_ZERO_SQLSTATE) if it would go negative, so no INSERT reaches the
+    table without passing the same rule, applied from live committed state at write
+    time. That trigger is caught here and re-raised as BalanceWouldGoNegative, so a
+    caller of this function sees the identical exception and config-sourced message
+    on both the normal path and the backstop path. The advisory lock above is still
+    required alongside it: under READ COMMITTED a BEFORE INSERT trigger's own SUM
+    only sees committed rows, so two genuinely concurrent transactions can each pass
+    the trigger against the same pre-race balance and both commit — the trigger stops
+    bypass and stale reads, the lock stops that race. Neither layer is redundant.
     """
     if amount < 0:
         if conn.autocommit:
@@ -178,12 +194,17 @@ def insert_credit_entry(
             raise BalanceWouldGoNegative(refusal_message)
 
     entry_id = uuid4()
-    conn.execute(
-        "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
-        " reference_type, reference_id, note, created_at)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        (entry_id, account_id, kind, amount, actor, reference_type, reference_id, note, now),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+            " reference_type, reference_id, note, created_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (entry_id, account_id, kind, amount, actor, reference_type, reference_id, note, now),
+        )
+    except pg_errors.DatabaseError as exc:
+        if exc.sqlstate == BELOW_ZERO_SQLSTATE and refusal_message is not None:
+            raise BalanceWouldGoNegative(refusal_message) from exc
+        raise
     return entry_id
 
 
@@ -193,10 +214,10 @@ def grant_credits(
     account_id: UUID,
     amount: int,
     actor: str,
+    reference_type: str,
     note: str,
     now: datetime,
     refusal_message: str | None = None,
-    reference_type: str | None = None,
     reference_id: UUID | None = None,
 ) -> UUID:
     """A Credit Grant. Ordinarily always positive; if `amount` is negative (a
@@ -225,7 +246,7 @@ def insert_adjustment(
     amount: int,
     actor: str,
     refusal_message: str,
-    reference_type: str | None = None,
+    reference_type: str,
     reference_id: UUID | None = None,
     note: str,
     now: datetime,

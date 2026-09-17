@@ -1,11 +1,16 @@
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
+import psycopg
 import pytest
 from psycopg.errors import CheckViolation, NotNullViolation
 
 from vidrezo.api import store
-from vidrezo.domain.credit_ledger import BalanceWouldGoNegative, UnsafeConnectionForLedgerWrite
+from vidrezo.domain.credit_ledger import (
+    BELOW_ZERO_SQLSTATE,
+    BalanceWouldGoNegative,
+    UnsafeConnectionForLedgerWrite,
+)
 
 
 class TestBalance:
@@ -16,11 +21,11 @@ class TestBalance:
         with clean_database.connection() as conn:
             store.grant_credits(
                 conn, account_id=account_id, amount=10, actor="admin:ops",
-                note="starter grant", now=ports.clock.now(),
+                reference_type="admin_note", note="starter grant", now=ports.clock.now(),
             )
             store.insert_adjustment(
                 conn, account_id=account_id, amount=-3, actor="admin:ops",
-                note="correcting a mischarge", now=ports.clock.now(),
+                reference_type="admin_note", note="correcting a mischarge", now=ports.clock.now(),
                 refusal_message=config.setting("credit_ledger", "adjustment_below_zero_message"),
             )
 
@@ -72,24 +77,30 @@ class TestLedgerEntry:
         assert ref_id == reference_id
         assert note == "invite bonus"
 
-    def test_an_entry_written_without_a_reference_still_round_trips(
+    def test_an_ad_hoc_entry_with_no_upstream_object_round_trips_with_admin_note_type(
         self, clean_database, make_account, ports
     ):
-        """Reference is optional (charge/refund/grant/adjustment can all be unreferenced);
-        the columns must come back NULL, not some sentinel."""
+        """KAN-88 repair (decision D-C): reference_type is now NOT NULL — AC2 and ADR
+        0001 both read "every entry carries ... a reference" as always-present. An
+        entry with nothing upstream to point at (an ad-hoc correction, say) still
+        carries an honest value, 'admin_note', rather than NULL. This supersedes the
+        old contract this test used to assert (NULL round-trips); reference_id, not
+        reference_type, is the column that stays nullable — there is no uuid for an
+        admin note to point at."""
         account_id = make_account("creator@example.com")
 
         with clean_database.connection() as conn:
             store.grant_credits(
                 conn, account_id=account_id, amount=5, actor="admin:ops",
-                note="no reference here", now=ports.clock.now(),
+                reference_type="admin_note", note="no upstream object here",
+                now=ports.clock.now(),
             )
 
         with clean_database.connection() as conn:
             [entry] = store.entries_for_account(conn, account_id=account_id)
 
         _id, _kind, _amount, _actor, reference_type, ref_id, _note, _created_at = entry
-        assert reference_type is None
+        assert reference_type == "admin_note"
         assert ref_id is None
 
     def test_a_reference_id_pointing_at_nothing_is_still_a_valid_entry(
@@ -121,7 +132,8 @@ class TestLedgerEntry:
             with clean_database.connection() as conn:
                 store.insert_credit_entry(
                     conn, account_id=account_id, kind="bonus", amount=5, actor="admin:ops",
-                    note="not one of the four kinds", now=ports.clock.now(),
+                    reference_type="admin_note", note="not one of the four kinds",
+                    now=ports.clock.now(),
                 )
 
     def test_amount_cannot_be_zero(self, clean_database, make_account, ports):
@@ -133,7 +145,7 @@ class TestLedgerEntry:
             with clean_database.connection() as conn:
                 store.insert_credit_entry(
                     conn, account_id=account_id, kind="grant", amount=0, actor="admin:ops",
-                    note="zero", now=ports.clock.now(),
+                    reference_type="admin_note", note="zero", now=ports.clock.now(),
                 )
 
     def test_actor_is_required(self, clean_database, make_account, ports):
@@ -151,7 +163,12 @@ class TestLedgerEntry:
                 )
 
     def test_note_is_required(self, clean_database, make_account, ports):
-        """AC2: every entry carries a note. Same reasoning as test_actor_is_required."""
+        """AC2: every entry carries a note. Same reasoning as test_actor_is_required.
+
+        reference_type is filled in with a valid value here (it is NOT NULL since
+        KAN-88 repair decision D-C — see test_reference_type_is_required below) so
+        this insert fails on exactly the column under test, not on that one too.
+        """
         account_id = make_account("creator@example.com")
 
         with pytest.raises(NotNullViolation):
@@ -159,7 +176,24 @@ class TestLedgerEntry:
                 conn.execute(
                     "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
                     " reference_type, reference_id, note, created_at)"
-                    " VALUES (%s, %s, 'grant', 5, 'admin:ops', NULL, NULL, NULL, now())",
+                    " VALUES (%s, %s, 'grant', 5, 'admin:ops', 'admin_note', NULL, NULL, now())",
+                    (uuid4(), account_id),
+                )
+
+    def test_reference_type_is_required(self, clean_database, make_account, ports):
+        """KAN-88 repair (decision D-C): reference_type is NOT NULL — AC2 and ADR 0001
+        both read "every entry carries ... a reference" as always-present. Proven at
+        the schema (migrations/0008_credit_entry_reference_type_not_null.sql), not
+        only by every store function happening to require the keyword."""
+        account_id = make_account("creator@example.com")
+
+        with pytest.raises(NotNullViolation):
+            with clean_database.connection() as conn:
+                conn.execute(
+                    "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+                    " reference_type, reference_id, note, created_at)"
+                    " VALUES (%s, %s, 'grant', 5, 'admin:ops', NULL, NULL, 'missing reference"
+                    " type', now())",
                     (uuid4(), account_id),
                 )
 
@@ -173,7 +207,7 @@ class TestGrant:
         with clean_database.connection() as conn:
             store.grant_credits(
                 conn, account_id=account_id, amount=20, actor="admin:launch",
-                note="launch bonus", now=ports.clock.now(),
+                reference_type="admin_note", note="launch bonus", now=ports.clock.now(),
             )
 
         with clean_database.connection() as conn:
@@ -195,11 +229,11 @@ class TestGrant:
         with clean_database.connection() as conn:
             store.grant_credits(
                 conn, account_id=account_id, amount=near_int32_max, actor="admin:ops",
-                note="first large grant", now=ports.clock.now(),
+                reference_type="admin_note", note="first large grant", now=ports.clock.now(),
             )
             store.grant_credits(
                 conn, account_id=account_id, amount=near_int32_max, actor="admin:ops",
-                note="second large grant", now=ports.clock.now(),
+                reference_type="admin_note", note="second large grant", now=ports.clock.now(),
             )
 
         with clean_database.connection() as conn:
@@ -220,7 +254,7 @@ class TestGrant:
         with clean_database.connection() as conn:
             store.grant_credits(
                 conn, account_id=account_id, amount=10, actor="admin:ops",
-                note="starter grant", now=ports.clock.now(),
+                reference_type="admin_note", note="starter grant", now=ports.clock.now(),
             )
 
         # A "grant" that is actually a large debit — refused by insert_credit_entry's
@@ -229,7 +263,7 @@ class TestGrant:
             with clean_database.connection() as conn:
                 store.grant_credits(
                     conn, account_id=account_id, amount=-50, actor="admin:ops",
-                    note="mislabeled debit", now=ports.clock.now(),
+                    reference_type="admin_note", note="mislabeled debit", now=ports.clock.now(),
                     refusal_message=refusal_message,
                 )
         assert str(excinfo.value) == refusal_message
@@ -255,14 +289,15 @@ class TestGrant:
         with clean_database.connection() as conn:
             store.grant_credits(
                 conn, account_id=account_id, amount=110, actor="admin:ops",
-                note="starter grant", now=ports.clock.now(),
+                reference_type="admin_note", note="starter grant", now=ports.clock.now(),
             )
 
         with pytest.raises(CheckViolation):
             with clean_database.connection() as conn:
                 store.grant_credits(
                     conn, account_id=account_id, amount=-10, actor="admin:ops",
-                    note="mislabeled small debit", now=ports.clock.now(),
+                    reference_type="admin_note", note="mislabeled small debit",
+                    now=ports.clock.now(),
                 )
 
         with clean_database.connection() as conn:
@@ -283,8 +318,8 @@ class TestAdjustment:
             with clean_database.connection() as conn:
                 store.insert_adjustment(
                     conn, account_id=account_id, amount=-11, actor="admin:ops",
-                    note="correcting a mischarge", now=ports.clock.now(),
-                    refusal_message=refusal_message,
+                    reference_type="admin_note", note="correcting a mischarge",
+                    now=ports.clock.now(), refusal_message=refusal_message,
                 )
         assert str(excinfo.value) == refusal_message  # the configured copy, not a code string
 
@@ -304,7 +339,7 @@ class TestAdjustment:
         with clean_database.connection() as conn:
             store.insert_adjustment(
                 conn, account_id=account_id, amount=-10, actor="admin:ops",
-                note="zeroing out", now=ports.clock.now(),
+                reference_type="admin_note", note="zeroing out", now=ports.clock.now(),
                 refusal_message=config.setting("credit_ledger", "adjustment_below_zero_message"),
             )
 
@@ -329,8 +364,8 @@ class TestAdjustment:
                 with clean_database.connection() as conn:
                     store.insert_adjustment(
                         conn, account_id=account_id, amount=-3, actor="admin:ops",
-                        note="concurrent spend", now=ports.clock.now(),
-                        refusal_message=refusal_message,
+                        reference_type="admin_note", note="concurrent spend",
+                        now=ports.clock.now(), refusal_message=refusal_message,
                     )
                 return True
             except BalanceWouldGoNegative:
@@ -363,8 +398,8 @@ class TestAdjustment:
                 with clean_database.connection() as conn:
                     store.insert_adjustment(
                         conn, account_id=account_id, amount=-1, actor="admin:ops",
-                        note="high-contention spend", now=ports.clock.now(),
-                        refusal_message=refusal_message,
+                        reference_type="admin_note", note="high-contention spend",
+                        now=ports.clock.now(), refusal_message=refusal_message,
                     )
                 return True
             except BalanceWouldGoNegative:
@@ -402,8 +437,8 @@ class TestAdjustment:
                     conn.autocommit = True  # the only change from the contention test above
                     store.insert_adjustment(
                         conn, account_id=account_id, amount=-1, actor="admin:ops",
-                        note="autocommit spend", now=ports.clock.now(),
-                        refusal_message=refusal_message,
+                        reference_type="admin_note", note="autocommit spend",
+                        now=ports.clock.now(), refusal_message=refusal_message,
                     )
                 return True
             except UnsafeConnectionForLedgerWrite:
@@ -419,6 +454,139 @@ class TestAdjustment:
         assert balance == 10  # unchanged
 
 
+class TestNoOverdraftTrigger:
+    """KAN-88 repair, decision D-A: a BEFORE INSERT trigger (migrations/0007) is the
+    database-level backstop insert_credit_entry's Python guard cannot be. These tests
+    exercise raw SQL directly against the pool, deliberately not going through
+    insert_credit_entry — that bypass is exactly what the trigger has to survive.
+    """
+
+    def test_a_raw_sql_insert_that_bypasses_insert_credit_entry_is_still_refused(
+        self, clean_database, make_account, grant_credits, ports
+    ):
+        """Reproduces exploit 1 verbatim: a raw INSERT on the store's own pool
+        connection, kind='adjustment', never going through insert_credit_entry at
+        all. Before migrations/0007 this reached the table and drove the balance
+        negative — nothing in the schema stopped it. Now the trigger does."""
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 100)
+
+        with pytest.raises(psycopg.Error) as excinfo:
+            with clean_database.connection() as conn:
+                conn.execute(
+                    "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+                    " reference_type, reference_id, note, created_at)"
+                    " VALUES (%s, %s, 'adjustment', -500, 'raw-sql-bypass', 'admin_note',"
+                    " NULL, 'exploit 1 reproduction', now())",
+                    (uuid4(), account_id),
+                )
+        assert excinfo.value.sqlstate == BELOW_ZERO_SQLSTATE
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+        assert balance == 100  # unchanged — the bypassing write never landed
+
+    def test_the_trigger_alone_does_not_stop_a_true_concurrent_race(
+        self, clean_database, make_account, grant_credits, ports
+    ):
+        """Proves decision D-B rather than asserting it: the trigger is not a
+        substitute for the advisory lock. Two raw-SQL inserts (again bypassing
+        insert_credit_entry, so neither takes the lock) are driven through two
+        separate, still-open transactions: the second one's INSERT — and its
+        BEFORE INSERT trigger — runs and commits while the first transaction is
+        still open. Under READ COMMITTED the second trigger's SUM cannot see the
+        first transaction's uncommitted row, so it sees the same starting balance
+        the first one did. Both pass the trigger; both commit; the account ends up
+        overdrawn. This is deterministic (nesting guarantees the ordering), not a
+        timing-dependent flake — it doesn't need real thread concurrency to show
+        the same READ COMMITTED gap that thread concurrency would.
+        """
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 10)
+
+        insert_sql = (
+            "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+            " reference_type, reference_id, note, created_at)"
+            " VALUES (%s, %s, 'adjustment', -6, 'racer', 'admin_note', NULL,"
+            " 'concurrent racer', now())"
+        )
+
+        with clean_database.connection() as conn_first:  # opened, not yet committed
+            # The pool doesn't reset connection-level state between checkouts, and
+            # elsewhere in this file a test deliberately sets autocommit=True on a
+            # pooled connection — this test's proof depends on a real open
+            # transaction, so it cannot assume the flag's value on a reused one.
+            conn_first.autocommit = False
+            conn_first.execute(insert_sql, (uuid4(), account_id))
+
+            # Fully commits while conn_first's transaction is still open, so its
+            # trigger's SUM cannot see conn_first's not-yet-committed row.
+            with clean_database.connection() as conn_second:
+                conn_second.autocommit = False
+                conn_second.execute(insert_sql, (uuid4(), account_id))
+            # conn_second committed here — both triggers checked against balance=10.
+
+        # conn_first commits here.
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+        assert balance == -2  # 10 - 6 - 6: the trigger alone let both through
+
+    def test_the_trigger_refuses_a_write_whose_precondition_check_used_a_stale_balance(
+        self, clean_database, make_account, grant_credits, ports
+    ):
+        """Exploit 2, as filed, was a connection shared across concurrent callers
+        where one issues a manual commit() mid-call. That exact shape is not
+        reachable through this codebase as built: every caller borrows its own
+        connection from the pool (tests/conftest.py's `grant_credits` and every
+        store call here), and a single psycopg Connection is not safe to drive
+        from two callers at once regardless — sharing one to force a mid-call
+        commit would be testing a usage pattern the codebase doesn't have, not the
+        system as built. So this does not reproduce that literal mechanism.
+
+        What it does prove is the failure mode migrations/0007's comment names as
+        exploit 2's closure: "the trigger reads live committed state at insert
+        time, so a stale Python-side read cannot get past it." A caller reads the
+        balance (10), decides a -7 write is safe (10 - 7 = 3 >= 0) — that read is
+        now stale, because a second, independent -8 write commits before the first
+        write reaches the table. The trigger checks the *live* balance (2) at
+        insert time, not the balance the caller's precondition saw, and refuses.
+        """
+        account_id = make_account("creator@example.com")
+        grant_credits(account_id, 10)
+
+        with clean_database.connection() as conn:
+            stale_balance = store.balance_for_account(conn, account_id=account_id)
+        assert stale_balance == 10  # what a caller's precondition check would see
+
+        # An independent write lands and commits before the "safe" write below does.
+        with clean_database.connection() as conn:
+            conn.execute(
+                "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+                " reference_type, reference_id, note, created_at)"
+                " VALUES (%s, %s, 'adjustment', -8, 'racer', 'admin_note', NULL,"
+                " 'lands first', now())",
+                (uuid4(), account_id),
+            )
+
+        # The write the stale read of 10 said was safe (10 - 7 = 3 >= 0) — the live
+        # balance is actually 2, and 2 - 7 = -5, so the trigger refuses it.
+        with pytest.raises(psycopg.Error) as excinfo:
+            with clean_database.connection() as conn:
+                conn.execute(
+                    "INSERT INTO credit_entry (id, account_id, kind, amount, actor,"
+                    " reference_type, reference_id, note, created_at)"
+                    " VALUES (%s, %s, 'adjustment', -7, 'racer', 'admin_note', NULL,"
+                    " 'stale precondition', now())",
+                    (uuid4(), account_id),
+                )
+        assert excinfo.value.sqlstate == BELOW_ZERO_SQLSTATE
+
+        with clean_database.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+        assert balance == 2  # only the -8 landed; the stale-precondition write did not
+
+
 class TestAppendOnly:
     def test_updating_a_ledger_row_is_rejected_by_the_database(
         self, clean_database, make_account, ports
@@ -427,7 +595,7 @@ class TestAppendOnly:
         with clean_database.connection() as conn:
             entry_id = store.grant_credits(
                 conn, account_id=account_id, amount=5, actor="admin:ops",
-                note="seed", now=ports.clock.now(),
+                reference_type="admin_note", note="seed", now=ports.clock.now(),
             )
 
         with pytest.raises(Exception, match="append-only"):
@@ -445,7 +613,7 @@ class TestAppendOnly:
         with clean_database.connection() as conn:
             entry_id = store.grant_credits(
                 conn, account_id=account_id, amount=5, actor="admin:ops",
-                note="seed", now=ports.clock.now(),
+                reference_type="admin_note", note="seed", now=ports.clock.now(),
             )
 
         with pytest.raises(Exception, match="append-only"):
@@ -474,7 +642,7 @@ class TestAppendOnly:
         with clean_database.connection() as conn:
             store.grant_credits(
                 conn, account_id=account_id, amount=5, actor="admin:ops",
-                note="seed", now=ports.clock.now(),
+                reference_type="admin_note", note="seed", now=ports.clock.now(),
             )
 
         with clean_database.connection() as conn:
