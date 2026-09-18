@@ -1,5 +1,6 @@
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
+import psycopg
 import pytest
 
 from vidrezo.ports.source_fetch import FetchResult
@@ -946,6 +947,42 @@ def _arrange_completed_import(conn, *, account_id, ports, bytes_fetched, platfor
     )
 
 
+class _ShortLockTimeoutPool:
+    """Test-only proxy matching the one `.connection()` method `_create_import` calls on
+    its `pool` argument. Sets a short `lock_timeout` on the checked-out connection before
+    handing it over, so a genuine block on another session's still-open advisory lock
+    (test_concurrent_imports_do_not_race_past_the_cap below deliberately holds one open)
+    raises psycopg.errors.LockNotAvailable within milliseconds instead of hanging the
+    test forever — this repo's `clean_database` pool is shared and has no such timeout by
+    default. Resets it before the connection goes back to that shared pool, so the
+    setting cannot leak onto whatever test reuses this physical connection next.
+    """
+
+    def __init__(self, pool):
+        self._pool = pool
+
+    @contextmanager
+    def connection(self):
+        with self._pool.connection() as conn:
+            # autocommit=True first: `_create_import` sets autocommit=False itself as
+            # its own first statement, which psycopg refuses mid-transaction — the SET
+            # below must run and fully commit before handing the connection over.
+            conn.autocommit = True
+            conn.execute("SET lock_timeout = '200ms'")
+            try:
+                yield conn
+            finally:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.autocommit = True
+                    conn.execute("SET lock_timeout = DEFAULT")
+                except Exception:
+                    pass
+
+
 class TestImportMonthlyCap:
     """AC6, repair cycle 1 blocker 2. R3 proved two distinct failures against the cycle-1
     check: (a) no reservation — several imports created back-to-back, none drained yet,
@@ -1031,45 +1068,93 @@ class TestImportMonthlyCap:
     def test_concurrent_imports_do_not_race_past_the_cap(
         self, sign_in_as, clean_database, ports, config
     ):
-        """R3's second proof, reproduced and closed: two concurrent creates both passing
-        the same stale check under a forced Barrier. Driven directly at the route
-        function with each thread's own connection — the same "bypass the ASGI/TestClient
-        layer, hit the real pool from real threads" shape
-        test_concurrent_adjustments_hold_under_much_higher_contention uses for
-        insert_adjustment (tests/test_credit_ledger.py) — rather than through TestClient,
-        whose own thread-safety under concurrent calls is no part of what this is meant
-        to prove. 20 racers against room for exactly 2 makes an accidental pass, without
-        the advisory lock actually serialising the reservation, extremely unlikely to
-        land on the right number by chance.
-        """
-        from fastapi import HTTPException
+        """R3's second proof, reproduced and closed, then found undependable on a
+        confirmation pass: the previous version of this test raced 20 real threads via
+        `ThreadPoolExecutor(...).map()` and its docstring claimed a "forced Barrier" that
+        was never actually in the code. Measured directly: with the advisory lock removed
+        from `_create_import`, that version passed 6/6 running in isolation (a cold pool
+        — tests/conftest.py's `min_size=1` — serialises the racers by accident, hiding
+        the race) and failed 8/8 running in the full suite (pool already warm to
+        `max_size=4` from earlier tests, so real overlap happens). A guard whose result
+        depends on how warm an unrelated fixture's connection pool happens to be is not
+        a guard.
 
+        This version copies test_credit_ledger.py's
+        test_the_trigger_alone_does_not_stop_a_true_concurrent_race shape instead: two
+        connections, the inner one committing (or in this case, the real call under test
+        raising) while the outer one is still open — deterministic because nothing here
+        depends on OS thread scheduling, pool warmth, `max_size`, or machine speed.
+
+        "outer" plays a real first `_create_import` caller that has already taken the
+        very advisory lock that function takes (same `hashtextextended(account_id, 1)`
+        formula) and inserted a full cap's worth of pending reservations — but has not
+        committed. That is deliberately indistinguishable, to anyone else, from a second
+        real in-flight `_create_import` call. "inner" is the *actual* `create_source_video`
+        route function — the real code under test, unmodified — given a connection with a
+        short `lock_timeout` (via `_ShortLockTimeoutPool` above) purely so that a genuine
+        block on outer's still-open lock raises `LockNotAvailable` in ~200ms instead of
+        deadlocking the test (in production there is no timeout: inner would simply wait
+        for outer to commit, then correctly see it was refused).
+
+        If `_create_import` still takes the lock before reading capacity: inner blocks on
+        outer's hold and raises `LockNotAvailable` — proof the two reservations are being
+        serialised, which is what this test asserts. Delete the lock line and inner never
+        attempts it, walks straight past outer's uncommitted reservations under READ
+        COMMITTED exactly as credit_ledger's proof describes, and returns 201 instead of
+        raising — the assertion fails, red.
+        """
+        from uuid import uuid4
+
+        from vidrezo.api import store as api_store
         from vidrezo.api.routes.source_video import CreateSourceVideoRequest, create_source_video
+        from vidrezo.domain.jobs import JobKind
 
         account_id = sign_in_as("creator@example.com")
         cap_bytes = config.setting("import", "monthly_cap_bytes")
         max_item_bytes = config.setting("source_video", "max_bytes")
         max_possible = cap_bytes // max_item_bytes
         request = CreateSourceVideoRequest(**_import_request())
+        now = ports.clock.now()
 
-        def attempt() -> bool:
-            try:
+        with clean_database.connection() as conn_outer:  # opened, never committed below
+            # The pool doesn't reset autocommit between checkouts (same fact
+            # _create_import's own comment documents) — pin it explicitly rather than
+            # assume a state a previous test may have left behind.
+            conn_outer.autocommit = False
+            conn_outer.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 1))", (str(account_id),)
+            )
+            for _ in range(max_possible):  # a full cap's worth of pending reservations
+                source_video_id = uuid4()
+                key = f"source-videos/{source_video_id}/import"
+                api_store.insert_source_video(
+                    conn_outer,
+                    source_video_id=source_video_id,
+                    account_id=account_id,
+                    kind="import",
+                    blob_key=key,
+                    platform="youtube",
+                    source_url="https://youtube.com/watch?v=arranged",
+                    now=now,
+                )
+                api_store.insert_job(
+                    conn_outer,
+                    kind=JobKind.IMPORT,
+                    payload={"source_video_id": str(source_video_id), "blob_key": key},
+                    reference_type="source_video",
+                    reference_id=source_video_id,
+                    idempotency_key=str(source_video_id),
+                    now=now,
+                )
+
+            with pytest.raises(psycopg.errors.LockNotAvailable):
                 create_source_video(
                     request,
-                    pool=clean_database,
+                    pool=_ShortLockTimeoutPool(clean_database),
                     ports=ports,
                     config=config,
                     account=(account_id, "creator@example.com"),
                 )
-                return True
-            except HTTPException:
-                return False
-
-        with ThreadPoolExecutor(max_workers=20) as pool_exec:
-            results = list(pool_exec.map(lambda _: attempt(), range(20)))
-
-        assert results.count(True) == max_possible
-        assert results.count(False) == 20 - max_possible
 
 
 class TestImportAttemptQueryablePerPlatform:
@@ -1351,6 +1436,46 @@ class TestImportSizeAndDurationCaps:
         drain()
 
         assert client.get(f"/source-videos/{created['id']}").json()["stage"] == "ready"
+
+    def test_the_fetch_is_called_with_the_configured_byte_ceiling(
+        self, client, sign_in_as, drain, source_fetch, config
+    ):
+        """Repair cycle 2: the port now gets a byte ceiling up front (YtDlpSourceFetch
+        passes it to yt-dlp as max_filesize) instead of only being policed after the
+        whole file already landed. If the `max_bytes=max_bytes` argument were ever
+        dropped from fetch_and_probe's call, this is what would catch it — the backstop
+        tests above (over/exactly-at the 5 GB limit) exercise the post-fetch check and
+        would keep passing either way, since FakeSourceFetch never enforces the ceiling
+        itself, only records it.
+        """
+        sign_in_as("creator@example.com")
+
+        client.post("/source-videos", json=_import_request())
+        drain()
+
+        assert len(source_fetch.calls) == 1
+        assert source_fetch.calls[0]["max_bytes"] == config.setting("source_video", "max_bytes")
+
+    def test_an_oversized_fetch_deletes_the_already_stored_blob(
+        self, client, sign_in_as, drain, source_fetch, blob_store, config
+    ):
+        """Repair cycle 2: fetch_and_probe rejects an oversized result only after the
+        object is already `put` into the blob store (FakeSourceFetch mirrors
+        YtDlpSourceFetch's real write-before-return here) — nothing removed it before
+        this fix, a permanent storage leak on every oversized import."""
+        sign_in_as("creator@example.com")
+        max_bytes = config.setting("source_video", "max_bytes")
+        url = _import_request()["url"]
+        source_fetch.results[url] = FetchResult(
+            duration_seconds=60.0, bytes_fetched=max_bytes + 1, client="visionos"
+        )
+
+        created = client.post("/source-videos", json=_import_request()).json()
+        blob_key = f"source-videos/{created['id']}/import"
+        drain()
+
+        assert client.get(f"/source-videos/{created['id']}").json()["stage"] == "receive_failed"
+        assert blob_key not in blob_store.objects
 
 
 class TestImportAttemptAppendOnly:

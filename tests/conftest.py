@@ -176,8 +176,8 @@ def media():
 
 
 @pytest.fixture
-def source_fetch():
-    return FakeSourceFetch()
+def source_fetch(blob_store: FakeBlobStore):
+    return FakeSourceFetch(blob_store=blob_store)
 
 
 @pytest.fixture

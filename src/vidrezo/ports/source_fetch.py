@@ -40,7 +40,9 @@ class SourceFetchRefused(Exception):
 
 
 class SourceFetch(Protocol):
-    def fetch(self, *, url: str, blob_key: str, max_height_px: int) -> FetchResult: ...
+    def fetch(
+        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
+    ) -> FetchResult: ...
 
 
 def _client_from_info(info: dict[str, Any]) -> str:
@@ -82,7 +84,9 @@ class YtDlpSourceFetch:
 
     blob_store: BlobStore
 
-    def fetch(self, *, url: str, blob_key: str, max_height_px: int) -> FetchResult:
+    def fetch(
+        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
+    ) -> FetchResult:
         import yt_dlp
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -94,6 +98,12 @@ class YtDlpSourceFetch:
                 "quiet": True,
                 "noprogress": True,
                 "noplaylist": True,
+                # Repair cycle 2, blocker "per-item ceiling enforced only after the whole
+                # file is downloaded": yt-dlp's own byte ceiling, so an oversized file is
+                # refused mid-download rather than fully materialized first.
+                # fetch_and_probe's post-fetch check (engine/source_video.py) stays as the
+                # backstop for a fetcher that ignores this option.
+                "max_filesize": max_bytes,
             }
             try:
                 with yt_dlp.YoutubeDL(options) as ydl:

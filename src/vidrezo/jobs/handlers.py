@@ -114,6 +114,21 @@ def _handle_platform_fetch(context: JobContext, row: api_store.SourceVideoRow) -
     # the 5 GB/3-hour Source Video limits, in which case receive_failed_reason carries
     # that message and the Source Video reaches receive_failed exactly like an oversized
     # or overlong upload does.
+    if result.receive_failed_reason is not None:
+        # Repair cycle 2: the fetch already `put` the object at row.blob_key (the port
+        # writes it before returning, same as YtDlpSourceFetch) — reject it here and
+        # nothing would ever remove it, a permanent storage leak. fetch_and_probe (the
+        # engine) knows the verdict but is ports-only-by-parameter and has no blob_store
+        # of its own; this handler is what already owns context.ports, so the cleanup
+        # belongs here, not there. Same precedent and same best-effort swallow as
+        # _create_upload's multipart-abort (api/routes/source_video.py:128-138): if the
+        # delete itself fails, the rejection this cleanup is a side effect of must still
+        # be what gets recorded below.
+        try:
+            context.ports.blob_store.delete(row.blob_key)
+        except Exception:
+            pass
+
     api_store.insert_import_attempt(
         context.conn,
         source_video_id=row.id,

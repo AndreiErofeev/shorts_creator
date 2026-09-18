@@ -167,6 +167,12 @@ def _reject_unsafe_import_url(request: CreateSourceVideoRequest, *, config: Conf
     0002/KAN-37) would then shell straight out to it. Four checks, cheapest first:
     scheme, a literal disallowed IP used as the host, the host's binding to the
     declared platform, and (needing a real lookup) the host not resolving inward.
+
+    Known residual (repair cycle 2, filed as KAN-91 follow-up, not built here): yt-dlp
+    following a redirect from an allowlisted platform host to a disallowed address
+    would bypass this check entirely, since only the request's own URL is validated.
+    Unproven — it depends on an open-redirect existing on an allowlisted platform — and
+    deliberately not defended against by this slice.
     """
     message = config.public["copy"]["import"]["invalid_url"]
     if not url_scheme_is_allowed(request.url):

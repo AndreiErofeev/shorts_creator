@@ -154,10 +154,16 @@ class FakeSourceFetch:
     successful fetch, `refusals[url]` (the client that refused) for a bot-wall refusal —
     scripted per URL rather than a single global `fail_with` (FakeMailer's shape) because
     a single test often needs both a happy-path platform and a refused one side by side.
-    `calls` records every invocation so a test can assert what max_height_px (AC5) and
-    blob_key it was actually called with.
+    `calls` records every invocation so a test can assert what max_height_px (AC5),
+    max_bytes (repair cycle 2) and blob_key it was actually called with.
+
+    `blob_store` is wired in (tests/conftest.py's `source_fetch` fixture passes the same
+    instance `ports.blob_store` uses) so a successful fetch actually `put`s something,
+    same as the real adapter does before returning — otherwise a test could never prove
+    fetch_and_probe's rejected-oversized-import path deletes it again.
     """
 
+    blob_store: Any = field(default_factory=FakeBlobStore)
     results: dict[str, FetchResult] = field(default_factory=dict)
     refusals: dict[str, str] = field(default_factory=dict)
     calls: list[dict[str, Any]] = field(default_factory=list)
@@ -167,8 +173,18 @@ class FakeSourceFetch:
         )
     )
 
-    def fetch(self, *, url: str, blob_key: str, max_height_px: int) -> FetchResult:
-        self.calls.append({"url": url, "blob_key": blob_key, "max_height_px": max_height_px})
+    def fetch(
+        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
+    ) -> FetchResult:
+        self.calls.append(
+            {
+                "url": url,
+                "blob_key": blob_key,
+                "max_height_px": max_height_px,
+                "max_bytes": max_bytes,
+            }
+        )
         if url in self.refusals:
             raise SourceFetchRefused(f"refused: {url}", client=self.refusals[url])
+        self.blob_store.put(blob_key, b"fake-fetched-bytes")
         return self.results.get(url, self.default_result)

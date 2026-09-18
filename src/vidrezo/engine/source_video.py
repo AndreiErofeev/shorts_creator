@@ -77,11 +77,22 @@ def fetch_and_probe(
     one rule for both origins; KAN-37's "5 GB per Source Video" backstop is that same
     number) are applied here instead — blocker 2's per-item ceiling and should-fix 5's
     duration cap are the same check, just run post-fetch rather than pre-fetch.
+
+    Repair cycle 2: that post-fetch check alone let a fetcher pull down a file of any
+    size before anything could refuse it — `max_bytes` is now also handed to the port
+    itself (`YtDlpSourceFetch` passes it to yt-dlp as `max_filesize`, so a real fetch
+    can be cut off mid-download), sourced from the same `server.source_video.max_bytes`
+    this backstop already reads. The backstop below stays, unchanged, as the check for
+    a fetcher that ignores the ceiling it was given — two independent tests each mutate
+    one of these away and confirm the other still catches it (tests/test_source_video.py
+    TestImportSizeAndDurationCaps).
     """
     max_height_px = config.setting("import", "max_height_px")
-    result = source_fetch.fetch(url=url, blob_key=blob_key, max_height_px=max_height_px)
-
     max_bytes = config.setting("source_video", "max_bytes")
+    result = source_fetch.fetch(
+        url=url, blob_key=blob_key, max_height_px=max_height_px, max_bytes=max_bytes
+    )
+
     max_duration_seconds = config.setting("source_video", "max_duration_seconds")
     receive_failed_reason = None
     if exceeds_byte_limit(declared_bytes=result.bytes_fetched, max_bytes=max_bytes):
