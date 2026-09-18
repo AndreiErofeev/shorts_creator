@@ -33,11 +33,11 @@ _Avoid_: theme, subtitle template, preset
 ### Processing
 
 **Job**:
-One unit of background work with its own status (queued, running, succeeded, failed) and attempt history. The three kinds are Import, Analysis and Render. A Source Video's stage is derived from its latest Job.
+One unit of background work with its own status (queued, running, succeeded, failed) and attempt history. The five kinds are Import, Analysis, Segmentation Re-run, Render and Mail. A Source Video's stage is derived from its latest Job.
 _Avoid_: task, process, pipeline run
 
 **Import**:
-The Job that brings a Source Video in from a link on another platform, as opposed to a direct upload. Never charged.
+The Job that brings a Source Video's bytes into custody — finalizing a direct upload or fetching a link from another platform. Never charged.
 _Avoid_: download, fetch, grab
 
 **Analysis**:

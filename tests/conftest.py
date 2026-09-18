@@ -7,7 +7,14 @@ from fastapi.testclient import TestClient
 from psycopg_pool import ConnectionPool
 from testcontainers.community.postgres import PostgresContainer
 
-from tests.fakes import FakeBlobStore, FakeClock, FakeJobQueue, FakeMailer, FakeMedia
+from tests.fakes import (
+    FakeBlobStore,
+    FakeClock,
+    FakeJobQueue,
+    FakeMailer,
+    FakeMedia,
+    FakeSourceFetch,
+)
 from vidrezo.api.app import create_app
 from vidrezo.config import load_config
 from vidrezo.domain import magic_link
@@ -129,6 +136,20 @@ def config():
     return load_config()
 
 
+@pytest.fixture(autouse=True)
+def _fake_import_dns(monkeypatch):
+    """SSRF defence (repair cycle 1, blocker 1) does one real DNS lookup per import
+    creation — faked here so the whole suite stays hermetic and independent of outbound
+    network access, exactly like every vendor call this suite fakes at a port. "8.8.8.8"
+    is a real, unambiguously public address (not private/loopback/link-local/reserved/
+    multicast). TestImportUrlSafety overrides this per-test to drive the "resolves
+    inward" rejection path deliberately.
+    """
+    monkeypatch.setattr(
+        "vidrezo.api.routes.source_video._resolve_addresses", lambda host: ["8.8.8.8"]
+    )
+
+
 @pytest.fixture
 def clock():
     return FakeClock()
@@ -155,14 +176,27 @@ def media():
 
 
 @pytest.fixture
+def source_fetch(blob_store: FakeBlobStore):
+    return FakeSourceFetch(blob_store=blob_store)
+
+
+@pytest.fixture
 def ports(
     clock: FakeClock,
     mailer: FakeMailer,
     queue: FakeJobQueue,
     blob_store: FakeBlobStore,
     media: FakeMedia,
+    source_fetch: FakeSourceFetch,
 ) -> Ports:
-    return Ports(clock=clock, mailer=mailer, queue=queue, blob_store=blob_store, media=media)
+    return Ports(
+        clock=clock,
+        mailer=mailer,
+        queue=queue,
+        blob_store=blob_store,
+        media=media,
+        source_fetch=source_fetch,
+    )
 
 
 @pytest.fixture

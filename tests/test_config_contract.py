@@ -24,6 +24,31 @@ class TestConfigContract:
         assert "magic_link" not in body
         assert "jobs" not in body
         assert "credit_ledger" not in body
+        assert "import" not in body
+
+    def test_serves_a_may_fail_notice_for_every_supported_import_platform(self, client, config):
+        """AC2: each supported platform carries a notice, served before import starts."""
+        body = client.get("/config").json()
+
+        notices = body["copy"]["import"]["platform_notice"]
+        assert set(notices) == set(config.setting("import", "supported_platforms"))
+        assert all(notices.values())  # every platform actually has copy, not a blank string
+
+    def test_serves_the_import_refusal_and_unsupported_platform_copy(self, client):
+        body = client.get("/config").json()
+
+        assert body["copy"]["import"]["refused"]
+        assert body["copy"]["import"]["unsupported_platform"]
+        assert body["copy"]["import"]["monthly_cap_exceeded"]
+
+    def test_never_serves_the_monthly_cap_the_max_height_or_the_proxy_url(self, client):
+        """The house pattern (AC4-style limits already follow it): a server-enforced
+        number stays server-only, only its rendered message crosses into public copy."""
+        body = client.get("/config").json()
+
+        assert "monthly_cap_bytes" not in body.get("copy", {}).get("import", {})
+        assert "max_height_px" not in body.get("copy", {}).get("import", {})
+        assert "proxy_url" not in body.get("copy", {}).get("import", {})
 
     def test_serves_the_part_size_a_browser_needs_to_slice_an_upload_but_not_the_limits(
         self, client

@@ -155,10 +155,12 @@ class SourceVideoRow:
     id: UUID
     account_id: UUID
     kind: str
-    filename: str
-    declared_bytes: int
+    filename: str | None
+    declared_bytes: int | None
     blob_key: str
-    upload_id: str
+    upload_id: str | None
+    platform: str | None
+    source_url: str | None
     duration_seconds: float | None
     receive_failed_reason: str | None
 
@@ -169,16 +171,23 @@ def insert_source_video(
     source_video_id: UUID,
     account_id: UUID,
     kind: str,
-    filename: str,
-    declared_bytes: int,
     blob_key: str,
-    upload_id: str,
     now: datetime,
+    filename: str | None = None,
+    declared_bytes: int | None = None,
+    upload_id: str | None = None,
+    platform: str | None = None,
+    source_url: str | None = None,
 ) -> None:
+    """One row, either kind (D2): an upload carries filename/declared_bytes/upload_id and
+    no platform/source_url; an import carries platform/source_url and none of the other
+    three — migrations/0010's CHECK enforces the pairing, this just supplies whichever
+    half the caller has.
+    """
     conn.execute(
         "INSERT INTO source_video (id, account_id, kind, filename, declared_bytes,"
-        " rights_attested_at, blob_key, upload_id, created_at)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        " rights_attested_at, blob_key, upload_id, platform, source_url, created_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             source_video_id,
             account_id,
@@ -188,6 +197,8 @@ def insert_source_video(
             now,
             blob_key,
             upload_id,
+            platform,
+            source_url,
             now,
         ),
     )
@@ -196,7 +207,8 @@ def insert_source_video(
 def get_source_video(conn: Connection, *, source_video_id: UUID) -> SourceVideoRow | None:
     row = conn.execute(
         "SELECT id, account_id, kind, filename, declared_bytes, blob_key, upload_id,"
-        " duration_seconds, receive_failed_reason FROM source_video WHERE id = %s",
+        " platform, source_url, duration_seconds, receive_failed_reason"
+        " FROM source_video WHERE id = %s",
         (source_video_id,),
     ).fetchone()
     return SourceVideoRow(*row) if row else None
@@ -206,13 +218,101 @@ def record_probe_result(
     conn: Connection,
     *,
     source_video_id: UUID,
-    duration_seconds: float,
+    duration_seconds: float | None,
     receive_failed_reason: str | None,
 ) -> None:
+    """The one write both an upload's finalize-and-probe and an import's fetch-and-probe
+    converge on (D1): duration_seconds on success, receive_failed_reason on either a
+    too-long upload or a refused import — duration_seconds stays None for the latter,
+    since no probe ever ran.
+    """
     conn.execute(
         "UPDATE source_video SET duration_seconds = %s, receive_failed_reason = %s WHERE id = %s",
         (duration_seconds, receive_failed_reason, source_video_id),
     )
+
+
+# --- Import (KAN-91) ----------------------------------------------------------------
+
+
+def insert_import_attempt(
+    conn: Connection,
+    *,
+    source_video_id: UUID,
+    account_id: UUID,
+    platform: str,
+    client: str,
+    outcome: str,
+    bytes_fetched: int,
+    now: datetime,
+) -> UUID:
+    """Append-only by convention (see migrations/0010): the one row per fetch attempt
+    that AC7 (queryable per platform) and AC6 (the monthly cap) both read from.
+    """
+    attempt_id = uuid4()
+    conn.execute(
+        "INSERT INTO import_attempt (id, source_video_id, account_id, platform, client,"
+        " outcome, bytes_fetched, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        (attempt_id, source_video_id, account_id, platform, client, outcome, bytes_fetched, now),
+    )
+    return attempt_id
+
+
+@dataclass(frozen=True)
+class ImportAttemptRow:
+    id: UUID
+    source_video_id: UUID
+    account_id: UUID
+    platform: str
+    client: str
+    outcome: str
+    bytes_fetched: int
+    created_at: datetime
+
+
+def import_attempts_for_platform(conn: Connection, *, platform: str) -> list[ImportAttemptRow]:
+    """AC7: every attempt's platform, client and outcome, filterable by platform alone."""
+    rows = conn.execute(
+        "SELECT id, source_video_id, account_id, platform, client, outcome, bytes_fetched,"
+        " created_at FROM import_attempt WHERE platform = %s ORDER BY created_at DESC",
+        (platform,),
+    ).fetchall()
+    return [ImportAttemptRow(*row) for row in rows]
+
+
+def import_capacity_used_bytes(
+    conn: Connection, *, account_id: UUID, since: datetime, until: datetime, max_item_bytes: int
+) -> int:
+    """The monthly cap's own read (AC6): completed usage this month, plus a worst-case
+    reservation (`max_item_bytes`) for every import Job this account has created but not
+    yet finished (queued/running).
+
+    Repair cycle 1, blocker 2 (R3): a completed-usage-only SUM left a gap open with *no
+    race required* — several imports created back-to-back, none of them drained yet, all
+    read the same unchanged completed total and all passed. A job now counts against the
+    cap the instant it is created, not once its fetch finishes; it drops out of the
+    reservation the moment it reaches a terminal status, at which point its real
+    bytes_fetched (if any) is already counted by the completed half instead — "pending"
+    and "completed" are mutually exclusive by construction, so nothing is double-counted.
+    Call this only inside the advisory-lock scope in api/routes/source_video.py
+    (_create_import) — mirrors insert_credit_entry's lock-then-SUM pattern (api/store.py)
+    so a concurrent second caller's read reflects the first caller's Job insert instead of
+    racing it.
+    """
+    completed_row = conn.execute(
+        "SELECT COALESCE(SUM(bytes_fetched), 0) FROM import_attempt"
+        " WHERE account_id = %s AND created_at >= %s AND created_at < %s",
+        (account_id, since, until),
+    ).fetchone()
+    pending_row = conn.execute(
+        "SELECT COUNT(*) FROM job"
+        " JOIN source_video ON source_video.id = job.reference_id"
+        " WHERE job.reference_type = 'source_video' AND job.kind = 'import'"
+        "   AND job.status IN ('queued', 'running')"
+        "   AND source_video.account_id = %s AND source_video.kind = 'import'",
+        (account_id,),
+    ).fetchone()
+    return completed_row[0] + pending_row[0] * max_item_bytes
 
 
 @dataclass(frozen=True)

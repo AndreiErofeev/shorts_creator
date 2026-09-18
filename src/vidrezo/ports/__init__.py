@@ -1,6 +1,6 @@
 """The only places the system touches the outside world.
 
-Five of the eight ports the spec names are defined here. The rest arrive with the slice
+Six of the eight ports the spec names are defined here. The rest arrive with the slice
 that first needs them.
 """
 
@@ -13,10 +13,17 @@ from vidrezo.ports.clock import Clock, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer, SmtpMailer
 from vidrezo.ports.media import FfmpegMedia, Media, ProbeResult
 from vidrezo.ports.queue import JobQueue, QueueMessage, SqsJobQueue
+from vidrezo.ports.source_fetch import (
+    FetchResult,
+    SourceFetch,
+    SourceFetchRefused,
+    YtDlpSourceFetch,
+)
 
 __all__ = [
     "BlobStore",
     "Clock",
+    "FetchResult",
     "FfmpegMedia",
     "JobQueue",
     "Mail",
@@ -28,9 +35,12 @@ __all__ = [
     "QueueMessage",
     "S3BlobStore",
     "SmtpMailer",
+    "SourceFetch",
+    "SourceFetchRefused",
     "SqsJobQueue",
     "SystemClock",
     "UploadPart",
+    "YtDlpSourceFetch",
 ]
 
 
@@ -41,3 +51,4 @@ class Ports:
     queue: JobQueue
     blob_store: BlobStore
     media: Media
+    source_fetch: SourceFetch
