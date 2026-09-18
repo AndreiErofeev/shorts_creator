@@ -18,6 +18,12 @@ class TestConfigContract:
         assert "{days}" in account["source_video_retention_label"]
         assert "{days}" in account["clip_retention_label"]
 
+    def test_serves_the_invite_copy_including_the_one_plain_unusable_message(self, client):
+        invite = client.get("/config").json()["copy"]["invite"]
+
+        assert invite["submit"] == "Redeem invite"
+        assert invite["unusable"]
+
     def test_never_serves_server_side_tunables(self, client):
         body = client.get("/config").json()
 

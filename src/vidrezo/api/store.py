@@ -20,6 +20,11 @@ from vidrezo.domain.credit_ledger import (
     UnsafeConnectionForLedgerWrite,
     would_go_negative,
 )
+from vidrezo.domain.invite_link import (
+    InviteLinkAlreadyRedeemed,
+    InviteLinkExhaustedOrExpired,
+    UnknownInviteLink,
+)
 from vidrezo.domain.jobs import JobStatus
 
 
@@ -32,6 +37,28 @@ def account_id_for(conn: Connection, email: str) -> UUID | None:
         "SELECT id FROM account WHERE email = %s AND status = 'active'", (email,)
     ).fetchone()
     return row[0] if row else None
+
+
+def create_account(
+    conn: Connection,
+    *,
+    email: str,
+    source_video_retention_days: int,
+    clip_retention_days: int,
+    now: datetime,
+) -> UUID:
+    """The first INSERT INTO account in src/ (KAN-90): invite redemption is the only
+    account-creation path this codebase has — sign-in never creates one (auth.py:95).
+    Mirrors tests/conftest.py's make_account fixture exactly, minus the config-sourced
+    defaults: an Invite Link's own Retention Policy is what a new account starts with.
+    """
+    account_id = uuid4()
+    conn.execute(
+        "INSERT INTO account (id, email, source_video_retention_days,"
+        " clip_retention_days, created_at) VALUES (%s, %s, %s, %s, %s)",
+        (account_id, email, source_video_retention_days, clip_retention_days, now),
+    )
+    return account_id
 
 
 def insert_magic_link_token(
@@ -535,3 +562,143 @@ def insert_adjustment(
         now=now,
         config=config,
     )
+
+
+# --- Invite Links (KAN-90) ---------------------------------------------------
+# invite_link is the onboarding profile a founder hands to a tester; invite_redemption
+# is the append-by-construction (no UPDATE/DELETE path exists) record of who has already
+# claimed one, keyed on an identity that outlives the account row it once matched (D10).
+
+
+@dataclass(frozen=True)
+class InviteLinkRow:
+    id: UUID
+    credit_grant_amount: int
+    source_video_retention_days: int
+    clip_retention_days: int
+    feature_flags: list[str]
+
+
+def create_invite_link(
+    conn: Connection,
+    *,
+    credit_grant_amount: int,
+    source_video_retention_days: int,
+    clip_retention_days: int,
+    feature_flags: list[str],
+    max_uses: int,
+    expires_at: datetime,
+    now: datetime,
+) -> UUID:
+    """Store-level only (D11 — no admin HTTP route in KAN-90; that is KAN-109).
+
+    Refuses a non-positive Credit Grant amount here, before it can ever reach the
+    ledger (D12): a Grant refusal's message is server-only and worded for an
+    Adjustment (`server.credit_ledger.adjustment_below_zero_message`), and KAN-90 is
+    the first ticket where a Grant's refusal could otherwise reach an HTTP response
+    body at all. Refusing an unusable amount at creation makes that path unreachable
+    from an Invite Link. The same rule is also a database CHECK (migrations/0011) as
+    defence in depth, matching credit_entry's own kind/sign CHECK.
+    """
+    if credit_grant_amount <= 0:
+        raise ValueError("an Invite Link's Credit Grant amount must be positive")
+    if max_uses <= 0:
+        raise ValueError("an Invite Link's max_uses must be positive")
+
+    link_id = uuid4()
+    conn.execute(
+        "INSERT INTO invite_link (id, credit_grant_amount, source_video_retention_days,"
+        " clip_retention_days, feature_flags, max_uses, expires_at, created_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            link_id,
+            credit_grant_amount,
+            source_video_retention_days,
+            clip_retention_days,
+            feature_flags,
+            max_uses,
+            expires_at,
+            now,
+        ),
+    )
+    return link_id
+
+
+def redeem_invite_link(
+    conn: Connection, *, invite_link_id: UUID, identity_key: str, now: datetime
+) -> InviteLinkRow:
+    """Claim one redemption of an Invite Link, or raise the reason it cannot be claimed.
+
+    Order matters, on purpose: the identity claim (AC3/AC5, via the UNIQUE(invite_link_
+    id, identity_key) index) happens *before* the max-uses claim (AC4). A repeat attempt
+    by an identity that already redeemed must not consume a use — otherwise one identity
+    retrying could exhaust max_uses and starve every other tester, which is worse than
+    anything the ACs ask for. Both claims run on `conn`'s open transaction; the caller
+    must not commit until this returns, so a failure on either claim rolls both back
+    together (raising out of the `with pool.connection()` block does this automatically,
+    the same mechanics auth.py's redeem_magic_link relies on).
+
+    A caught pg_errors.UniqueViolation or ForeignKeyViolation leaves this transaction
+    aborted — safe here because the caller's next move on either path is to let the
+    exception propagate and close the connection, never to keep using it.
+    """
+    try:
+        conn.execute(
+            "INSERT INTO invite_redemption (id, invite_link_id, identity_key, created_at)"
+            " VALUES (%s, %s, %s, %s)",
+            (uuid4(), invite_link_id, identity_key, now),
+        )
+    except pg_errors.UniqueViolation as exc:
+        raise InviteLinkAlreadyRedeemed from exc
+    except pg_errors.ForeignKeyViolation as exc:
+        raise UnknownInviteLink from exc
+
+    row = conn.execute(
+        "UPDATE invite_link SET redemption_count = redemption_count + 1"
+        " WHERE id = %s AND redemption_count < max_uses AND expires_at > %s"
+        " RETURNING id, credit_grant_amount, source_video_retention_days,"
+        " clip_retention_days, feature_flags",
+        (invite_link_id, now),
+    ).fetchone()
+    if row is None:
+        raise InviteLinkExhaustedOrExpired
+    return InviteLinkRow(*row)
+
+
+def apply_retention(
+    conn: Connection,
+    *,
+    account_id: UUID,
+    source_video_retention_days: int,
+    clip_retention_days: int,
+) -> None:
+    """D13: a second, different Invite Link's Retention Policy is last-write-wins — one
+    assignment, not a precedence engine. An UPDATE already has that property for free.
+    """
+    conn.execute(
+        "UPDATE account SET source_video_retention_days = %s, clip_retention_days = %s"
+        " WHERE id = %s",
+        (source_video_retention_days, clip_retention_days, account_id),
+    )
+
+
+def replace_feature_flags(
+    conn: Connection, *, account_id: UUID, names: list[str], now: datetime
+) -> None:
+    """D13: the newest redemption's flag set replaces the account's whole set, rather
+    than merging — "one assignment, not a precedence engine," the same rule applied to
+    Retention Policy above.
+    """
+    conn.execute("DELETE FROM feature_flag WHERE account_id = %s", (account_id,))
+    for name in names:
+        conn.execute(
+            "INSERT INTO feature_flag (account_id, name, created_at) VALUES (%s, %s, %s)",
+            (account_id, name, now),
+        )
+
+
+def feature_flags_for_account(conn: Connection, *, account_id: UUID) -> list[str]:
+    rows = conn.execute(
+        "SELECT name FROM feature_flag WHERE account_id = %s ORDER BY name", (account_id,)
+    ).fetchall()
+    return [row[0] for row in rows]
