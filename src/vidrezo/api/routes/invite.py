@@ -69,22 +69,26 @@ def redeem_invite_link(
                 conn, invite_link_id=link_uuid, identity_key=identity_key, now=now
             )
 
-            account_id = store.account_id_for(conn, request.email)
-            if account_id is None:
-                account_id = store.create_account(
-                    conn,
-                    email=request.email,
-                    source_video_retention_days=link.source_video_retention_days,
-                    clip_retention_days=link.clip_retention_days,
-                    now=now,
-                )
-            else:
-                store.apply_retention(
-                    conn,
-                    account_id=account_id,
-                    source_video_retention_days=link.source_video_retention_days,
-                    clip_retention_days=link.clip_retention_days,
-                )
+            # get_or_create_account is race-safe (KAN-90 repair cycle 1) for the case
+            # where two different links, redeemed concurrently for the same brand-new
+            # email, would otherwise both attempt to create the same account. Retention
+            # and Feature Flags are applied unconditionally afterward — D13's
+            # last-write-wins applies the same whether this call created the row,
+            # found it already there, or found it because a concurrent redemption on
+            # another link just won the race to create it.
+            account_id = store.get_or_create_account(
+                conn,
+                email=request.email,
+                source_video_retention_days=link.source_video_retention_days,
+                clip_retention_days=link.clip_retention_days,
+                now=now,
+            )
+            store.apply_retention(
+                conn,
+                account_id=account_id,
+                source_video_retention_days=link.source_video_retention_days,
+                clip_retention_days=link.clip_retention_days,
+            )
             store.replace_feature_flags(
                 conn, account_id=account_id, names=link.feature_flags, now=now
             )

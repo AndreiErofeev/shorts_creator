@@ -346,6 +346,44 @@ class TestMultiLinkPrecedence:
         assert flags == []  # replaced wholesale, not unioned with the first link's ["hooks"]
 
 
+class TestConcurrentAccountCreationAcrossDifferentLinks:
+    """KAN-90 repair cycle 1 (coordinator-reported): two *different* Invite Links,
+    redeemed at the same instant by the same brand-new email, both used to see no
+    account yet and both attempted to create one — one hit account.email's UNIQUE
+    constraint and raised an uncaught UniqueViolation (measured: reproduces 6/6).
+    Neither response may 500 either way this races; exactly one account and both
+    Grants (D13: grants add) must exist afterward, regardless of which link's request
+    happens to create the row and which finds it already there."""
+
+    def test_two_different_links_redeemed_concurrently_by_the_same_new_email_both_succeed(
+        self, client, second_client, create_invite_link, clean_database
+    ):
+        link_a = create_invite_link(credit_grant_amount=10, max_uses=5)
+        link_b = create_invite_link(credit_grant_amount=20, max_uses=5)
+        email = "racer@example.com"
+
+        def redeem(test_client, link_id):
+            return test_client.post(f"/invite/{link_id}/redeem", json={"email": email})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            future_a = pool.submit(redeem, client, link_a)
+            future_b = pool.submit(redeem, second_client, link_b)
+            response_a = future_a.result()
+            response_b = future_b.result()
+
+        assert response_a.status_code == 200
+        assert response_b.status_code == 200
+        with clean_database.connection() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM account WHERE email = %s", (email,)
+            ).fetchone()[0]
+            account_id = store.account_id_for(conn, email)
+            entries = store.entries_for_account(conn, account_id=account_id)
+
+        assert count == 1  # never two rows for the same email
+        assert sorted(entry[2] for entry in entries) == [10, 20]  # both Grants landed
+
+
 class TestUnusableLinkGivesAPlainMessage:
     """AC6: unknown, exhausted or expired all give the same plain, non-500 message —
     collapsing the reasons into one response also avoids letting a caller distinguish

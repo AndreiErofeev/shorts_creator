@@ -39,7 +39,7 @@ def account_id_for(conn: Connection, email: str) -> UUID | None:
     return row[0] if row else None
 
 
-def create_account(
+def get_or_create_account(
     conn: Connection,
     *,
     email: str,
@@ -49,16 +49,54 @@ def create_account(
 ) -> UUID:
     """The first INSERT INTO account in src/ (KAN-90): invite redemption is the only
     account-creation path this codebase has — sign-in never creates one (auth.py:95).
-    Mirrors tests/conftest.py's make_account fixture exactly, minus the config-sourced
-    defaults: an Invite Link's own Retention Policy is what a new account starts with.
+
+    Race-safe by construction (KAN-90 repair cycle 1): two different Invite Links
+    redeemed concurrently by the same brand-new email both see no active account and
+    both used to attempt a raw INSERT — one hit account.email's UNIQUE constraint and
+    raised an uncaught UniqueViolation (measured: reproduces 6/6). Catching that
+    exception is not enough on its own, because a caught error leaves the transaction
+    aborted — every statement after it (grant_credits, insert_session) would fail too,
+    short of wrapping the insert in its own SAVEPOINT. `INSERT ... ON CONFLICT (email)
+    DO NOTHING RETURNING id` sidesteps the abort entirely (no error is ever raised) and
+    reuses a pattern this codebase already trusts for exactly this shape (insert_job's
+    ON CONFLICT DO NOTHING + fallback SELECT, above): Postgres blocks this statement on
+    the other transaction's uncommitted row (same email, still in flight) and resumes
+    once it commits or rolls back; the fallback SELECT then runs its own fresh READ
+    COMMITTED snapshot, so it is guaranteed to see the row once the blocking
+    transaction has committed.
+
+    The fallback SELECT stays scoped to status = 'active', matching account_id_for,
+    rather than picking up whatever row now holds the email: if the conflict is with a
+    non-active (e.g. suspended) account instead of a genuine concurrent winner, this
+    raises rather than silently granting credit to or signing into that account. No
+    code path sets status != 'active' outside tests today, so this branch is
+    unreachable in practice — same as before this fix — and deliberately left that way
+    (a pre-existing, separately tracked gap, not this repair's job to close).
+
+    Callers must apply Retention Policy and initial Feature Flags unconditionally after
+    this returns, regardless of whether it created the row or found one: D13's
+    last-write-wins applies equally to "already existed" and "another concurrent
+    redemption just created it a moment ago."
     """
     account_id = uuid4()
-    conn.execute(
+    row = conn.execute(
         "INSERT INTO account (id, email, source_video_retention_days,"
-        " clip_retention_days, created_at) VALUES (%s, %s, %s, %s, %s)",
+        " clip_retention_days, created_at) VALUES (%s, %s, %s, %s, %s)"
+        " ON CONFLICT (email) DO NOTHING RETURNING id",
         (account_id, email, source_video_retention_days, clip_retention_days, now),
-    )
-    return account_id
+    ).fetchone()
+    if row is not None:
+        return row[0]
+
+    existing = conn.execute(
+        "SELECT id FROM account WHERE email = %s AND status = 'active'", (email,)
+    ).fetchone()
+    if existing is None:
+        raise RuntimeError(
+            f"account for {email!r} exists but is not active — cannot redeem an"
+            " Invite Link into it"
+        )
+    return existing[0]
 
 
 def insert_magic_link_token(
