@@ -27,6 +27,25 @@ title = "Signing you in"
 expired = "This link has expired or has already been used. Ask for a new one."
 success = "You are signed in."
 
+[public.copy.invite]
+# D14: a separate namespace from copy.redeem — this flow has its own page shape (an
+# email field, D9) and its own AC6 message, so reusing redeem's copy would couple two
+# flows that now differ. `unusable` covers all three of AC6's cases (expired, exhausted,
+# unknown) with one plain message on purpose — distinguishing them would let a visitor
+# tell "already used" apart from "never existed," which is exactly the kind of
+# enumeration the magic-link request route already avoids.
+title = "Redeem your invite"
+email_label = "Email address"
+email_placeholder = "you@example.com"
+submit = "Redeem invite"
+unusable = "This invite link is no longer available. Ask whoever sent it for a new one."
+success = "You are signed in."
+# Repair cycle 3, Item 2: the 202 "check_email" response (KAN-90 repair cycle 2, Item
+# 4 — a known email is not signed in immediately) has no string behind it yet.
+check_email = "Check your email for a link to finish signing in."
+invalid_email = "That does not look like an email address."
+request_failed = "We could not reach Vidrezo just then. Try again."
+
 [public.copy.source_video]
 rights_attestation_label = "I hold the rights to this video, or permission to use it."
 submit = "Upload"

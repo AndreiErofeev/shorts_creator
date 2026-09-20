@@ -12,6 +12,7 @@ from vidrezo.api.deps import SESSION_COOKIE, get_config, get_current_account, ge
 from vidrezo.config import Config
 from vidrezo.domain import email as email_rules
 from vidrezo.domain import magic_link
+from vidrezo.domain.invite_link import INVITE_LINK_REFERENCE_TYPE, identity_key_for
 from vidrezo.domain.jobs import JobKind
 from vidrezo.ports import Ports
 
@@ -102,6 +103,41 @@ def redeem_magic_link(
                 expires_at=magic_link.expiry(now, ttl),
                 now=now,
             )
+            # Item 5, seam A (KAN-90 repair cycle 2): complete any Invite Link
+            # redemption(s) left pending because they targeted this address while it
+            # already had an account (Item 4's takeover fix, invite.py) — grant,
+            # Retention Policy and Feature Flags land now, for the first time, only
+            # because this magic link proves the redeemer holds the mailbox. The claim
+            # is atomic (store.claim_pending_redemptions) and, when several are pending
+            # at once, applies them in created_at order so D13's last-write-wins holds
+            # the same as the immediate path.
+            identity_key = identity_key_for(email)
+            for redemption in store.claim_pending_redemptions(
+                conn, identity_key=identity_key, now=now
+            ):
+                store.apply_retention(
+                    conn,
+                    account_id=account_id,
+                    source_video_retention_days=redemption.source_video_retention_days,
+                    clip_retention_days=redemption.clip_retention_days,
+                )
+                store.replace_feature_flags(
+                    conn,
+                    account_id=account_id,
+                    names=redemption.feature_flags,
+                    now=now,
+                )
+                store.grant_credits(
+                    conn,
+                    account_id=account_id,
+                    amount=redemption.credit_grant_amount,
+                    actor="system:invite_link",
+                    reference_type=INVITE_LINK_REFERENCE_TYPE,
+                    reference_id=redemption.invite_link_id,
+                    note="Invite Link redemption",
+                    now=now,
+                    config=config,
+                )
 
     if account_id is None:
         raise HTTPException(status_code=401, detail="link_not_usable")

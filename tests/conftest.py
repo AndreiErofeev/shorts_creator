@@ -1,4 +1,5 @@
 import os
+from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -255,3 +256,38 @@ def grant_credits(clean_database: ConnectionPool, ports: Ports, config):
             )
 
     return grant
+
+
+# --- Invite Links (KAN-90) ----------------------------------------------------
+
+
+@pytest.fixture
+def create_invite_link(clean_database: ConnectionPool, ports: Ports):
+    """Arrangement only — the founder's onboarding profile, built directly at the store
+    seam: creation has no HTTP route in KAN-90 (D11, that surface is KAN-109)."""
+
+    def create(
+        *,
+        credit_grant_amount: int = 10,
+        source_video_retention_days: int = 14,
+        clip_retention_days: int = 14,
+        feature_flags: list[str] | None = None,
+        max_uses: int = 1,
+        expires_at=None,
+    ) -> UUID:
+        from vidrezo.api import store
+
+        now = ports.clock.now()
+        with clean_database.connection() as conn:
+            return store.create_invite_link(
+                conn,
+                credit_grant_amount=credit_grant_amount,
+                source_video_retention_days=source_video_retention_days,
+                clip_retention_days=clip_retention_days,
+                feature_flags=feature_flags or [],
+                max_uses=max_uses,
+                expires_at=expires_at or (now + timedelta(days=30)),
+                now=now,
+            )
+
+    return create
