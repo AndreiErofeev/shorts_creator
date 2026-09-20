@@ -5,10 +5,10 @@ from __future__ import annotations
 import os
 
 import boto3
-from psycopg_pool import ConnectionPool
 
 from vidrezo.api.app import create_app
 from vidrezo.config import load_config
+from vidrezo.db import build_pool
 from vidrezo.ports import Ports, S3BlobStore, SqsJobQueue, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer
 from vidrezo.ports.media import Media, ProbeResult
@@ -39,7 +39,7 @@ class ApiHasNoSourceFetch(SourceFetch):
 
 def build_app():
     return create_app(
-        pool=ConnectionPool(os.environ["VIDREZO_DATABASE_URL"], open=True),
+        pool=build_pool(os.environ["VIDREZO_DATABASE_URL"]),
         ports=Ports(
             clock=SystemClock(),
             mailer=ApiHasNoMailer(),

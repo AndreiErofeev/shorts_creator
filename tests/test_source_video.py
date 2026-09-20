@@ -1117,10 +1117,6 @@ class TestImportMonthlyCap:
         now = ports.clock.now()
 
         with clean_database.connection() as conn_outer:  # opened, never committed below
-            # The pool doesn't reset autocommit between checkouts (same fact
-            # _create_import's own comment documents) — pin it explicitly rather than
-            # assume a state a previous test may have left behind.
-            conn_outer.autocommit = False
             conn_outer.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 1))", (str(account_id),)
             )

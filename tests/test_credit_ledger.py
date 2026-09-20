@@ -490,11 +490,6 @@ class TestRefusalMessageDefaultsFromConfig:
 
         with pytest.raises(BalanceWouldGoNegative) as excinfo:
             with clean_database.connection() as conn:
-                # The pool doesn't reset connection-level state between checkouts, and
-                # another test in this file deliberately leaves a pooled connection with
-                # autocommit=True — this test needs a real transaction, so it cannot
-                # assume the flag's value on a reused one.
-                conn.autocommit = False
                 store.insert_credit_entry(
                     conn, account_id=account_id, kind="adjustment", amount=-11,
                     actor="admin:ops", reference_type="admin_note",
@@ -546,7 +541,6 @@ class TestRefusalMessageDefaultsFromConfig:
 
         with pytest.raises(BalanceWouldGoNegative) as excinfo:
             with clean_database.connection() as conn:
-                conn.autocommit = False  # see the sibling test above — pooled connections leak this
                 store.insert_credit_entry(
                     conn, account_id=account_id, kind="adjustment", amount=-7,
                     actor="admin:ops", reference_type="admin_note",
@@ -597,7 +591,6 @@ class TestRefusalMessageDefaultsFromConfig:
 
         with pytest.raises(BalanceWouldGoNegative) as excinfo:
             with clean_database.connection() as conn:
-                conn.autocommit = False
                 store.insert_credit_entry(
                     conn, account_id=account_id, kind="adjustment", amount=-7,
                     actor="admin:ops", reference_type="admin_note",
@@ -670,17 +663,11 @@ class TestNoOverdraftTrigger:
         )
 
         with clean_database.connection() as conn_first:  # opened, not yet committed
-            # The pool doesn't reset connection-level state between checkouts, and
-            # elsewhere in this file a test deliberately sets autocommit=True on a
-            # pooled connection — this test's proof depends on a real open
-            # transaction, so it cannot assume the flag's value on a reused one.
-            conn_first.autocommit = False
             conn_first.execute(insert_sql, (uuid4(), account_id))
 
             # Fully commits while conn_first's transaction is still open, so its
             # trigger's SUM cannot see conn_first's not-yet-committed row.
             with clean_database.connection() as conn_second:
-                conn_second.autocommit = False
                 conn_second.execute(insert_sql, (uuid4(), account_id))
             # conn_second committed here — both triggers checked against balance=10.
 
