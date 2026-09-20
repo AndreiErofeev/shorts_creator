@@ -50,10 +50,19 @@ CREATE TABLE invite_link (
 -- redemption per account per Invite Link" (an account *is* an email here, D9) and AC5's
 -- anti-farming ceiling (delete, re-register the same email, redeem again collides on the
 -- same identity_key regardless of the new account's id) at once.
+-- applied_at (repair cycle 2, Item 4/5): NULL means grant/Retention Policy/Feature Flags
+-- have not landed yet — an existing-account redemption (Item 4's takeover fix) is
+-- recorded here at redemption time but stays pending until the emailed magic link
+-- proves mailbox ownership (store.claim_pending_redemptions). Non-NULL from the moment
+-- of redemption for a brand-new account, whose grant/retention/flags apply immediately.
+-- Amending this table rather than adding 0012: the branch is unmerged and nothing has
+-- applied 0011 yet (same call as KAN-91's 0010 amendment) — the monotonic-number
+-- reasoning above applies to shipped migrations only.
 CREATE TABLE invite_redemption (
     id              uuid PRIMARY KEY,
     invite_link_id  uuid NOT NULL REFERENCES invite_link (id) ON DELETE CASCADE,
     identity_key    text NOT NULL,
+    applied_at      timestamptz NULL,
     created_at      timestamptz NOT NULL,
     UNIQUE (invite_link_id, identity_key)
 );

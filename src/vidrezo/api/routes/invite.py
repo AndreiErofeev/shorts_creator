@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -17,6 +18,7 @@ from vidrezo.domain.invite_link import (
     InviteLinkUnusable,
     identity_key_for,
 )
+from vidrezo.domain.jobs import JobKind
 from vidrezo.ports import Ports
 
 router = APIRouter(prefix="/invite")
@@ -52,9 +54,25 @@ def redeem_invite_link(
     matches no row: both are AC6's "unknown link" (see InviteLinkUnusable handling
     below) rather than a validation-shaped 422 that would leak which malformed inputs
     are and are not real links.
+
+    Item 4/5 (repair cycle 2, binding user decision): a stranger who only knows an
+    address and holds a live invite link must not be able to sign in as, or move
+    grant/retention/flags onto, an account that already exists for that address — the
+    entire magic-link architecture exists to prove the redeemer holds the mailbox, and
+    redemption alone does not. `store.get_or_create_account`'s own atomic create signal
+    (D16) is what decides the branch — never a prior SELECT, so the decision can't be
+    raced. New email → apply everything and sign in here, one click (AC1's promise).
+    Known email → the redemption is already claimed (D15: redeem_invite_link, above,
+    is unchanged) but stays pending; a magic link is queued and grant/retention/flags
+    complete only once it is followed (auth.py's /auth/session, Item 5 seam A) — no
+    session is minted from this request. This does reintroduce the account-existence
+    oracle /auth/magic-link deliberately avoids (signing in on one branch and not the
+    other is observable); the user's chosen design accepts that here, and it is bounded
+    by D15: probing burns a use slot per attempt.
     """
     now = ports.clock.now()
-    ttl = config.setting("magic_link", "session_ttl_seconds")
+    session_ttl = config.setting("magic_link", "session_ttl_seconds")
+    token_ttl = config.setting("magic_link", "token_ttl_seconds")
     identity_key = identity_key_for(request.email)
 
     try:
@@ -62,61 +80,95 @@ def redeem_invite_link(
     except ValueError:
         raise HTTPException(status_code=410, detail="invite_link_unusable") from None
 
-    session_token = secrets.token_urlsafe(32)
+    session_token: str | None = None
+    mail_job: dict[str, Any] | None = None
     try:
         with pool.connection() as conn:
             link = store.redeem_invite_link(
                 conn, invite_link_id=link_uuid, identity_key=identity_key, now=now
             )
 
-            # get_or_create_account is race-safe (KAN-90 repair cycle 1) for the case
-            # where two different links, redeemed concurrently for the same brand-new
-            # email, would otherwise both attempt to create the same account. Retention
-            # and Feature Flags are applied unconditionally afterward — D13's
-            # last-write-wins applies the same whether this call created the row,
-            # found it already there, or found it because a concurrent redemption on
-            # another link just won the race to create it.
-            account_id = store.get_or_create_account(
+            account_id, created = store.get_or_create_account(
                 conn,
                 email=request.email,
                 source_video_retention_days=link.source_video_retention_days,
                 clip_retention_days=link.clip_retention_days,
                 now=now,
             )
-            store.apply_retention(
-                conn,
-                account_id=account_id,
-                source_video_retention_days=link.source_video_retention_days,
-                clip_retention_days=link.clip_retention_days,
-            )
-            store.replace_feature_flags(
-                conn, account_id=account_id, names=link.feature_flags, now=now
-            )
-            store.grant_credits(
-                conn,
-                account_id=account_id,
-                amount=link.credit_grant_amount,
-                actor="system:invite_link",
-                reference_type=INVITE_LINK_REFERENCE_TYPE,
-                reference_id=link.id,
-                note="Invite Link redemption",
-                now=now,
-                config=config,
-            )
-            store.insert_session(
-                conn,
-                account_id=account_id,
-                token=session_token,
-                expires_at=magic_link.expiry(now, ttl),
-                now=now,
-            )
+
+            if created:
+                store.apply_retention(
+                    conn,
+                    account_id=account_id,
+                    source_video_retention_days=link.source_video_retention_days,
+                    clip_retention_days=link.clip_retention_days,
+                )
+                store.replace_feature_flags(
+                    conn, account_id=account_id, names=link.feature_flags, now=now
+                )
+                store.grant_credits(
+                    conn,
+                    account_id=account_id,
+                    amount=link.credit_grant_amount,
+                    actor="system:invite_link",
+                    reference_type=INVITE_LINK_REFERENCE_TYPE,
+                    reference_id=link.id,
+                    note="Invite Link redemption",
+                    now=now,
+                    config=config,
+                )
+                store.mark_redemption_applied(
+                    conn, invite_link_id=link.id, identity_key=identity_key, now=now
+                )
+                session_token = secrets.token_urlsafe(32)
+                store.insert_session(
+                    conn,
+                    account_id=account_id,
+                    token=session_token,
+                    expires_at=magic_link.expiry(now, session_ttl),
+                    now=now,
+                )
+            else:
+                token = secrets.token_urlsafe(32)
+                token_id = store.insert_magic_link_token(
+                    conn,
+                    email=request.email,
+                    token=token,
+                    expires_at=magic_link.expiry(now, token_ttl),
+                    now=now,
+                )
+                job_id = store.insert_job(
+                    conn,
+                    kind=JobKind.MAIL,
+                    payload={"email": request.email, "token_id": str(token_id)},
+                    reference_type="magic_link_token",
+                    reference_id=token_id,
+                    now=now,
+                )
+                # Reuses mail.magic_link's existing copy (has_account=True) rather than
+                # adding a third mail variant — see handle_mail/send_sign_in_mail, whose
+                # has_account is a plain bool shared with /auth/magic-link.
+                mail_job = {
+                    "job_id": str(job_id),
+                    "kind": str(JobKind.MAIL),
+                    "email": request.email,
+                    "token": token,
+                    "has_account": True,
+                }
     except InviteLinkUnusable:
         raise HTTPException(status_code=410, detail="invite_link_unusable") from None
+
+    if mail_job is not None:
+        # Queued after commit, same as /auth/magic-link: the token itself rides the
+        # queue message and is never persisted, only its hash is.
+        ports.queue.enqueue(mail_job)
+        response.status_code = 202
+        return {"status": "check_email"}
 
     response.set_cookie(
         SESSION_COOKIE,
         session_token,
-        max_age=ttl,
+        max_age=session_ttl,
         httponly=True,
         secure=config.setting("web", "session_cookie_secure"),
         samesite="lax",

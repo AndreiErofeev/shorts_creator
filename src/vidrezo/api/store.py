@@ -46,7 +46,7 @@ def get_or_create_account(
     source_video_retention_days: int,
     clip_retention_days: int,
     now: datetime,
-) -> UUID:
+) -> tuple[UUID, bool]:
     """The first INSERT INTO account in src/ (KAN-90): invite redemption is the only
     account-creation path this codebase has — sign-in never creates one (auth.py:95).
 
@@ -73,10 +73,16 @@ def get_or_create_account(
     unreachable in practice — same as before this fix — and deliberately left that way
     (a pre-existing, separately tracked gap, not this repair's job to close).
 
-    Callers must apply Retention Policy and initial Feature Flags unconditionally after
-    this returns, regardless of whether it created the row or found one: D13's
-    last-write-wins applies equally to "already existed" and "another concurrent
-    redemption just created it a moment ago."
+    Returns `(account_id, created)` (repair cycle 2, Item 5/D16): `created` is True only
+    when *this call's own* INSERT is what won the row — the `RETURNING id` firing is
+    itself the atomic signal, never a prior `account_id_for` SELECT (check-then-act:
+    two concurrent redemptions for the same new email could each read "no account yet"
+    and both decide "new," which is fine here but is the exact shape of race a caller
+    must not reuse to decide whether mailbox ownership still needs proving). Callers
+    apply Retention Policy, initial Feature Flags and the Credit Grant immediately only
+    when `created` is True; when False, Item 4/5 requires those to stay pending until
+    the redeemer proves they hold the address's mailbox — this function only reports
+    which happened, it does not decide what a caller does with that fact.
     """
     account_id = uuid4()
     row = conn.execute(
@@ -86,7 +92,7 @@ def get_or_create_account(
         (account_id, email, source_video_retention_days, clip_retention_days, now),
     ).fetchone()
     if row is not None:
-        return row[0]
+        return row[0], True
 
     existing = conn.execute(
         "SELECT id FROM account WHERE email = %s AND status = 'active'", (email,)
@@ -96,7 +102,7 @@ def get_or_create_account(
             f"account for {email!r} exists but is not active — cannot redeem an"
             " Invite Link into it"
         )
-    return existing[0]
+    return existing[0], False
 
 
 def insert_magic_link_token(
@@ -701,6 +707,72 @@ def redeem_invite_link(
     if row is None:
         raise InviteLinkExhaustedOrExpired
     return InviteLinkRow(*row)
+
+
+def mark_redemption_applied(
+    conn: Connection, *, invite_link_id: UUID, identity_key: str, now: datetime
+) -> None:
+    """Item 4/5 (repair cycle 2), the brand-new-account path: grant/retention/flags are
+    applied in this same request, so the redemption this transaction just inserted via
+    redeem_invite_link (D15 — that function is unchanged) must not be left pending for a
+    later magic-link click to (re-)apply — an unrelated future sign-in would otherwise
+    re-grant it. `WHERE applied_at IS NULL` makes a stray second call a no-op rather than
+    a silent double-mark, though nothing on this path can race it: the row is still only
+    visible inside this uncommitted transaction.
+    """
+    conn.execute(
+        "UPDATE invite_redemption SET applied_at = %s"
+        " WHERE invite_link_id = %s AND identity_key = %s AND applied_at IS NULL",
+        (now, invite_link_id, identity_key),
+    )
+
+
+@dataclass(frozen=True)
+class PendingRedemptionRow:
+    id: UUID
+    invite_link_id: UUID
+    credit_grant_amount: int
+    source_video_retention_days: int
+    clip_retention_days: int
+    feature_flags: list[str]
+
+
+def claim_pending_redemptions(
+    conn: Connection, *, identity_key: str, now: datetime
+) -> list[PendingRedemptionRow]:
+    """Item 5, seam A (repair cycle 2): atomically claim every still-pending redemption
+    for this identity key and return each one's Invite Link profile, oldest first, so a
+    caller can apply D13's last-write-wins in the order the redemptions actually happened.
+
+    The claim *is* the UPDATE — `WHERE applied_at IS NULL` — never a prior SELECT: this
+    is the money path, and two concurrent completions (two valid magic-link tokens for
+    the same address, redeemed at the same instant) must not both grant the same
+    redemption. Postgres serialises them on this single statement's row locks, so only
+    the transaction that commits first ever sees these rows as unclaimed; the second
+    always gets back an empty list for anything the first already took. The `UPDATE ...
+    FROM invite_link` join reads each profile off the very row this call claimed, so a
+    caller can never grant off a row it did not itself claim.
+    """
+    rows = conn.execute(
+        "UPDATE invite_redemption r SET applied_at = %s"
+        " FROM invite_link l"
+        " WHERE r.identity_key = %s AND r.applied_at IS NULL AND l.id = r.invite_link_id"
+        " RETURNING r.id, r.invite_link_id, r.created_at, l.credit_grant_amount,"
+        " l.source_video_retention_days, l.clip_retention_days, l.feature_flags",
+        (now, identity_key),
+    ).fetchall()
+    rows.sort(key=lambda row: row[2])  # created_at ascending — D13's application order
+    return [
+        PendingRedemptionRow(
+            id=row[0],
+            invite_link_id=row[1],
+            credit_grant_amount=row[3],
+            source_video_retention_days=row[4],
+            clip_retention_days=row[5],
+            feature_flags=row[6],
+        )
+        for row in rows
+    ]
 
 
 def apply_retention(
