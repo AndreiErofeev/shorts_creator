@@ -40,6 +40,9 @@ email_placeholder = "you@example.com"
 submit = "Redeem invite"
 unusable = "This invite link is no longer available. Ask whoever sent it for a new one."
 success = "You are signed in."
+# Repair cycle 3, Item 2: the 202 "check_email" response (KAN-90 repair cycle 2, Item
+# 4 — a known email is not signed in immediately) has no string behind it yet.
+check_email = "Check your email for a link to finish signing in."
 invalid_email = "That does not look like an email address."
 request_failed = "We could not reach Vidrezo just then. Try again."
 

@@ -426,25 +426,26 @@ class TestConcurrentAccountCreationAcrossDifferentLinks:
     redeemed at the same instant by the same brand-new email, both used to see no
     account yet and both attempted to create one — one hit account.email's UNIQUE
     constraint and raised an uncaught UniqueViolation (measured: reproduces 6/6).
-    Neither response may 500 either way this races; exactly one account and both
-    Grants (D13: grants add) must exist afterward, regardless of which link's request
-    happens to create the row and which finds it already there."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "KAN-90 repair cycle 2: D16 branches new-vs-known on get_or_create_account's"
-            " atomic `created` flag. In this exact race the loser sees created=False (an"
-            " 'existing' account — created a moment ago by its own concurrent sibling,"
-            " not by a prior request) and is routed into Item 4/5's pending path, turning"
-            " one of these two responses into 202. That conflicts with repair cycle 1's"
-            " off-limits guarantee (200/200, one account, both grants immediate)."
-            " Deliberately left failing rather than silently edited or resolved — see the"
-            " repair cycle 2 report's D16 finding for the conflict and a candidate fix."
-        ),
-    )
+    What this test protects (coordinator's repair cycle 3 ruling, restated in
+    substance rather than the response codes it happened to produce at the time): no
+    uncaught 500 from either request, exactly one account row for the email, and both
+    Grants eventually land (D13: grants add) — regardless of which link's request
+    creates the row and which finds it already there.
+
+    Repair cycle 2's Item 4 (binding user decision) changed what "finds it already
+    there" means for the loser of this exact race. D16 branches new-vs-known on
+    get_or_create_account's own atomic create signal, so the loser — who genuinely
+    just lost an in-flight race to create this account, not found a pre-existing one —
+    is indistinguishable from an ordinary known-email redemption and is routed into
+    Item 4/5's pending path: one request signs in immediately (200), the other's Grant
+    is recorded pending and lands only once its own magic link is followed (202, then
+    a second request to /auth/session). The two response codes are asymmetric on
+    purpose now; what must never regress is the substance above, not the old 200/200
+    shape."""
+
     def test_two_different_links_redeemed_concurrently_by_the_same_new_email_both_succeed(
-        self, client, second_client, create_invite_link, clean_database
+        self, client, second_client, create_invite_link, mailer, drain, clean_database
     ):
         link_a = create_invite_link(credit_grant_amount=10, max_uses=5)
         link_b = create_invite_link(credit_grant_amount=20, max_uses=5)
@@ -459,16 +460,28 @@ class TestConcurrentAccountCreationAcrossDifferentLinks:
             response_a = future_a.result()
             response_b = future_b.result()
 
-        assert response_a.status_code == 200
-        assert response_b.status_code == 200
+        # Repair cycle 1's actual guarantee: never an uncaught UniqueViolation 500 on
+        # either side of the race, whichever request loses it.
+        assert response_a.status_code != 500
+        assert response_b.status_code != 500
+        # One request wins the create race and signs in immediately; the other loses
+        # it and is treated as a known-email redemption (Item 4) — pending, not 500.
+        assert sorted([response_a.status_code, response_b.status_code]) == [200, 202]
+
         with clean_database.connection() as conn:
             count = conn.execute(
                 "SELECT COUNT(*) FROM account WHERE email = %s", (email,)
             ).fetchone()[0]
+        assert count == 1  # never two rows for the same email
+
+        # The loser's Grant completes once its magic link is followed (Item 5).
+        drain()
+        token = mailer.only().body.split("?token=")[1].split()[0]
+        client.post("/auth/session", json={"token": token})
+
+        with clean_database.connection() as conn:
             account_id = store.account_id_for(conn, email)
             entries = store.entries_for_account(conn, account_id=account_id)
-
-        assert count == 1  # never two rows for the same email
         assert sorted(entry[2] for entry in entries) == [10, 20]  # both Grants landed
 
 

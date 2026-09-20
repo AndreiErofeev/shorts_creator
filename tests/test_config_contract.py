@@ -23,6 +23,7 @@ class TestConfigContract:
 
         assert invite["submit"] == "Redeem invite"
         assert invite["unusable"]
+        assert invite["check_email"]  # KAN-90 repair cycle 3: the 202 pending-redemption state
 
     def test_never_serves_server_side_tunables(self, client):
         body = client.get("/config").json()
