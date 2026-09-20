@@ -73,6 +73,49 @@ part_size_bytes = 8388608   # 8 MB, well over S3's 5 MB multipart-part minimum
 poll_interval_ms = 2000     # how often the browser polls GET /source-videos/{id} for stage
 max_resume_attempts = 3     # how many times the browser retries a dropped part upload
 
+[public.analysis]
+# Candidate-count universe a preset's offer table is filtered from (prd.md:47).
+# AC3's per-preset filtering (which of these are actually offered) is server-computed
+# from typical_clip_seconds — see [server.analysis.presets] below, deliberately not
+# duplicated here.
+candidate_count_options = [5, 10, 15, 20, 30, 50]
+default_candidate_count = 10
+
+[public.analysis.presets.short]
+lo_seconds = 15
+hi_seconds = 60
+default = false
+
+[public.analysis.presets.standard]
+lo_seconds = 30
+hi_seconds = 180
+default = true
+
+[public.analysis.presets.long]
+lo_seconds = 60
+hi_seconds = 300
+default = false
+
+[public.copy.analysis]
+title = "Analyze this Source Video"
+price_template = "This Analysis will cost {credits} Credits."
+preset_label = "Clip length"
+range_template = "{lo}–{hi}s"
+count_label = "How many candidates?"
+confirm = "Confirm and charge {credits} Credits"
+not_ready = "This Source Video isn't ready yet."
+too_short_for_any_count = "This Source Video is too short to offer any candidate count at this length."
+count_not_offered = "That candidate count isn't available for this preset."
+invalid_request = "That request doesn't make sense for this Analysis."
+insufficient_balance = "You need {credits_required} Credits for this Analysis, but you have {balance}. You are short {shortfall}."
+request_credits_cta = "Request more Credits"
+confirm_failed = "We could not reach Vidrezo just then. Try again."
+
+[public.copy.analysis.preset_labels]
+short = "Short"
+standard = "Standard"
+long = "Long"
+
 [public.copy.account]
 title = "Your account"
 balance_label = "Credit balance"
@@ -132,6 +175,29 @@ dzen = ["dzen.ru"]
 
 [server.credit_ledger]
 adjustment_below_zero_message = "This adjustment would take the balance below zero."
+# AC7 / D2: floor is ceil(server.source_video.max_duration_seconds / 60) = 180 — the
+# invariant a test pins (tests/test_analysis.py), not this literal. Accounts are only
+# ever created through Invite Link redemption (store.get_or_create_account); this is
+# the amount an Invite Link carries when its creator specifies none.
+default_grant_amount = 180
+
+[server.analysis]
+# AC2: the backend takes lo/hi as parameters and clamps only to these absolute bounds —
+# never to a preset's own, narrower lo/hi.
+absolute_lo_seconds = 15
+absolute_hi_seconds = 300
+
+# AC3: per-preset typical clip length, the input to "N <= source_seconds /
+# typical_clip_seconds". Server-only — the offer-table computation runs server-side in
+# the quote/confirm routes; the client never needs this number (D4).
+[server.analysis.presets.short]
+typical_clip_seconds = 30
+
+[server.analysis.presets.standard]
+typical_clip_seconds = 60
+
+[server.analysis.presets.long]
+typical_clip_seconds = 120
 
 [server.mail.magic_link]
 subject = "Your Vidrezo sign-in link"

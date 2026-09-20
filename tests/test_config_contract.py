@@ -66,6 +66,26 @@ class TestConfigContract:
         assert "max_bytes" not in body["source_video"]
         assert "max_duration_seconds" not in body["source_video"]
 
+    def test_never_serves_the_typical_clip_seconds_or_absolute_window_bounds(self, client):
+        """D4: typical_clip_seconds drives the server-side offer-table computation and
+        the client never needs it; the absolute 15s/300s clamp is likewise server-only
+        enforcement, not something the client reads."""
+        body = client.get("/config").json()
+
+        for preset in body["analysis"]["presets"].values():
+            assert "typical_clip_seconds" not in preset
+        assert "absolute_lo_seconds" not in body["analysis"]
+        assert "absolute_hi_seconds" not in body["analysis"]
+
+    def test_public_and_server_analysis_presets_share_the_same_key_set(self, config):
+        """D4's drift guard: a preset added to one table and forgotten in the other
+        fails immediately, instead of an offer-table lookup KeyError-ing in production."""
+        public_presets = set(config.public["analysis"]["presets"])
+        server_presets = set(config.setting("analysis", "presets"))
+
+        assert public_presets == server_presets
+        assert public_presets  # not vacuously true
+
     def test_the_below_zero_refusal_message_key_exists_and_is_non_empty(self, config):
         """KAN-111 repair, cycle 1: insert_credit_entry's below-zero fallback reads this
         key straight off an injected Config (server.credit_ledger.adjustment_below_zero_
