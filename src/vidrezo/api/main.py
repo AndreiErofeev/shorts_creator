@@ -33,7 +33,9 @@ class ApiHasNoSourceFetch(SourceFetch):
     """yt-dlp egress is exactly the vendor call ADR 0002 keeps off the API; the import
     Job's handler fetches, not the API (KAN-91 D6)."""
 
-    def fetch(self, *, url: str, blob_key: str, max_height_px: int) -> FetchResult:
+    def fetch(
+        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
+    ) -> FetchResult:
         raise RuntimeError("the API must not fetch source media; an import Job does")
 
 

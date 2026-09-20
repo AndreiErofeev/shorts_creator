@@ -1,9 +1,13 @@
+import sys
+import types
 from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import psycopg
 import pytest
 
-from vidrezo.ports.source_fetch import FetchResult
+from vidrezo.ports.source_fetch import FetchResult, YtDlpSourceFetch
 
 
 def _upload_request(**overrides):
@@ -848,6 +852,102 @@ class TestImportFetch:
         read = client.get(f"/source-videos/{source_video_id}").json()
         assert read["stage"] == "ready"
         assert read["duration_seconds"] == 99.0
+
+
+def _install_fake_yt_dlp(monkeypatch, produce_info):
+    """Stands in for the real `import yt_dlp` inside YtDlpSourceFetch.fetch. `produce_info`
+    is handed the temp directory yt-dlp would have downloaded into (derived from the
+    `outtmpl` option) and must write whatever file(s) it wants there and return the info
+    dict `extract_info` would have returned.
+    """
+
+    class _FakeYoutubeDL:
+        def __init__(self, options):
+            self._options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def extract_info(self, url, download=True):
+            return produce_info(Path(self._options["outtmpl"]).parent)
+
+    class DownloadError(Exception):
+        pass
+
+    fake_module = types.ModuleType("yt_dlp")
+    fake_module.YoutubeDL = _FakeYoutubeDL
+    fake_module.utils = types.SimpleNamespace(DownloadError=DownloadError)
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake_module)
+    return fake_module
+
+
+@dataclass
+class _ChunkRecordingBlobStore:
+    """Not FakeBlobStore: this one exists to make a real claim about *how* `put` is
+    called, not just to record what ends up stored. `put` here reads `source` a bounded
+    chunk at a time, the way S3BlobStore.put's upload_fileobj does — a plain `bytes`
+    object (what the pre-KAN-116 code handed `put`) has no `.read()` at all, so this
+    fake's `put` raises AttributeError against the old code rather than merely failing an
+    assertion. That is what makes the test below prove a shape change, not a tautology.
+    """
+
+    chunk_size: int
+    put_calls: list = field(default_factory=list)
+    read_sizes: list = field(default_factory=list)
+    received: bytes = b""
+
+    def put(self, key, source):
+        self.put_calls.append(key)
+        chunks = []
+        while chunk := source.read(self.chunk_size):
+            self.read_sizes.append(len(chunk))
+            chunks.append(chunk)
+        self.received = b"".join(chunks)
+
+
+class TestYtDlpSourceFetchStreaming:
+    def test_fetch_streams_the_downloaded_file_without_materializing_it_in_memory(
+        self, monkeypatch
+    ):
+        """KAN-116: YtDlpSourceFetch.fetch used to do Path(...).read_bytes() (the whole
+        downloaded file into one `bytes`) and hand that to blob_store.put — a 5 GB
+        allocation per concurrent import at the Source Video ceiling. This proves the
+        replacement hands `put` a file object it can read incrementally instead, and that
+        bytes_fetched (which drives both the 5 GB backstop and the delete-on-oversize
+        cleanup) is still correct — sourced from the file's size on disk, not from a
+        buffer that no longer exists. A ~10 KB fixture file is enough to prove the shape;
+        no test here needs to allocate anything close to 5 GB.
+        """
+        content = (bytes(range(256)) * 40)[:10_000]
+        chunk_size = 1024
+
+        def produce_info(tmp_dir: Path) -> dict:
+            filepath = tmp_dir / "source.mp4"
+            filepath.write_bytes(content)
+            return {"duration": 42.0, "requested_downloads": [{"filepath": str(filepath)}]}
+
+        _install_fake_yt_dlp(monkeypatch, produce_info)
+        blob_store = _ChunkRecordingBlobStore(chunk_size=chunk_size)
+        fetch = YtDlpSourceFetch(blob_store=blob_store)
+
+        result = fetch.fetch(
+            url="https://youtube.com/watch?v=abc123",
+            blob_key="source-videos/x/import",
+            max_height_px=1080,
+            max_bytes=5_368_709_120,
+        )
+
+        assert blob_store.put_calls == ["source-videos/x/import"]
+        assert blob_store.received == content
+        # Consumed across more than one bounded read, not handed over whole in one call.
+        assert len(blob_store.read_sizes) > 1
+        assert all(size <= chunk_size for size in blob_store.read_sizes)
+        # bytes_fetched must still be right, sourced independently of the stream reads.
+        assert result.bytes_fetched == len(content)
+        assert result.duration_seconds == 42.0
 
 
 class TestImportRefusal:
