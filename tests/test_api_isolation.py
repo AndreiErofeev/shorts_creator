@@ -3,6 +3,7 @@
 Anything it sends over the open internet has to move into a worker instead.
 """
 
+import io
 import socket
 
 import boto3
@@ -80,7 +81,11 @@ class TestS3BlobStorePresignIsLocal:
     to send. `create_multipart_upload`, `complete_multipart_upload`, `list_parts` and
     `abort_multipart_upload` are genuine vendor calls and remain unverified by this suite;
     proving those needs the on-demand contract suite the spec carves out for adapters, which
-    KAN-89 does not add for BlobStore (see the test report)."""
+    KAN-89 does not add for BlobStore (see the test report). `put` (KAN-116) has since
+    gained its own narrower proof below: not that it reaches S3 correctly end to end
+    (still unverified, same as the others), but that its *call shape* — the right
+    method, with the caller's file object and the right bucket/key, verbatim — is what a
+    stubbed client actually receives."""
 
     def test_presign_part_never_touches_the_network(self, no_outbound_network):
         client = boto3.client(
@@ -95,3 +100,39 @@ class TestS3BlobStorePresignIsLocal:
 
         assert url.startswith("https://")
         assert "PartNumber=3" in url or "partNumber=3" in url
+
+
+class TestS3BlobStorePutCallShape:
+    """KAN-116 changed `S3BlobStore.put` from `put_object(..., Body=data)` to
+    `upload_fileobj(source, bucket, key)` (s3transfer's managed, chunked, auto-multipart
+    upload — `put_object` alone is capped at S3's 5 GiB single-PUT ceiling, exactly the
+    Source Video ceiling this stores). No test exercised either version of `put` against
+    even a stubbed client before this — this doesn't make a network call (there is none:
+    the stub never touches a socket), so it can't prove the upload actually lands in S3,
+    but it does pin the one thing a silent regression back to `put_object` (or to reading
+    `source` into `bytes` before handing it over) would break: the exact vendor method
+    called, and that the caller's file object — not a copy, not a materialized buffer —
+    is what reaches it, alongside the right bucket and key.
+    """
+
+    def test_put_streams_via_upload_fileobj_with_the_given_source_bucket_and_key(self):
+        calls = []
+
+        class _StubS3Client:
+            def upload_fileobj(self, Fileobj, Bucket, Key, **kwargs):
+                calls.append({"fileobj": Fileobj, "bucket": Bucket, "key": Key})
+
+            def put_object(self, **kwargs):
+                raise AssertionError(
+                    "S3BlobStore.put must stream via upload_fileobj, not put_object"
+                )
+
+        store = S3BlobStore(client=_StubS3Client(), bucket="vidrezo-test-bucket")
+        source = io.BytesIO(b"hello world")
+
+        store.put("source-videos/x/import", source)
+
+        assert len(calls) == 1
+        assert calls[0]["fileobj"] is source
+        assert calls[0]["bucket"] == "vidrezo-test-bucket"
+        assert calls[0]["key"] == "source-videos/x/import"

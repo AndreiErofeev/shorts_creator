@@ -1,3 +1,4 @@
+import io
 import sys
 import types
 from contextlib import contextmanager
@@ -948,6 +949,146 @@ class TestYtDlpSourceFetchStreaming:
         # bytes_fetched must still be right, sourced independently of the stream reads.
         assert result.bytes_fetched == len(content)
         assert result.duration_seconds == 42.0
+
+    def test_fetch_never_performs_an_unbounded_read_against_the_downloaded_file(
+        self, monkeypatch
+    ):
+        """The test above proves `put` is handed something with `.read()` that
+        `_ChunkRecordingBlobStore` happens to call in bounded chunks — it does NOT prove
+        the file was never fully materialized before that. `io.BytesIO(filepath.read_bytes())`
+        would still satisfy every assertion above (BytesIO.read(n) is also bounded) while
+        reinstating the exact bug KAN-116 closes: the whole file resident in memory at
+        once, just wrapped in a stream-shaped object afterwards.
+
+        This spies one level lower, on the actual file I/O `Path.open`/`Path.read_bytes`
+        perform, regardless of what `fetch` does with the result afterwards.
+        `Path.read_bytes()` is implemented (cpython pathlib) as `with self.open('rb') as
+        f: return f.read()` — a bare `f.read()` requests the whole remaining file in one
+        call (default `size=-1`). A streaming implementation that hands the open file
+        object straight to `blob_store.put` never calls `.read()` itself at all; only the
+        blob store's bounded loop does, with an explicit positive size each time. So: any
+        read with `size` missing/negative, on the actual downloaded file, means the whole
+        file was pulled into one buffer somewhere in `fetch` before `put` ever saw it.
+        """
+        content = (bytes(range(256)) * 200)[:50_000]
+        chunk_size = 4096
+        read_sizes: list = []
+        real_open = Path.open
+        target: dict = {}
+
+        class _ReadSizeSpy:
+            def __init__(self, real):
+                self._real = real
+
+            def __enter__(self):
+                self._real.__enter__()
+                return self
+
+            def __exit__(self, *exc_info):
+                return self._real.__exit__(*exc_info)
+
+            def read(self, size=-1):
+                read_sizes.append(size)
+                return self._real.read(size)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        def spy_open(self, *args, **kwargs):
+            real_file = real_open(self, *args, **kwargs)
+            if target.get("path") is not None and self == target["path"]:
+                return _ReadSizeSpy(real_file)
+            return real_file
+
+        def produce_info(tmp_dir: Path) -> dict:
+            filepath = tmp_dir / "source.mp4"
+            filepath.write_bytes(content)
+            # Arm the spy only once the real path is known — Path.open is monkeypatched
+            # for the whole process during this test, so it must stay a no-op passthrough
+            # for every path except the one file under test.
+            target["path"] = filepath
+            return {"duration": 1.0, "requested_downloads": [{"filepath": str(filepath)}]}
+
+        monkeypatch.setattr(Path, "open", spy_open)
+        _install_fake_yt_dlp(monkeypatch, produce_info)
+        blob_store = _ChunkRecordingBlobStore(chunk_size=chunk_size)
+        fetch = YtDlpSourceFetch(blob_store=blob_store)
+
+        result = fetch.fetch(
+            url="https://youtube.com/watch?v=abc123",
+            blob_key="source-videos/x/import",
+            max_height_px=1080,
+            max_bytes=5_368_709_120,
+        )
+
+        assert result.bytes_fetched == len(content)
+        assert blob_store.received == content
+        # The real proof: every read against the downloaded file requested a bounded,
+        # positive size. A missing/negative size (read-everything) never happened.
+        assert read_sizes, "the spy never saw a read — target path wiring is broken"
+        assert all(isinstance(size, int) and size > 0 for size in read_sizes)
+        assert all(size <= chunk_size for size in read_sizes)
+        assert len(read_sizes) > 1
+
+    def test_bytes_fetched_reflects_the_named_download_not_a_directory_mate(
+        self, monkeypatch
+    ):
+        """bytes_fetched now comes from `Path(filepath).stat().st_size` instead of
+        `len(data)`. Nothing before this pinned *which* file that stat targets — a stray
+        `.part` file, a sidecar, or "the biggest file in the temp dir" would all look
+        identical to the happy-path test above, whose temp dir only ever holds one file.
+        This plants a second, differently-sized file next to the real download and
+        proves bytes_fetched (and the stored payload) track the exact path
+        `requested_downloads[0]["filepath"]` names, not anything else sitting beside it.
+        """
+        content = b"a" * 3_333
+        decoy_content = b"b" * 77_777  # much larger, must not be what gets measured/stored
+
+        def produce_info(tmp_dir: Path) -> dict:
+            (tmp_dir / "source.mp4.part").write_bytes(decoy_content)
+            filepath = tmp_dir / "source.mp4"
+            filepath.write_bytes(content)
+            return {"duration": 5.0, "requested_downloads": [{"filepath": str(filepath)}]}
+
+        _install_fake_yt_dlp(monkeypatch, produce_info)
+        blob_store = _ChunkRecordingBlobStore(chunk_size=1024)
+        fetch = YtDlpSourceFetch(blob_store=blob_store)
+
+        result = fetch.fetch(
+            url="https://youtube.com/watch?v=abc123",
+            blob_key="source-videos/x/import",
+            max_height_px=1080,
+            max_bytes=5_368_709_120,
+        )
+
+        assert result.bytes_fetched == len(content)
+        assert result.bytes_fetched != len(decoy_content)
+        assert blob_store.received == content
+
+
+class TestFakeBlobStoreRoundTrip:
+    """`FakeBlobStore.put` used to just take `bytes` and store it verbatim
+    (`self.objects[key] = data`); KAN-116 widened it to read `source` in bounded 64 KiB
+    chunks and reassemble (tests/fakes.py), mirroring how `S3BlobStore.put`'s
+    `upload_fileobj` would consume it. No existing test asserts on stored content at
+    all (only membership: `blob_key in/not in blob_store.objects`) — a truncating,
+    reordering, or off-by-one reassembly bug in the fake would pass the whole suite
+    while silently diverging from what the real adapter stores. This proves the fake's
+    `put`-then-`get` round trip is byte-identical for a payload spanning several chunk
+    boundaries, including a partial final chunk.
+    """
+
+    def test_put_then_get_is_byte_identical_across_several_chunk_boundaries(
+        self, blob_store
+    ):
+        chunk = 64 * 1024
+        payload = bytes((i * 7 + 3) % 256 for i in range(chunk * 3 + 777))
+
+        blob_store.put("source-videos/roundtrip/import", io.BytesIO(payload))
+
+        stored = blob_store.get("source-videos/roundtrip/import")
+        assert stored == payload
+        assert len(stored) == len(payload)
 
 
 class TestImportRefusal:
