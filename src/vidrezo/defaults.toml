@@ -103,6 +103,17 @@ session_cookie_secure = true
 default_source_video_retention_days = 7
 default_clip_retention_days = 7
 
+[server.blob_store]
+# KAN-116 repair cycle 1, blocker D: upload_fileobj's TransferConfig is the worker's
+# real upload memory ceiling — multipart_chunksize_bytes x max_concurrency is what stays
+# resident at once (~80 MB at these values) — so it belongs here, not as an invisible
+# s3transfer library default nowhere in this repo. Values MATCH boto3's own
+# TransferConfig.DEFAULTS verbatim (verified against installed s3transfer 1.43.95): this
+# makes the ceiling findable and tunable, it does not retune it.
+multipart_threshold_bytes = 8388608   # 8 MiB
+multipart_chunksize_bytes = 8388608   # 8 MiB
+max_concurrency = 10
+
 [server.source_video]
 max_bytes = 5368709120      # 5 GB
 max_duration_seconds = 10800  # 3 hours

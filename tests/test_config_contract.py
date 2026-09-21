@@ -66,6 +66,24 @@ class TestConfigContract:
         assert "max_bytes" not in body["source_video"]
         assert "max_duration_seconds" not in body["source_video"]
 
+    def test_serves_no_blob_store_transfer_tunables_to_the_frontend(self, client):
+        """Repair cycle 1, blocker D: server.blob_store.* (the worker's real upload
+        memory ceiling) is a server-only tunable, same house pattern as magic_link/jobs/
+        credit_ledger/import above — it must never reach /config."""
+        body = client.get("/config").json()
+
+        assert "blob_store" not in body
+
+    def test_the_blob_store_transfer_tunables_match_boto3s_own_defaults(self, config):
+        """Repair cycle 1, blocker D: these three keys make the worker's ~80 MB memory
+        ceiling (multipart_chunksize x max_concurrency) findable and tunable in
+        defaults.toml instead of an invisible s3transfer library default — this pins them
+        at exactly boto3's own TransferConfig.DEFAULTS (verified against installed
+        s3transfer 1.43.95) so behaviour is unchanged, not retuned."""
+        assert config.setting("blob_store", "multipart_threshold_bytes") == 8388608
+        assert config.setting("blob_store", "multipart_chunksize_bytes") == 8388608
+        assert config.setting("blob_store", "max_concurrency") == 10
+
     def test_the_below_zero_refusal_message_key_exists_and_is_non_empty(self, config):
         """KAN-111 repair, cycle 1: insert_credit_entry's below-zero fallback reads this
         key straight off an injected Config (server.credit_ledger.adjustment_below_zero_

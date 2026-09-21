@@ -40,6 +40,7 @@ class ApiHasNoSourceFetch(SourceFetch):
 
 
 def build_app():
+    config = load_config()
     return create_app(
         pool=ConnectionPool(os.environ["VIDREZO_DATABASE_URL"], open=True),
         ports=Ports(
@@ -53,12 +54,20 @@ def build_app():
             # Presigning (create_multipart_upload, presign_part) is local SigV4 math and S3
             # is one of the two endpoints ADR 0002 leaves the API — legal here, unlike Mailer.
             blob_store=S3BlobStore(
-                client=boto3.client("s3"), bucket=os.environ["VIDREZO_MEDIA_BUCKET"]
+                client=boto3.client("s3"),
+                bucket=os.environ["VIDREZO_MEDIA_BUCKET"],
+                multipart_threshold_bytes=config.setting(
+                    "blob_store", "multipart_threshold_bytes"
+                ),
+                multipart_chunksize_bytes=config.setting(
+                    "blob_store", "multipart_chunksize_bytes"
+                ),
+                max_concurrency=config.setting("blob_store", "max_concurrency"),
             ),
             media=ApiHasNoMedia(),
             source_fetch=ApiHasNoSourceFetch(),
         ),
-        config=load_config(),
+        config=config,
     )
 
 

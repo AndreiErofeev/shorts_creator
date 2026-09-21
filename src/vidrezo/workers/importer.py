@@ -15,7 +15,8 @@ from vidrezo.workers.wiring import build_pool, build_ports
 
 
 def main() -> None:
-    JobRunner(pool=build_pool(), ports=build_ports(), config=load_config()).drain()
+    config = load_config()
+    JobRunner(pool=build_pool(), ports=build_ports(config), config=config).drain()
 
 
 if __name__ == "__main__":

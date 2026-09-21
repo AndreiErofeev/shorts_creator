@@ -855,16 +855,21 @@ class TestImportFetch:
         assert read["duration_seconds"] == 99.0
 
 
-def _install_fake_yt_dlp(monkeypatch, produce_info):
+def _install_fake_yt_dlp(monkeypatch, produce_info, *, captured_options=None):
     """Stands in for the real `import yt_dlp` inside YtDlpSourceFetch.fetch. `produce_info`
     is handed the temp directory yt-dlp would have downloaded into (derived from the
     `outtmpl` option) and must write whatever file(s) it wants there and return the info
-    dict `extract_info` would have returned.
+    dict `extract_info` would have returned. `captured_options`, if given, gets the
+    options dict `YoutubeDL(...)` was constructed with appended to it — the seam repair
+    cycle 1, blocker A uses to inspect what fetch() actually told yt-dlp, as opposed to
+    what FakeSourceFetch merely records was passed into `fetch()` itself.
     """
 
     class _FakeYoutubeDL:
         def __init__(self, options):
             self._options = options
+            if captured_options is not None:
+                captured_options.append(options)
 
         def __enter__(self):
             return self
@@ -1065,6 +1070,65 @@ class TestYtDlpSourceFetchStreaming:
         assert result.bytes_fetched != len(decoy_content)
         assert blob_store.received == content
 
+    def test_fetch_passes_the_given_max_bytes_to_yt_dlp_as_max_filesize(self, monkeypatch):
+        """Repair cycle 1, blocker A: mutation testing proved deleting `"max_filesize":
+        max_bytes` from the yt-dlp options dict left all 173 tests green.
+        `test_the_fetch_is_called_with_the_configured_byte_ceiling` (below) only proves
+        fetch_and_probe passes max_bytes into `source_fetch.fetch(...)` at the
+        FakeSourceFetch boundary — it never inspects what YtDlpSourceFetch does with the
+        argument once inside. This uses `_install_fake_yt_dlp`'s `captured_options` seam
+        to inspect the actual options dict handed to `yt_dlp.YoutubeDL`.
+        """
+
+        def produce_info(tmp_dir: Path) -> dict:
+            filepath = tmp_dir / "source.mp4"
+            filepath.write_bytes(b"x" * 100)
+            return {"duration": 1.0, "requested_downloads": [{"filepath": str(filepath)}]}
+
+        captured_options: list[dict] = []
+        _install_fake_yt_dlp(monkeypatch, produce_info, captured_options=captured_options)
+        fetch = YtDlpSourceFetch(blob_store=_ChunkRecordingBlobStore(chunk_size=1024))
+
+        fetch.fetch(
+            url="https://youtube.com/watch?v=abc123",
+            blob_key="source-videos/x/import",
+            max_height_px=1080,
+            max_bytes=123_456_789,
+        )
+
+        assert len(captured_options) == 1
+        assert captured_options[0]["max_filesize"] == 123_456_789
+
+    def test_fetch_refuses_more_than_one_downloaded_component(self, monkeypatch):
+        """`downloaded[0]` (fetch, ~line 114) takes the first entry of
+        `requested_downloads` with no check there is exactly one. It is provably one
+        today for this fetcher's single format+range selector, but a future
+        multi-format selector or `download_ranges` would silently stat only the first
+        component: undercounting bytes_fetched (which drives the 5 GB backstop) and
+        leaving the other downloaded file(s) un-uploaded with no error. This forces two
+        entries into `requested_downloads` and proves the fetch fails loudly instead."""
+
+        def produce_info(tmp_dir: Path) -> dict:
+            video = tmp_dir / "source.f137.mp4"
+            video.write_bytes(b"v" * 10)
+            audio = tmp_dir / "source.f140.m4a"
+            audio.write_bytes(b"a" * 20)
+            return {
+                "duration": 1.0,
+                "requested_downloads": [{"filepath": str(video)}, {"filepath": str(audio)}],
+            }
+
+        _install_fake_yt_dlp(monkeypatch, produce_info)
+        fetch = YtDlpSourceFetch(blob_store=_ChunkRecordingBlobStore(chunk_size=1024))
+
+        with pytest.raises(RuntimeError, match="2"):
+            fetch.fetch(
+                url="https://youtube.com/watch?v=abc123",
+                blob_key="source-videos/x/import",
+                max_height_px=1080,
+                max_bytes=5_368_709_120,
+            )
+
 
 class TestFakeBlobStoreRoundTrip:
     """`FakeBlobStore.put` used to just take `bytes` and store it verbatim
@@ -1089,6 +1153,37 @@ class TestFakeBlobStoreRoundTrip:
         stored = blob_store.get("source-videos/roundtrip/import")
         assert stored == payload
         assert len(stored) == len(payload)
+
+    def test_put_consumes_its_source_in_bounded_chunks_not_one_whole_read(self, blob_store):
+        """Repair cycle 1, blocker B: collapsing `FakeBlobStore.put`'s chunked loop to a
+        single `source.read()` leaves the round-trip test above green too — byte-identity
+        after put-then-get is invariant to how many reads it took to get there.
+        `FakeBlobStore` is what every other drain-path test in the suite runs against, so
+        a fake that quietly stops being a faithful (streaming) double weakens the whole
+        safety net. This wraps the source in a spy that records the `size` argument of
+        every `read` call and proves there is more than one, and that none of them asked
+        for the whole remaining payload at once.
+        """
+
+        class _ReadSizeRecordingSource:
+            def __init__(self, data: bytes):
+                self._buffer = io.BytesIO(data)
+                self.read_sizes: list[int] = []
+
+            def read(self, size=-1):
+                self.read_sizes.append(size)
+                return self._buffer.read(size)
+
+        payload = bytes((i * 3 + 1) % 256 for i in range(64 * 1024 * 3 + 500))
+        source = _ReadSizeRecordingSource(payload)
+
+        blob_store.put("source-videos/chunked/import", source)
+
+        assert blob_store.get("source-videos/chunked/import") == payload
+        assert len(source.read_sizes) > 1
+        # A whole-file read is requested with size=-1 (or no argument at all, same
+        # default) — every call here must instead have asked for a bounded, positive size.
+        assert all(size is not None and size > 0 for size in source.read_sizes)
 
 
 class TestImportRefusal:

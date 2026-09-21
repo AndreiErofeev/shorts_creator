@@ -6,6 +6,7 @@ import os
 
 from psycopg_pool import ConnectionPool
 
+from vidrezo.config import Config
 from vidrezo.ports import (
     FfmpegMedia,
     Ports,
@@ -21,11 +22,15 @@ def build_pool() -> ConnectionPool:
     return ConnectionPool(os.environ["VIDREZO_DATABASE_URL"], min_size=1, max_size=2, open=True)
 
 
-def build_ports() -> Ports:
+def build_ports(config: Config) -> Ports:
     import boto3
 
     blob_store = S3BlobStore(
-        client=boto3.client("s3"), bucket=os.environ["VIDREZO_MEDIA_BUCKET"]
+        client=boto3.client("s3"),
+        bucket=os.environ["VIDREZO_MEDIA_BUCKET"],
+        multipart_threshold_bytes=config.setting("blob_store", "multipart_threshold_bytes"),
+        multipart_chunksize_bytes=config.setting("blob_store", "multipart_chunksize_bytes"),
+        max_concurrency=config.setting("blob_store", "max_concurrency"),
     )
     return Ports(
         clock=SystemClock(),
