@@ -127,7 +127,12 @@ def confirm_analysis(
     in one transaction (D1's order), enqueues only after commit (mirrors
     source_video.py's `_create_import`). A duplicate confirmation (D5: same preset,
     clamped window and candidate_count) collides on the Job's idempotency key before
-    anything else is written, so it never reaches a second Charge.
+    anything else is written, so it never reaches a second Charge -- whatever state
+    that earlier Job is in, FAILED included.
+
+    `credits_charged` reports what this Analysis cost, which is what the confirmation
+    screen shows; on a duplicate or a retry this call charges nothing and the balance
+    is unchanged.
     """
     account_id, _email = account
     _require_known_preset(request.preset, config=config)
@@ -171,8 +176,31 @@ def confirm_analysis(
             existing = store.job_by_idempotency_key(
                 conn, kind=JobKind.ANALYSIS, idempotency_key=idempotency_key
             )
-            if existing is not None and existing.status != JobStatus.FAILED:
+            if existing is not None:
+                # The Charge belongs to the Analysis, not to a Job attempt. `insert_job`
+                # mints `attempt + 1` once the latest attempt is FAILED, which KAN-89
+                # needs so a failed import can be retried; inheriting that licence here
+                # made a FAILED Job read as "no Analysis exists yet" and charged the
+                # account a second time for work it had already bought. Reachable with
+                # no new code: nothing handles `JobKind.ANALYSIS` yet (KAN-93), so the
+                # runner raises `KeyError` on the first drain and marks the Job FAILED.
+                #
+                # A FAILED attempt is paid-for work that did not run, so it earns a
+                # fresh attempt against the same Analysis -- never a second Charge.
                 analysis_id = existing.reference_id
+                if existing.status == JobStatus.FAILED:
+                    job_id = store.insert_job(
+                        conn,
+                        kind=JobKind.ANALYSIS,
+                        payload={
+                            "analysis_id": str(analysis_id),
+                            "source_video_id": str(source_video_id),
+                        },
+                        reference_type=ANALYSIS_REFERENCE_TYPE,
+                        reference_id=analysis_id,
+                        idempotency_key=idempotency_key,
+                        now=now,
+                    )
             else:
                 # Below-zero guard (AC6), race-safe under the same seed-0 lock every
                 # other negative-amount write for this account already uses.

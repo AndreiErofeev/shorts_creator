@@ -12,10 +12,11 @@ from vidrezo.domain.invite_link import InviteLinkUnusable, identity_key_for
 
 
 class TestInviteLinkCreation:
-    def test_creates_a_link_with_a_positive_grant(self, clean_database, ports):
+    def test_creates_a_link_with_a_positive_grant(self, clean_database, ports, config):
         with clean_database.connection() as conn:
             link_id = store.create_invite_link(
                 conn,
+                config=config,
                 credit_grant_amount=25,
                 source_video_retention_days=14,
                 clip_retention_days=14,
@@ -28,12 +29,13 @@ class TestInviteLinkCreation:
         assert link_id is not None
 
     @pytest.mark.parametrize("amount", [0, -5])
-    def test_refuses_a_non_positive_grant_amount(self, clean_database, ports, amount):
+    def test_refuses_a_non_positive_grant_amount(self, clean_database, ports, config, amount):
         """D12: closes the below-zero refusal path at its source, so a Grant's amount
         is never negative by the time it could reach the ledger through redemption."""
         with clean_database.connection() as conn, pytest.raises(ValueError):
             store.create_invite_link(
                 conn,
+                config=config,
                 credit_grant_amount=amount,
                 source_video_retention_days=14,
                 clip_retention_days=14,
@@ -43,10 +45,11 @@ class TestInviteLinkCreation:
                 now=ports.clock.now(),
             )
 
-    def test_refuses_a_non_positive_max_uses(self, clean_database, ports):
+    def test_refuses_a_non_positive_max_uses(self, clean_database, ports, config):
         with clean_database.connection() as conn, pytest.raises(ValueError):
             store.create_invite_link(
                 conn,
+                config=config,
                 credit_grant_amount=10,
                 source_video_retention_days=14,
                 clip_retention_days=14,

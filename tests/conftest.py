@@ -262,7 +262,7 @@ def grant_credits(clean_database: ConnectionPool, ports: Ports, config):
 
 
 @pytest.fixture
-def create_invite_link(clean_database: ConnectionPool, ports: Ports):
+def create_invite_link(clean_database: ConnectionPool, ports: Ports, config):
     """Arrangement only — the founder's onboarding profile, built directly at the store
     seam: creation has no HTTP route in KAN-90 (D11, that surface is KAN-109)."""
 
@@ -281,6 +281,7 @@ def create_invite_link(clean_database: ConnectionPool, ports: Ports):
         with clean_database.connection() as conn:
             return store.create_invite_link(
                 conn,
+                config=config,
                 credit_grant_amount=credit_grant_amount,
                 source_video_retention_days=source_video_retention_days,
                 clip_retention_days=clip_retention_days,

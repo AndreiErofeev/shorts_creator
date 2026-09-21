@@ -1,4 +1,5 @@
 import math
+from datetime import timedelta
 from uuid import UUID
 
 from vidrezo.api import store as api_store
@@ -307,6 +308,120 @@ class TestDuplicateConfirmChargesOnce:
         assert len(queue.bodies(kind="analysis")) == 1
 
 
+class TestAFailedAnalysisJobIsRetriedNotRecharged:
+    """The Charge belongs to the Analysis, not to a Job attempt (repair cycle 1).
+
+    `insert_job` deliberately mints `attempt + 1` once the latest attempt is FAILED --
+    KAN-89 needs that, so a failed import can be retried. `confirm` inherited the same
+    licence and treated a FAILED Job as "no Analysis exists yet", which on a *charging*
+    endpoint means the account pays again for work it already bought. Reachable today
+    with no new code: no handler is registered for `JobKind.ANALYSIS`, so the runner
+    raises `KeyError` on the first drain and marks the Job FAILED.
+    """
+
+    def test_reconfirming_after_the_job_failed_charges_once_and_reuses_the_same_analysis(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database, clock
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        body = _confirm_body()
+
+        first = client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+        assert first.status_code == 201
+
+        # A worker picks the Analysis Job up. Nothing handles JobKind.ANALYSIS yet
+        # (KAN-93), so the runner's `self._handlers[claimed.kind]` raises KeyError and
+        # the job lands FAILED -- the precondition, arranged through the real runner
+        # rather than by writing 'failed' into the table by hand.
+        drain()
+        with clean_database.connection() as conn:
+            assert conn.execute("SELECT status FROM job WHERE kind = 'analysis'").fetchone() == (
+                "failed",
+            )
+
+        clock.advance(1)
+        second = client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+
+        assert second.status_code == 201
+        assert second.json()["analysis_id"] == first.json()["analysis_id"]
+        with clean_database.connection() as conn:
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+            analysis_count = conn.execute("SELECT count(*) FROM analysis").fetchone()[0]
+        charges = [entry for entry in entries if entry[1] == "charge"]
+        assert len(charges) == 1
+        assert charges[0][2] == -180
+        assert analysis_count == 1
+
+    def test_the_retry_enqueues_a_new_attempt_against_that_same_analysis(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits,
+        clean_database, clock, queue,
+    ):
+        """Charging once must not mean stranding the user: they paid, the attempt
+        failed, so re-confirming mints a fresh Job attempt pointing at the Analysis
+        they already own. Pins the reference, not just the count -- an attempt that
+        referenced a different Analysis would be the double-charge bug wearing a
+        second Job instead of a second Charge.
+        """
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        body = _confirm_body()
+
+        first = client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+        drain()
+        clock.advance(1)
+        client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+
+        analysis_id = first.json()["analysis_id"]
+        with clean_database.connection() as conn:
+            jobs = conn.execute(
+                "SELECT status, attempt, reference_id, id FROM job WHERE kind = 'analysis'"
+                " ORDER BY attempt"
+            ).fetchall()
+        assert [(status, attempt) for status, attempt, _ref, _id in jobs] == [
+            ("failed", 1),
+            ("queued", 2),
+        ]
+        assert all(str(reference_id) == analysis_id for _s, _a, reference_id, _id in jobs)
+
+        # drain() dead-lettered attempt 1, so the one message still on the queue is the
+        # retry -- pinned by job id, since a count alone would also pass on a stale
+        # message for the attempt that already failed.
+        retry_job_id = next(str(job_id) for _s, attempt, _ref, job_id in jobs if attempt == 2)
+        assert [body["job_id"] for body in queue.bodies(kind="analysis")] == [retry_job_id]
+
+    def test_a_still_queued_job_is_not_given_a_second_attempt(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits,
+        clean_database, clock, queue,
+    ):
+        """The retry branch is for FAILED only. A duplicate confirm arriving while the
+        first attempt is still queued must stay the plain no-op AC5 asks for, or every
+        double-click would multiply the work queue.
+        """
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        body = _confirm_body()
+
+        client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+        clock.advance(1)
+        client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+
+        with clean_database.connection() as conn:
+            jobs = conn.execute(
+                "SELECT status, attempt FROM job WHERE kind = 'analysis'"
+            ).fetchall()
+        assert jobs == [("queued", 1)]
+        assert len(queue.bodies(kind="analysis")) == 1
+
+
 class TestDifferentParametersAreNotTreatedAsDuplicates:
     """D5: a Source Video may have several Analyses — different confirmed params get
     their own key, their own Analysis, their own Charge, not a silent no-op."""
@@ -378,6 +493,58 @@ class TestDefaultGrantCoversAThreeHourSourceVideo:
         default_grant = config.setting("credit_ledger", "default_grant_amount")
 
         assert default_grant >= math.ceil(max_duration_seconds / 60)
+
+    def test_an_invite_link_created_without_an_amount_grants_the_configured_default(
+        self, clean_database, config, ports
+    ):
+        """The invariant above only means something if a real code path takes the
+        default. `create_invite_link` used to require an explicit amount, which left
+        `default_grant_amount` an orphan key that nothing could read -- AC7 pinned as
+        arithmetic between two numbers rather than as behaviour. KAN-109's admin route
+        is the first HTTP caller; this is the seam it will call.
+        """
+        now = ports.clock.now()
+        with clean_database.connection() as conn:
+            link_id = api_store.create_invite_link(
+                conn,
+                source_video_retention_days=14,
+                clip_retention_days=7,
+                feature_flags=[],
+                max_uses=1,
+                expires_at=now + timedelta(days=7),
+                now=now,
+                config=config,
+            )
+            granted = conn.execute(
+                "SELECT credit_grant_amount FROM invite_link WHERE id = %s", (link_id,)
+            ).fetchone()[0]
+
+        assert granted == config.setting("credit_ledger", "default_grant_amount")
+
+    def test_an_explicit_amount_still_wins_over_the_default(
+        self, clean_database, config, ports
+    ):
+        """Defaulting must not become overriding -- KAN-90's existing callers pass their
+        own amount and have to keep getting it.
+        """
+        now = ports.clock.now()
+        with clean_database.connection() as conn:
+            link_id = api_store.create_invite_link(
+                conn,
+                credit_grant_amount=7,
+                source_video_retention_days=14,
+                clip_retention_days=7,
+                feature_flags=[],
+                max_uses=1,
+                expires_at=now + timedelta(days=7),
+                now=now,
+                config=config,
+            )
+            granted = conn.execute(
+                "SELECT credit_grant_amount FROM invite_link WHERE id = %s", (link_id,)
+            ).fetchone()[0]
+
+        assert granted == 7
 
 
 class TestAnalysisAuthorization:

@@ -626,7 +626,8 @@ class InviteLinkRow:
 def create_invite_link(
     conn: Connection,
     *,
-    credit_grant_amount: int,
+    config: Config,
+    credit_grant_amount: int | None = None,
     source_video_retention_days: int,
     clip_retention_days: int,
     feature_flags: list[str],
@@ -636,6 +637,12 @@ def create_invite_link(
 ) -> UUID:
     """Store-level only (D11 — no admin HTTP route in KAN-90; that is KAN-109).
 
+    Omitting `credit_grant_amount` takes `credit_ledger.default_grant_amount`, the
+    amount KAN-92 AC7 sizes to cover a source video of the maximum supported duration.
+    That default lives in config rather than as a literal here, and an invariant test
+    (`tests/test_analysis.py`) fails if the source-duration ceiling is ever raised past
+    what it covers — so raising the ceiling cannot silently start under-granting.
+
     Refuses a non-positive Credit Grant amount here, before it can ever reach the
     ledger (D12): a Grant refusal's message is server-only and worded for an
     Adjustment (`server.credit_ledger.adjustment_below_zero_message`), and KAN-90 is
@@ -644,6 +651,8 @@ def create_invite_link(
     from an Invite Link. The same rule is also a database CHECK (migrations/0011) as
     defence in depth, matching credit_entry's own kind/sign CHECK.
     """
+    if credit_grant_amount is None:
+        credit_grant_amount = config.setting("credit_ledger", "default_grant_amount")
     if credit_grant_amount <= 0:
         raise ValueError("an Invite Link's Credit Grant amount must be positive")
     if max_uses <= 0:
