@@ -1,9 +1,15 @@
 import math
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
 
 from vidrezo.api import store as api_store
-from vidrezo.domain.analysis import ANALYSIS_REFERENCE_TYPE
+from vidrezo.api.routes.analysis import ConfirmRequest, confirm_analysis
+from vidrezo.domain.analysis import ANALYSIS_REFERENCE_TYPE, idempotency_key_for
 
 
 def _upload_request(**overrides):
@@ -576,3 +582,521 @@ class TestAnalysisAuthorization:
         )
         assert quote.status_code == 404
         assert confirm.status_code == 404
+
+
+class _ShortLockTimeoutPool:
+    """Test-only proxy matching `pool.connection()`, copied from test_source_video.py's
+    `_ShortLockTimeoutPool` (KAN-91 repair cycle 2). Sets a short `lock_timeout` on the
+    checked-out connection so a genuine block on another session's still-open advisory
+    lock raises `psycopg.errors.LockNotAvailable` in milliseconds instead of hanging the
+    test forever. Not imported from that module — test files in this repo don't share
+    private helpers across each other.
+    """
+
+    def __init__(self, pool):
+        self._pool = pool
+
+    @contextmanager
+    def connection(self):
+        with self._pool.connection() as conn:
+            conn.autocommit = True
+            conn.execute("SET lock_timeout = '200ms'")
+            try:
+                yield conn
+            finally:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.autocommit = True
+                    conn.execute("SET lock_timeout = DEFAULT")
+                except Exception:
+                    pass
+
+
+class TestConcurrentDoubleSubmitIsSerialisedNotSequential:
+    """(a): TestDuplicateConfirmChargesOnce posts twice in sequence -- that proves
+    nothing about two requests actually racing on the wire. `confirm_analysis` takes
+    `pg_advisory_xact_lock(hashtextextended(idempotency_key, 2))` as the very first
+    statement of its write transaction, before `job_by_idempotency_key` is even read.
+
+    The deterministic proof below mirrors this repo's own established shape for races
+    that must not depend on OS thread scheduling, pool warmth or machine speed --
+    test_source_video.py's `test_concurrent_imports_do_not_race_past_the_cap` and
+    test_credit_ledger.py's `test_the_trigger_alone_does_not_stop_a_true_concurrent_race`
+    (see commit 36097df: a ThreadPoolExecutor version of the import-cap test passed 6/6
+    in isolation and failed 8/8 in the full suite, because a cold connection pool
+    accidentally serialises racing threads). An outer connection takes the exact lock a
+    real in-flight confirm would already be holding, uncommitted; the real
+    `confirm_analysis` function is then called as a genuine second, concurrent caller
+    -- not a mock, the actual production code -- through a connection with a short
+    `lock_timeout` so a real block surfaces as `LockNotAvailable` in ~200ms instead of
+    deadlocking the test.
+
+    A belt-and-braces real-thread test follows this one: N threads issue the identical
+    confirm concurrently through `confirm_analysis` itself. Kept only because it was
+    verified empirically (mutation below) to fail reliably against this exact lock --
+    per 36097df's lesson, a thread race that does not reliably fail against a reverted
+    fix is worthless and would have been deleted instead.
+    """
+
+    def test_a_second_identical_confirm_blocks_on_the_firsts_uncommitted_lock(
+        self,
+        client,
+        sign_in_as,
+        blob_store,
+        media,
+        drain,
+        grant_credits,
+        clean_database,
+        ports,
+        config,
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        key = idempotency_key_for(
+            source_video_id=UUID(source_video_id),
+            preset="standard",
+            lo_seconds=30,
+            hi_seconds=180,
+            candidate_count=10,
+        )
+
+        with clean_database.connection() as conn_outer:  # opened, never committed below
+            conn_outer.autocommit = False
+            # The exact lock, the exact seed (2) a real first confirm would be holding
+            # mid-transaction, right before it would have checked job_by_idempotency_key.
+            conn_outer.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 2))", (key,))
+
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                confirm_analysis(
+                    UUID(source_video_id),
+                    ConfirmRequest(
+                        preset="standard", lo_seconds=30, hi_seconds=180, candidate_count=10
+                    ),
+                    pool=_ShortLockTimeoutPool(clean_database),
+                    ports=ports,
+                    config=config,
+                    account=(account_id, "creator@example.com"),
+                )
+
+        # Nothing was written by either side: outer never wrote anything, inner never
+        # got past the lock.
+        with clean_database.connection() as conn:
+            assert conn.execute("SELECT count(*) FROM analysis").fetchone()[0] == 0
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+        assert [entry for entry in entries if entry[1] == "charge"] == []
+
+    def test_n_real_concurrent_identical_confirms_still_produce_exactly_one_charge(
+        self,
+        client,
+        sign_in_as,
+        blob_store,
+        media,
+        drain,
+        grant_credits,
+        clean_database,
+        ports,
+        config,
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        request = ConfirmRequest(
+            preset="standard", lo_seconds=30, hi_seconds=180, candidate_count=10
+        )
+
+        def attempt(_i: int) -> dict:
+            return confirm_analysis(
+                UUID(source_video_id),
+                request,
+                pool=clean_database,
+                ports=ports,
+                config=config,
+                account=(account_id, "creator@example.com"),
+            )
+
+        with ThreadPoolExecutor(max_workers=16) as executor:
+            results = list(executor.map(attempt, range(16)))
+
+        assert {result["analysis_id"] for result in results} == {results[0]["analysis_id"]}
+        with clean_database.connection() as conn:
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+        charges = [entry for entry in entries if entry[1] == "charge"]
+        assert len(charges) == 1
+
+
+class TestChargeReferenceIdPointsAtTheRealAnalysis:
+    """(b): credit_entry.reference_id/reference_type carry no foreign key --
+    migrations/0002_credit_ledger.sql leaves both columns unconstrained, since
+    reference_type is polymorphic across several tables (ADR 0001). A Charge whose
+    reference_id pointed at the wrong row (the Source Video, a stale Analysis, a bare
+    uuid4()) would pass every existing assertion that checks reference_id is merely
+    non-null and reference_type == 'analysis'. Nothing but a test closes that gap.
+    """
+
+    def test_the_charges_reference_id_resolves_to_the_analysis_this_confirmation_made(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+
+        response = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=_confirm_body()
+        )
+        assert response.status_code == 201
+        analysis_id = response.json()["analysis_id"]
+
+        with clean_database.connection() as conn:
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+            charge = next(entry for entry in entries if entry[1] == "charge")
+            reference_id = charge[5]
+            analysis = api_store.get_analysis(conn, analysis_id=reference_id)
+
+        assert analysis is not None
+        assert str(analysis.id) == analysis_id
+        assert analysis.account_id == account_id
+        assert str(analysis.source_video_id) == source_video_id
+        assert analysis.preset == "standard"
+        assert analysis.candidate_count == 10
+
+
+class TestTransactionalityUnderForcedFailure:
+    """(c): one transaction writes Analysis, Charge and Job (D1's order); enqueue runs
+    only after it commits. Three places the process can die, three different honest
+    answers about what the database is left holding.
+    """
+
+    def _confirm_request(self) -> ConfirmRequest:
+        return ConfirmRequest(preset="standard", lo_seconds=30, hi_seconds=180, candidate_count=10)
+
+    def test_a_crash_between_insert_analysis_and_insert_credit_entry_leaves_nothing(
+        self,
+        client,
+        sign_in_as,
+        blob_store,
+        media,
+        drain,
+        grant_credits,
+        clean_database,
+        ports,
+        config,
+        queue,
+        monkeypatch,
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("simulated crash before insert_credit_entry")
+
+        monkeypatch.setattr(api_store, "insert_credit_entry", boom)
+
+        with pytest.raises(RuntimeError, match="simulated crash before insert_credit_entry"):
+            confirm_analysis(
+                UUID(source_video_id),
+                self._confirm_request(),
+                pool=clean_database,
+                ports=ports,
+                config=config,
+                account=(account_id, "creator@example.com"),
+            )
+
+        with clean_database.connection() as conn:
+            assert conn.execute("SELECT count(*) FROM analysis").fetchone()[0] == 0
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+            assert [entry for entry in entries if entry[1] == "charge"] == []
+            job_count = conn.execute(
+                "SELECT count(*) FROM job WHERE kind = 'analysis'"
+            ).fetchone()[0]
+            assert job_count == 0
+        assert queue.bodies(kind="analysis") == []
+
+    def test_a_crash_between_insert_credit_entry_and_insert_job_leaves_nothing(
+        self,
+        client,
+        sign_in_as,
+        blob_store,
+        media,
+        drain,
+        grant_credits,
+        clean_database,
+        ports,
+        config,
+        queue,
+        monkeypatch,
+    ):
+        """Also (b)'s second half: the Charge this forces into existence mid-transaction
+        cannot survive on its own once the transaction rolls back -- a ledger row can
+        never outlive the Analysis it was charged for.
+        """
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("simulated crash before insert_job")
+
+        monkeypatch.setattr(api_store, "insert_job", boom)
+
+        with pytest.raises(RuntimeError, match="simulated crash before insert_job"):
+            confirm_analysis(
+                UUID(source_video_id),
+                self._confirm_request(),
+                pool=clean_database,
+                ports=ports,
+                config=config,
+                account=(account_id, "creator@example.com"),
+            )
+
+        with clean_database.connection() as conn:
+            assert conn.execute("SELECT count(*) FROM analysis").fetchone()[0] == 0
+            # The Charge insert_credit_entry actually wrote is gone too -- same
+            # transaction, same rollback.
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+            assert [entry for entry in entries if entry[1] == "charge"] == []
+            job_count = conn.execute(
+                "SELECT count(*) FROM job WHERE kind = 'analysis'"
+            ).fetchone()[0]
+            assert job_count == 0
+        assert queue.bodies(kind="analysis") == []
+
+    def test_a_crash_after_commit_but_before_enqueue_leaves_a_committed_orphan(
+        self,
+        client,
+        sign_in_as,
+        blob_store,
+        media,
+        drain,
+        grant_credits,
+        clean_database,
+        ports,
+        config,
+        queue,
+        monkeypatch,
+    ):
+        """The real at-least-once seam. Said honestly: yes, a committed Analysis (and
+        Charge, and queued Job row) with no queued message is possible, and nothing in
+        this codebase recovers it -- JobRunner.drain() only ever reads from
+        ports.queue.receive() (jobs/runner.py), never scans the job table for rows stuck
+        'queued' with no matching message. The account has been charged for an Analysis
+        whose Job will never run and never fail either.
+        """
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+
+        def boom(body):
+            raise RuntimeError("simulated crash after commit, before enqueue")
+
+        monkeypatch.setattr(queue, "enqueue", boom)
+
+        with pytest.raises(RuntimeError, match="simulated crash after commit, before enqueue"):
+            confirm_analysis(
+                UUID(source_video_id),
+                self._confirm_request(),
+                pool=clean_database,
+                ports=ports,
+                config=config,
+                account=(account_id, "creator@example.com"),
+            )
+
+        with clean_database.connection() as conn:
+            analysis_count = conn.execute("SELECT count(*) FROM analysis").fetchone()[0]
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+            job_status = conn.execute(
+                "SELECT status FROM job WHERE kind = 'analysis'"
+            ).fetchone()
+        charges = [entry for entry in entries if entry[1] == "charge"]
+
+        assert analysis_count == 1
+        assert len(charges) == 1
+        assert job_status == ("queued",)
+        assert queue.bodies(kind="analysis") == []  # committed, but never reached the wire
+
+        # And nothing recovers it: drain() has no message to find.
+        monkeypatch.undo()  # restore the real enqueue before draining anything else
+        handled = drain()
+        assert handled == 0
+        with clean_database.connection() as conn:
+            still_queued = conn.execute(
+                "SELECT status FROM job WHERE kind = 'analysis'"
+            ).fetchone()
+        assert still_queued == ("queued",)
+
+
+class TestInsufficientBalanceBoundaryIsExact:
+    """(d) AC6: a balance exactly equal to the quote must succeed; one Credit short
+    must be refused with the full structured body (balance, credits_required,
+    shortfall, request_credits_cta)."""
+
+    def test_a_balance_exactly_equal_to_the_quote_succeeds(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database
+    ):
+        account_id = sign_in_as("creator@example.com")
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        grant_credits(account_id, 180)  # exactly ceil(10800/60), the quote for _confirm_body()
+
+        response = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=_confirm_body()
+        )
+
+        assert response.status_code == 201
+        with clean_database.connection() as conn:
+            assert api_store.balance_for_account(conn, account_id=account_id) == 0
+
+    def test_one_credit_short_of_the_quote_is_refused_with_the_full_body(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database, config
+    ):
+        account_id = sign_in_as("creator@example.com")
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        grant_credits(account_id, 179)  # one Credit short of the 180-Credit quote
+
+        response = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=_confirm_body()
+        )
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail["error"] == "insufficient_balance"
+        assert detail["balance"] == 179
+        assert detail["credits_required"] == 180
+        assert detail["shortfall"] == 1
+        assert (
+            detail["request_credits_cta"]
+            == config.public["copy"]["analysis"]["request_credits_cta"]
+        )
+        with clean_database.connection() as conn:
+            assert api_store.balance_for_account(conn, account_id=account_id) == 179
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+        assert [entry for entry in entries if entry[1] == "charge"] == []
+
+
+class TestExactDivisionBoundaryChargesSuccessfully:
+    """(e) AC3, through the money path: TestOfferableCandidateCounts's own boundary
+    test only calls /quote. An off-by-one in offerable_candidate_counts's `n <=
+    budget` would still pass that test's assertion style if it broke in the direction
+    of offering *fewer* counts near the boundary on a real float division -- confirm
+    is where a refused-but-should-be-offered count actually costs the user their
+    click. This drives the exact-division case through /confirm and checks the
+    Charge actually lands.
+    """
+
+    def test_a_duration_exactly_typical_times_count_lets_confirm_charge_for_that_count(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database, config
+    ):
+        account_id = sign_in_as("creator@example.com")
+        typical = config.setting("analysis", "presets", "standard", "typical_clip_seconds")
+        count = 10  # a real offered option (defaults.toml candidate_count_options)
+        duration = typical * count  # budget lands exactly on `count`
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=duration
+        )
+
+        response = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm",
+            json={
+                "preset": "standard",
+                "lo_seconds": 30,
+                "hi_seconds": 180,
+                "candidate_count": count,
+            },
+        )
+
+        assert response.status_code == 201
+        assert response.json()["credits_charged"] == math.ceil(duration / 60)
+        with clean_database.connection() as conn:
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+        assert len([entry for entry in entries if entry[1] == "charge"]) == 1
+
+
+class TestQuoteAuthorizationDoesNotLeakExistence:
+    """(f): the already-answered test proves quote and confirm both 404 for someone
+    else's Source Video. Two gaps that leaves open: whether that 404 is
+    indistinguishable from a Source Video that was never created at all (existence
+    leak), and whether confirm's 404 genuinely writes nothing for the intruder's own
+    account (the existing test never reads the database back)."""
+
+    def test_a_nonexistent_source_video_and_someone_elses_real_one_get_identical_404s(
+        self,
+        client,
+        second_client,
+        sign_in_as,
+        make_account,
+        sign_in_token,
+        blob_store,
+        media,
+        drain,
+    ):
+        sign_in_as("owner@example.com")
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+
+        make_account("intruder@example.com")
+        token = sign_in_token("intruder@example.com")
+        assert second_client.post("/auth/session", json={"token": token}).status_code == 200
+
+        owned_by_someone_else = second_client.post(
+            f"/source-videos/{source_video_id}/analysis/quote", json=_quote_body()
+        )
+        never_existed = second_client.post(
+            f"/source-videos/{uuid4()}/analysis/quote", json=_quote_body()
+        )
+
+        assert owned_by_someone_else.status_code == never_existed.status_code == 404
+        assert owned_by_someone_else.json() == never_existed.json()
+
+    def test_confirm_writes_nothing_for_the_intruder_when_refused(
+        self,
+        client,
+        second_client,
+        sign_in_as,
+        make_account,
+        sign_in_token,
+        blob_store,
+        media,
+        drain,
+        clean_database,
+        queue,
+    ):
+        sign_in_as("owner@example.com")
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+
+        intruder_id = make_account("intruder@example.com")
+        token = sign_in_token("intruder@example.com")
+        assert second_client.post("/auth/session", json={"token": token}).status_code == 200
+
+        response = second_client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=_confirm_body()
+        )
+
+        assert response.status_code == 404
+        with clean_database.connection() as conn:
+            assert api_store.balance_for_account(conn, account_id=intruder_id) == 0
+            assert api_store.entries_for_account(conn, account_id=intruder_id) == []
+            assert conn.execute("SELECT count(*) FROM analysis").fetchone()[0] == 0
+        assert queue.bodies(kind="analysis") == []
