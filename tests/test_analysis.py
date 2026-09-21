@@ -428,6 +428,227 @@ class TestAFailedAnalysisJobIsRetriedNotRecharged:
         assert len(queue.bodies(kind="analysis")) == 1
 
 
+class TestTheResponseSeparatesCostFromWhatThisCallCharged:
+    """Repair cycle 2. `credits_charged` used to report the quote on every 2xx, including
+    the no-op paths that write no Charge -- while this endpoint's own docstring claimed
+    the opposite. A client that decremented a cached balance by that field on each 2xx
+    would double-count. `analysis_cost` now always reports what the Analysis cost;
+    `credits_charged` reports only what this particular call moved.
+    """
+
+    def test_the_first_confirm_reports_the_cost_and_charges_it(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+
+        body = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=_confirm_body()
+        ).json()
+
+        assert body["analysis_cost"] == 180
+        assert body["credits_charged"] == 180
+
+    def test_a_duplicate_confirm_reports_the_cost_but_charges_nothing(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clock
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        request = _confirm_body()
+
+        client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=request)
+        clock.advance(1)
+        second = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=request
+        ).json()
+
+        assert second["analysis_cost"] == 180
+        assert second["credits_charged"] == 0
+
+    def test_a_retry_after_a_failed_job_reports_the_cost_but_charges_nothing(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clock
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        request = _confirm_body()
+
+        client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=request)
+        drain()  # no ANALYSIS handler yet -> KeyError -> the Job lands FAILED
+        clock.advance(1)
+        retry = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=request
+        ).json()
+
+        assert retry["analysis_cost"] == 180
+        assert retry["credits_charged"] == 0
+
+
+class TestBalanceWouldGoNegativeStillRefusesInAC6Shape:
+    """`insert_credit_entry` raises `BalanceWouldGoNegative`, a DIFFERENT class from the
+    route's own `InsufficientBalance`. With the seed-0 lock held across the read and the
+    write the store's guard cannot fire first -- both evaluate `balance < credits` under
+    the same reentrant lock -- so this is a structural backstop, not a reachable bug.
+
+    It is tested at the handler rather than left to reasoning because the failure mode is
+    silent and expensive: if anything ever weakens that lock or lets the two predicates
+    drift, AC6's structured refusal degrades into an unhandled 500, and nothing else in
+    the suite would notice. Forced here at the store seam, which is the only honest way
+    to reach a branch the lock otherwise makes unreachable.
+    """
+
+    def test_the_store_guard_firing_still_produces_the_structured_422_not_a_500(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, monkeypatch
+    ):
+        from vidrezo.api.routes import analysis as analysis_module
+        from vidrezo.domain.credit_ledger import BalanceWouldGoNegative
+
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+
+        def refuse(*args, **kwargs):
+            raise BalanceWouldGoNegative("forced at the store seam")
+
+        monkeypatch.setattr(analysis_module.store, "insert_credit_entry", refuse)
+
+        response = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=_confirm_body()
+        )
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail["error"] == "insufficient_balance"
+        assert detail["credits_required"] == 180
+        assert detail["balance"] == 500  # re-read on a fresh connection, not guessed
+        assert detail["shortfall"] == 180 - 500
+        assert detail["request_credits_cta"]
+
+
+class TestTheChargeIsCeiledOnTheMoneyPathNotJustInTheQuote:
+    """Every other confirm test uses a duration that is an exact multiple of 60s, so
+    `source_seconds / 60` and `ceil(source_seconds / 60)` coincide and none of them can
+    tell the two apart -- a regression dropping the ceil would write fractional Credit
+    charges and pass the whole AC4/AC5/AC6 suite. 155s is deliberately not a whole number
+    of minutes: 155/60 = 2.58..., which must be charged as 3.
+    """
+
+    def test_a_non_exact_minute_duration_is_charged_the_ceiled_amount(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=155
+        )
+
+        # preset "short" (typical_clip_seconds=30) is the only one a 155s source can fill
+        # at the smallest offered count: 5 x 30 = 150 <= 155.
+        response = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm",
+            json={"preset": "short", "lo_seconds": 15, "hi_seconds": 60, "candidate_count": 5},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["credits_charged"] == 3
+        with clean_database.connection() as conn:
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+        charges = [entry for entry in entries if entry[1] == "charge"]
+        assert [entry[2] for entry in charges] == [-3]  # the ledger, not just the response
+
+
+class TestOneChargePerReferenceIsEnforcedByTheDatabase:
+    """Repair cycle 2 / migration 0013. Reapplies KAN-88's decision D-A -- every hard
+    ledger invariant enforced twice -- to the rule KAN-92 introduced. The advisory lock
+    is what makes a second Charge unreachable through the API; this is what makes it
+    impossible through anything else, which matters because the ledger is append-only
+    and a second Charge could never be corrected, only offset.
+    """
+
+    def test_a_second_charge_against_the_same_analysis_is_refused_by_the_index(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits,
+        clean_database, ports, config,
+    ):
+        import psycopg
+
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        analysis_id = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=_confirm_body()
+        ).json()["analysis_id"]
+
+        # Bypass the route entirely -- an admin re-run, raw SQL, a future caller that
+        # skips the store's choke point. The database must still refuse.
+        with clean_database.connection() as conn:
+            conn.autocommit = False
+            try:
+                api_store.insert_credit_entry(
+                    conn,
+                    account_id=account_id,
+                    kind="charge",
+                    amount=-180,
+                    actor="test:second-charge",
+                    reference_type=ANALYSIS_REFERENCE_TYPE,
+                    reference_id=UUID(analysis_id),
+                    note="a second Charge for work already paid for",
+                    now=ports.clock.now(),
+                    config=config,
+                )
+            except psycopg.errors.UniqueViolation:
+                pass
+            else:
+                raise AssertionError("the database allowed a second Charge for one Analysis")
+
+    def test_refunds_and_grants_against_the_same_reference_stay_allowed(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits,
+        clean_database, ports, config,
+    ):
+        """The index is deliberately narrow. Several non-charge entries against one
+        reference are legitimate -- a refund of a charge points at the same Analysis --
+        so constraining them would forbid real work.
+        """
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        analysis_id = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm", json=_confirm_body()
+        ).json()["analysis_id"]
+
+        with clean_database.connection() as conn:
+            conn.autocommit = False
+            for note in ("first refund", "second refund"):
+                api_store.insert_credit_entry(
+                    conn,
+                    account_id=account_id,
+                    kind="refund",
+                    amount=90,
+                    actor="test:refund",
+                    reference_type=ANALYSIS_REFERENCE_TYPE,
+                    reference_id=UUID(analysis_id),
+                    note=note,
+                    now=ports.clock.now(),
+                    config=config,
+                )
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+
+        assert len([entry for entry in entries if entry[1] == "refund"]) == 2
+
+
 class TestDifferentParametersAreNotTreatedAsDuplicates:
     """D5: a Source Video may have several Analyses — different confirmed params get
     their own key, their own Analysis, their own Charge, not a silent no-op."""

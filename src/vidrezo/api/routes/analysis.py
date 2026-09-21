@@ -20,7 +20,7 @@ from vidrezo.domain.analysis import (
     offerable_candidate_counts,
     quote_credits,
 )
-from vidrezo.domain.credit_ledger import CreditEntryKind
+from vidrezo.domain.credit_ledger import BalanceWouldGoNegative, CreditEntryKind
 from vidrezo.domain.jobs import JobKind, JobStatus
 from vidrezo.ports import Ports
 
@@ -81,6 +81,26 @@ def _offer_table(
     return offered, note
 
 
+def _insufficient_balance(*, balance: int, credits_required: int, config: Config) -> HTTPException:
+    """AC6's refusal, built in one place so the two exception classes that can reach it
+    cannot drift into two different response shapes."""
+    copy = config.public["copy"]["analysis"]
+    shortfall = credits_required - balance
+    return HTTPException(
+        status_code=422,
+        detail={
+            "error": "insufficient_balance",
+            "message": copy["insufficient_balance"].format(
+                credits_required=credits_required, balance=balance, shortfall=shortfall
+            ),
+            "balance": balance,
+            "credits_required": credits_required,
+            "shortfall": shortfall,
+            "request_credits_cta": copy["request_credits_cta"],
+        },
+    )
+
+
 @router.post("/quote")
 def quote_analysis(
     source_video_id: UUID,
@@ -130,9 +150,9 @@ def confirm_analysis(
     anything else is written, so it never reaches a second Charge -- whatever state
     that earlier Job is in, FAILED included.
 
-    `credits_charged` reports what this Analysis cost, which is what the confirmation
-    screen shows; on a duplicate or a retry this call charges nothing and the balance
-    is unchanged.
+    The response separates the two numbers that used to be conflated: `analysis_cost`
+    is what this Analysis cost (the quote, always), and `credits_charged` is what THIS
+    call moved -- 0 on a duplicate or a retry, where the balance is unchanged.
     """
     account_id, _email = account
     _require_known_preset(request.preset, config=config)
@@ -160,6 +180,7 @@ def confirm_analysis(
     now = ports.clock.now()
     job_id: UUID | None = None
     analysis_id: UUID | None = None
+    charged = False
 
     try:
         with pool.connection() as conn:
@@ -248,21 +269,26 @@ def confirm_analysis(
                     idempotency_key=idempotency_key,
                     now=now,
                 )
+                charged = True
     except InsufficientBalance as exc:
-        copy = config.public["copy"]["analysis"]
-        message = copy["insufficient_balance"].format(
-            credits_required=exc.credits_required, balance=exc.balance, shortfall=exc.shortfall
-        )
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "insufficient_balance",
-                "message": message,
-                "balance": exc.balance,
-                "credits_required": exc.credits_required,
-                "shortfall": exc.shortfall,
-                "request_credits_cta": copy["request_credits_cta"],
-            },
+        raise _insufficient_balance(
+            balance=exc.balance, credits_required=exc.credits_required, config=config
+        ) from None
+    except BalanceWouldGoNegative:
+        # Structural backstop, not a live bug fix: with the seed-0 lock held across the
+        # read and the write, this is unreachable today -- the route's own pre-check and
+        # `insert_credit_entry`'s guard evaluate the identical predicate (`balance <
+        # credits`) under the identical, reentrant lock, so whatever passes the first
+        # passes the second. It is caught anyway because the two are *different exception
+        # classes*, so the day anything weakens that lock -- or the two predicates drift
+        # -- AC6's structured refusal would otherwise degrade into an unhandled 500 with
+        # nothing in the suite to notice. Re-reads the balance on a fresh connection
+        # rather than trusting the aborted one: the trigger path leaves this
+        # transaction unusable, and `BalanceWouldGoNegative` carries no numbers.
+        with pool.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=account_id)
+        raise _insufficient_balance(
+            balance=balance, credits_required=credits, config=config
         ) from None
 
     if job_id is not None:
@@ -270,4 +296,13 @@ def confirm_analysis(
         # calls drain() for this Job in this slice's tests.
         ports.queue.enqueue({"job_id": str(job_id), "kind": str(JobKind.ANALYSIS)})
 
-    return {"analysis_id": str(analysis_id), "credits_charged": credits}
+    # `analysis_cost` is what this Analysis cost, always; `credits_charged` is what THIS
+    # call moved, which is 0 on every no-op path (a duplicate confirm, or a retry after a
+    # failed attempt). Reporting the quote for both would make a client that decremented a
+    # cached balance on every 2xx double-count -- and would contradict this function's own
+    # docstring, which is exactly the bug this split fixes.
+    return {
+        "analysis_id": str(analysis_id),
+        "analysis_cost": credits,
+        "credits_charged": credits if charged else 0,
+    }
