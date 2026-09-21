@@ -6,6 +6,7 @@ import os
 
 from psycopg_pool import ConnectionPool
 
+from vidrezo.db import build_pool as build_db_pool
 from vidrezo.ports import (
     FfmpegMedia,
     Ports,
@@ -18,7 +19,7 @@ from vidrezo.ports import (
 
 
 def build_pool() -> ConnectionPool:
-    return ConnectionPool(os.environ["VIDREZO_DATABASE_URL"], min_size=1, max_size=2, open=True)
+    return build_db_pool(os.environ["VIDREZO_DATABASE_URL"], min_size=1, max_size=2)
 
 
 def build_ports() -> Ports:

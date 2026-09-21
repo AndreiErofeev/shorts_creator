@@ -18,6 +18,7 @@ from tests.fakes import (
 )
 from vidrezo.api.app import create_app
 from vidrezo.config import load_config
+from vidrezo.db import build_pool
 from vidrezo.domain import magic_link
 from vidrezo.jobs.runner import JobRunner
 from vidrezo.ports import Ports
@@ -37,7 +38,7 @@ def database_url() -> str:
 
 @pytest.fixture(scope="session")
 def pool(database_url: str):
-    with ConnectionPool(database_url, min_size=1, max_size=4, open=True) as pool:
+    with build_pool(database_url, min_size=1, max_size=4) as pool:
         with pool.connection() as conn:
             conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
             for sql_file in sorted(MIGRATIONS.glob("*.sql")):

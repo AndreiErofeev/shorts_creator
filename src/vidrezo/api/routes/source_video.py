@@ -213,18 +213,14 @@ def _create_import(
     key = f"source-videos/{source_video_id}/import"
 
     with pool.connection() as conn:
-        # The pool does not reset connection-level state between checkouts (proven by a
-        # genuine, reproducible race discovered while testing this exact fix, repair
-        # cycle 1: test_credit_ledger.py deliberately leaves a pooled connection in
-        # autocommit=True and never resets it — see its own
-        # test_the_trigger_alone_does_not_stop_a_true_concurrent_race, line ~515). Under
-        # autocommit every statement is its own transaction, so pg_advisory_xact_lock
-        # below would acquire and immediately release the lock on that one SELECT,
-        # protecting nothing that follows it — the exact silent-defeat insert_credit_entry
-        # already guards against (UnsafeConnectionForLedgerWrite, api/store.py). Unlike
-        # that function, this block always owns the connection it just checked out (no
-        # external caller to blame for handing in a bad one), so the correct fix here is
-        # to make it a real transaction unconditionally rather than refuse.
+        # KAN-115 made the real pool (vidrezo.db.build_pool) reset autocommit to False
+        # on every checkout, so this is now a backstop rather than the primary defense
+        # — kept because this function always owns the connection it just checked out
+        # (no external caller to blame for handing in a bad one, unlike
+        # insert_credit_entry), so making it a real transaction unconditionally costs
+        # nothing, and because test_source_video.py's _ShortLockTimeoutPool test proxy
+        # still deliberately hands this function a connection in autocommit=True (to run
+        # its own SET lock_timeout first) and relies on this exact line to flip it back.
         conn.autocommit = False
 
         # Advisory lock (repair cycle 1, blocker 2 / R3): acquired BEFORE the capacity
