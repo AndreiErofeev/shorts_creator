@@ -176,7 +176,7 @@ class TestResetCallbackToleratesEveryConnectionState:
                 _reset_connection_state(conn)
                 assert conn.closed
 
-    def test_the_callback_tolerates_a_connection_still_mid_transaction(
+    def test_the_callback_tolerates_the_idle_connection_the_pool_actually_hands_it(
         self, database_url: str
     ) -> None:
         """The state `_reset_connection_state` is actually invoked on by the pool's own

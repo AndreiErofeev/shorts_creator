@@ -1117,6 +1117,18 @@ class TestImportMonthlyCap:
         now = ports.clock.now()
 
         with clean_database.connection() as conn_outer:  # opened, never committed below
+            # Kept deliberately after KAN-115 centralised the pool's autocommit reset,
+            # and NOT because the pool still leaks -- it does not. This test's whole
+            # design thesis, spelled out in the docstring above, is that its result
+            # cannot depend on "OS thread scheduling, pool warmth, max_size, or machine
+            # speed"; the previous version of it was thrown away for failing exactly
+            # that. Without this line the test still passes, but only because sibling
+            # tests earlier in this class happen to run `_create_import` first and
+            # launder the shared pool's connections on the way past -- measured: with
+            # the central reset disabled it passes in the full suite and fails when run
+            # alone. A test that needs a specific predecessor to be correct is the thing
+            # this one was rewritten to stop being, so it pins its own precondition.
+            conn_outer.autocommit = False
             conn_outer.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 1))", (str(account_id),)
             )

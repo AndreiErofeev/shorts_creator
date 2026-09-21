@@ -38,6 +38,19 @@ def _reset_connection_state(conn: Connection) -> None:
     swallows by discarding and replacing a connection it would otherwise have reused:
     silent churn, not a reopened leak. There is nothing to reset on a connection that
     is going away.
+
+    Safe for every state `pool.py` can hand it, which is IDLE or already-closed: the
+    elif chain in `_reset_connection` resolves a returning connection (rolling back
+    INTRANS/INERROR, closing on UNKNOWN or ACTIVE) before `reset=` is invoked. That is
+    a property of how this is called, not of the function alone -- invoked directly on
+    an open, mid-transaction connection it would raise `ProgrammingError`, since psycopg
+    refuses an `autocommit` change inside a transaction. No caller but the pool exists,
+    and no guard is added for a state the pool cannot produce.
+
+    Scope is `autocommit` and nothing else, because `autocommit` is the only session
+    state production code mutates. If anything here ever starts issuing session-level
+    `SET`/`SET ROLE` (`search_path`, `statement_timeout`, ...), that leaks between
+    checkouts too and this callback is where it would be reset.
     """
     if conn.closed:
         return
