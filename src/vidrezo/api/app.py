@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from psycopg_pool import ConnectionPool
 
 from vidrezo.api.routes import account as account_routes
+from vidrezo.api.routes import analysis as analysis_routes
 from vidrezo.api.routes import auth as auth_routes
 from vidrezo.api.routes import config as config_routes
 from vidrezo.api.routes import invite as invite_routes
@@ -21,5 +22,6 @@ def create_app(*, pool: ConnectionPool, ports: Ports, config: Config) -> FastAPI
     app.include_router(auth_routes.router)
     app.include_router(invite_routes.router)
     app.include_router(source_video_routes.router)
+    app.include_router(analysis_routes.router)
     app.include_router(account_routes.router)
     return app

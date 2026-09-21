@@ -626,7 +626,8 @@ class InviteLinkRow:
 def create_invite_link(
     conn: Connection,
     *,
-    credit_grant_amount: int,
+    config: Config,
+    credit_grant_amount: int | None = None,
     source_video_retention_days: int,
     clip_retention_days: int,
     feature_flags: list[str],
@@ -636,6 +637,12 @@ def create_invite_link(
 ) -> UUID:
     """Store-level only (D11 — no admin HTTP route in KAN-90; that is KAN-109).
 
+    Omitting `credit_grant_amount` takes `credit_ledger.default_grant_amount`, the
+    amount KAN-92 AC7 sizes to cover a source video of the maximum supported duration.
+    That default lives in config rather than as a literal here, and an invariant test
+    (`tests/test_analysis.py`) fails if the source-duration ceiling is ever raised past
+    what it covers — so raising the ceiling cannot silently start under-granting.
+
     Refuses a non-positive Credit Grant amount here, before it can ever reach the
     ledger (D12): a Grant refusal's message is server-only and worded for an
     Adjustment (`server.credit_ledger.adjustment_below_zero_message`), and KAN-90 is
@@ -644,6 +651,8 @@ def create_invite_link(
     from an Invite Link. The same rule is also a database CHECK (migrations/0011) as
     defence in depth, matching credit_entry's own kind/sign CHECK.
     """
+    if credit_grant_amount is None:
+        credit_grant_amount = config.setting("credit_ledger", "default_grant_amount")
     if credit_grant_amount <= 0:
         raise ValueError("an Invite Link's Credit Grant amount must be positive")
     if max_uses <= 0:
@@ -812,3 +821,87 @@ def feature_flags_for_account(conn: Connection, *, account_id: UUID) -> list[str
         "SELECT name FROM feature_flag WHERE account_id = %s ORDER BY name", (account_id,)
     ).fetchall()
     return [row[0] for row in rows]
+
+
+# --- Analysis (KAN-92) --------------------------------------------------------------
+# D1: a minimal row (id, account_id, source_video_id, window, preset, candidate_count,
+# state, created_at) — the Charge's reference_id points here, not at the enqueued Job.
+# model/prompt_version/critic/rerun_count (spec-mvp.md's eventual shape) belong to
+# slice 07/KAN-93 and must not appear here.
+
+
+@dataclass(frozen=True)
+class AnalysisRow:
+    id: UUID
+    account_id: UUID
+    source_video_id: UUID
+    preset: str
+    clip_lo_seconds: int
+    clip_hi_seconds: int
+    candidate_count: int
+    state: str
+    created_at: datetime
+
+
+def insert_analysis(
+    conn: Connection,
+    *,
+    analysis_id: UUID,
+    account_id: UUID,
+    source_video_id: UUID,
+    preset: str,
+    clip_lo_seconds: int,
+    clip_hi_seconds: int,
+    candidate_count: int,
+    state: str,
+    now: datetime,
+) -> None:
+    conn.execute(
+        "INSERT INTO analysis (id, account_id, source_video_id, preset, clip_lo_seconds,"
+        " clip_hi_seconds, candidate_count, state, created_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            analysis_id,
+            account_id,
+            source_video_id,
+            preset,
+            clip_lo_seconds,
+            clip_hi_seconds,
+            candidate_count,
+            state,
+            now,
+        ),
+    )
+
+
+def get_analysis(conn: Connection, *, analysis_id: UUID) -> AnalysisRow | None:
+    row = conn.execute(
+        "SELECT id, account_id, source_video_id, preset, clip_lo_seconds, clip_hi_seconds,"
+        " candidate_count, state, created_at FROM analysis WHERE id = %s",
+        (analysis_id,),
+    ).fetchone()
+    return AnalysisRow(*row) if row else None
+
+
+@dataclass(frozen=True)
+class JobIdempotencyRow:
+    id: UUID
+    status: str
+    reference_id: UUID | None
+
+
+def job_by_idempotency_key(
+    conn: Connection, *, kind: str, idempotency_key: str
+) -> JobIdempotencyRow | None:
+    """The same (kind, idempotency_key) lookup insert_job does internally, exposed so a
+    caller can decide *before* writing anything else (an Analysis row, a Charge) whether
+    this confirmation is a duplicate of one already queued/running/succeeded (D5) — an
+    attempt in the terminal `failed` state does not count as a live duplicate, mirroring
+    insert_job's own attempt-lookup rule.
+    """
+    row = conn.execute(
+        "SELECT id, status, reference_id FROM job WHERE kind = %s AND idempotency_key = %s"
+        " ORDER BY attempt DESC LIMIT 1",
+        (kind, idempotency_key),
+    ).fetchone()
+    return JobIdempotencyRow(*row) if row else None

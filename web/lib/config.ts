@@ -36,6 +36,31 @@ export type AccountCopy = {
   request_failed: string;
 };
 
+export type AnalysisCopy = {
+  title: string;
+  price_template: string;
+  preset_label: string;
+  range_template: string;
+  count_label: string;
+  confirm: string;
+  confirmed: string;
+  confirmed_already_paid: string;
+  not_ready: string;
+  too_short_for_any_count: string;
+  count_not_offered: string;
+  invalid_request: string;
+  insufficient_balance: string;
+  request_credits_cta: string;
+  confirm_failed: string;
+  preset_labels: Record<string, string>;
+};
+
+export type AnalysisPreset = {
+  lo_seconds: number;
+  hi_seconds: number;
+  default: boolean;
+};
+
 export type AppConfig = {
   stages: Record<string, string>;
   copy: {
@@ -43,11 +68,19 @@ export type AppConfig = {
     redeem: RedeemCopy;
     source_video: SourceVideoCopy;
     account: AccountCopy;
+    analysis: AnalysisCopy;
   };
   source_video: {
     part_size_bytes: number;
     poll_interval_ms: number;
     max_resume_attempts: number;
+  };
+  analysis: {
+    // typical_clip_seconds and the absolute 15s/300s clamp are server-only (D4) — the
+    // client only ever needs a preset's own lo/hi and the count universe below.
+    candidate_count_options: number[];
+    default_candidate_count: number;
+    presets: Record<string, AnalysisPreset>;
   };
 };
 
