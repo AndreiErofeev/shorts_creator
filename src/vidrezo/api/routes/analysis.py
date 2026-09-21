@@ -184,8 +184,15 @@ def confirm_analysis(
 
     try:
         with pool.connection() as conn:
-            # See source_video.py's _create_import comment: the pool does not reset
-            # connection state between checkouts, so this must be set explicitly.
+            # KAN-115 (merged alongside this branch) made `vidrezo.db.build_pool` reset
+            # autocommit on every return to the pool, so this is a backstop rather than
+            # the primary defence -- the same standing `_create_import` now has. Kept
+            # because this block owns the connection it just checked out, so asserting a
+            # real transaction costs nothing, and because KAN-88's
+            # `UnsafeConnectionForLedgerWrite` guard refuses a ledger write on an
+            # autocommit connection: under autocommit the seed-2 and seed-0 advisory
+            # locks below would acquire and release on their own statements and protect
+            # nothing that follows them.
             conn.autocommit = False
             # Seed 2: distinct from the ledger's seed 0 and imports' seed 1 (both keyed
             # on account_id) — this one is keyed on the idempotency key itself, so it
