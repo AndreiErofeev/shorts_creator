@@ -103,6 +103,13 @@ preset_label = "Clip length"
 range_template = "{lo}–{hi}s"
 count_label = "How many candidates?"
 confirm = "Confirm and charge {credits} Credits"
+# Shown AFTER a successful confirmation. Separate from `confirm` above, which is the
+# button label — rendering an instruction ("Confirm and charge...") as the success
+# message told the user to do the thing they had just done.
+confirmed = "Analysis confirmed. {credits} Credits charged. We'll start finding candidates."
+# The same moment, when this confirmation charged nothing: a duplicate submit, or a
+# retry of an Analysis whose first attempt failed. The work is paid for and queued.
+confirmed_already_paid = "Analysis confirmed. You already paid {credits} Credits for this one."
 not_ready = "This Source Video isn't ready yet."
 too_short_for_any_count = "This Source Video is too short to offer any candidate count at this length."
 count_not_offered = "That candidate count isn't available for this preset."

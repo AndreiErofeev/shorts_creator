@@ -43,6 +43,8 @@ export type AnalysisCopy = {
   range_template: string;
   count_label: string;
   confirm: string;
+  confirmed: string;
+  confirmed_already_paid: string;
   not_ready: string;
   too_short_for_any_count: string;
   count_not_offered: string;

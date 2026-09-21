@@ -649,6 +649,61 @@ class TestOneChargePerReferenceIsEnforcedByTheDatabase:
         assert len([entry for entry in entries if entry[1] == "refund"]) == 2
 
 
+class TestTwoDistinctConfirmsCannotBothSpendTheLastCredits:
+    """The existing concurrency tests race *duplicate* confirms, which the seed-2
+    idempotency lock serialises. Nothing covered the other race: two genuinely
+    DIFFERENT Analyses (different parameters, so different idempotency keys, so that
+    lock never engages) competing for a balance that covers only one of them.
+
+    Pins the invariant rather than the mechanism -- exactly one Charge, a balance that
+    never goes below zero, and a loser that gets AC6's structured refusal rather than a
+    500. That is deliberate: measured during repair cycle 2, removing the route's own
+    seed-0 lock changes none of these, because `insert_credit_entry` re-acquires it and
+    migration 0007's trigger backstops both. A test written to fail on that line's
+    removal would be asserting an implementation detail nothing observable depends on.
+    """
+
+    def test_the_loser_is_refused_in_ac6_shape_and_the_balance_never_goes_negative(
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database
+    ):
+        from concurrent.futures import ThreadPoolExecutor
+
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 180)  # covers exactly one 180-Credit Analysis
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=10800
+        )
+        requests = [
+            {"preset": "standard", "lo_seconds": 30, "hi_seconds": 180, "candidate_count": 10},
+            {"preset": "long", "lo_seconds": 60, "hi_seconds": 300, "candidate_count": 10},
+        ]
+
+        def confirm(request):
+            response = client.post(
+                f"/source-videos/{source_video_id}/analysis/confirm", json=request
+            )
+            return response.status_code, response.json()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(confirm, requests))
+
+        statuses = sorted(status for status, _body in results)
+        assert statuses == [201, 422], f"expected one winner and one refusal, got {statuses}"
+
+        with clean_database.connection() as conn:
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+            analysis_count = conn.execute("SELECT count(*) FROM analysis").fetchone()[0]
+        charges = [entry for entry in entries if entry[1] == "charge"]
+        assert [entry[2] for entry in charges] == [-180]
+        assert sum(entry[2] for entry in entries) == 0  # never below zero
+        assert analysis_count == 1  # the loser's Analysis rolled back with its Charge
+
+        refusal = next(body for status, body in results if status == 422)["detail"]
+        assert refusal["error"] == "insufficient_balance"
+        assert refusal["shortfall"] == 180
+        assert refusal["request_credits_cta"]
+
+
 class TestDifferentParametersAreNotTreatedAsDuplicates:
     """D5: a Source Video may have several Analyses — different confirmed params get
     their own key, their own Analysis, their own Charge, not a silent no-op."""

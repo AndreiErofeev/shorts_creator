@@ -223,8 +223,19 @@ def confirm_analysis(
                         now=now,
                     )
             else:
-                # Below-zero guard (AC6), race-safe under the same seed-0 lock every
-                # other negative-amount write for this account already uses.
+                # Below-zero guard (AC6), under the same seed-0 lock every other
+                # negative-amount write for this account already uses.
+                #
+                # Honest about what this lock now buys, after repair cycle 2: not
+                # correctness. `insert_credit_entry` re-acquires this same lock and
+                # re-checks the same predicate, and migration 0007's trigger backstops
+                # both, so with `BalanceWouldGoNegative` now mapped to AC6's refusal
+                # (see the handler below) removing this line changes nothing a caller
+                # can observe -- measured, racing two distinct confirms against a
+                # balance covering one: identical statuses, one Charge, balance 0,
+                # one Analysis row, with and without it. It stays because it makes the
+                # refusal happen BEFORE `insert_analysis` does work that would only be
+                # rolled back, not because the money depends on it.
                 conn.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(account_id),)
                 )

@@ -12,7 +12,7 @@ type QuoteResponse = {
   note: string | null;
 };
 
-type ConfirmResponse = { analysis_id: string; credits_charged: number };
+type ConfirmResponse = { analysis_id: string; analysis_cost: number; credits_charged: number };
 
 type InsufficientBalanceDetail = {
   balance: number;
@@ -27,8 +27,8 @@ type State =
   | { status: "quoted"; quote: QuoteResponse; candidateCount: number | null }
   | { status: "confirming"; quote: QuoteResponse; candidateCount: number }
   | { status: "blocked"; detail: InsufficientBalanceDetail }
-  | { status: "confirmed"; analysisId: string; creditsCharged: number }
-  | { status: "failed" };
+  | { status: "confirmed"; analysisId: string; analysisCost: number; creditsCharged: number }
+  | { status: "failed"; message?: string };
 
 function defaultPreset(presets: AppConfig["analysis"]["presets"]): string {
   const named = Object.entries(presets).find(([, preset]) => preset.default);
@@ -114,11 +114,20 @@ export function AnalyzeView({
       if (response.status === 422) {
         const body = await response.json().catch(() => null);
         const detail = body?.detail;
-        if (detail && typeof detail === "object" && "shortfall" in detail) {
+        // The backend labels this body explicitly; discriminate on that rather than on
+        // the presence of a `shortfall` field, which any future 422 could grow.
+        if (detail && typeof detail === "object" && detail.error === "insufficient_balance") {
           setState({ status: "blocked", detail: detail as InsufficientBalanceDetail });
           return;
         }
-        setState({ status: "failed" });
+        // Every other 422 is a deterministic mismatch (a count no longer offered, a
+        // window that cannot be clamped into shape). The server already sends the
+        // config-sourced copy for it, so show that — `confirm_failed` claims we could
+        // not reach Vidrezo, which is untrue and invites a retry that fails identically.
+        setState({
+          status: "failed",
+          message: typeof detail === "string" ? detail : undefined,
+        });
         return;
       }
       if (!response.ok) {
@@ -129,6 +138,7 @@ export function AnalyzeView({
       setState({
         status: "confirmed",
         analysisId: confirmed.analysis_id,
+        analysisCost: confirmed.analysis_cost,
         creditsCharged: confirmed.credits_charged,
       });
     } catch {
@@ -143,7 +153,7 @@ export function AnalyzeView({
   }
 
   if (state.status === "failed") {
-    return <p className="text-sm text-red-600">{copy.confirm_failed}</p>;
+    return <p className="text-sm text-red-600">{state.message ?? copy.confirm_failed}</p>;
   }
 
   if (state.status === "blocked") {
@@ -167,11 +177,12 @@ export function AnalyzeView({
   }
 
   if (state.status === "confirmed") {
-    return (
-      <p className="text-lg">
-        {copy.confirm.replace("{credits}", String(state.creditsCharged))}
-      </p>
-    );
+    // `credits_charged` is 0 on a duplicate or a retry — the Analysis is already paid
+    // for. Saying "0 Credits charged" there would read as a failure, so this states
+    // what the Analysis cost instead, in copy written for that case.
+    const template = state.creditsCharged > 0 ? copy.confirmed : copy.confirmed_already_paid;
+    const credits = state.creditsCharged > 0 ? state.creditsCharged : state.analysisCost;
+    return <p className="text-lg">{template.replace("{credits}", String(credits))}</p>;
   }
 
   const { quote, candidateCount } = state;

@@ -86,6 +86,32 @@ class TestConfigContract:
         assert public_presets == server_presets
         assert public_presets  # not vacuously true
 
+    def test_every_analysis_preset_has_a_user_facing_label(self, config):
+        """The picker renders `copy.analysis.preset_labels[name] ?? name`, so a preset
+        added to config without a label silently leaks its internal slug ("extra_long")
+        into the UI — against the house rule that every user-visible string lives in
+        defaults.toml. The sibling drift guard above compares the two *preset* tables to
+        each other and would not notice this, because labels live in a third table.
+        """
+        presets = set(config.public["analysis"]["presets"])
+        labels = set(config.public["copy"]["analysis"]["preset_labels"])
+
+        assert presets <= labels, f"presets with no label: {sorted(presets - labels)}"
+        assert presets  # not vacuously true
+
+    def test_the_confirmation_copy_covers_both_the_charged_and_already_paid_cases(
+        self, config
+    ):
+        """`credits_charged` is 0 on a duplicate or a retry, so the confirmed screen has
+        two genuinely different things to say. Both keys must exist and interpolate
+        {credits}, or the screen falls back to rendering a template literal at the user.
+        """
+        copy = config.public["copy"]["analysis"]
+
+        for key in ("confirmed", "confirmed_already_paid"):
+            assert copy[key], f"{key} is missing or empty"
+            assert "{credits}" in copy[key], f"{key} does not interpolate the amount"
+
     def test_the_below_zero_refusal_message_key_exists_and_is_non_empty(self, config):
         """KAN-111 repair, cycle 1: insert_credit_entry's below-zero fallback reads this
         key straight off an injected Config (server.credit_ledger.adjustment_below_zero_
