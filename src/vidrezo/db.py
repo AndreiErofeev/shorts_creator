@@ -29,7 +29,18 @@ def _reset_connection_state(conn: Connection) -> None:
     swallowed by the pool, which discards and replaces the connection instead of
     propagating the error, and the pool asserts the connection is left IDLE afterwards
     -- closing it if not.
+
+    The closed-connection guard is not defensive padding. `_reset_connection`'s own
+    ACTIVE branch (a connection returned to the pool mid-operation -- a cancelled
+    request, a timeout) calls `_close_connection(conn)` and then invokes `reset=` on
+    the connection it just closed, with no state re-check in between. Assigning
+    `autocommit` on a closed connection raises `OperationalError`, which the pool
+    swallows by discarding and replacing a connection it would otherwise have reused:
+    silent churn, not a reopened leak. There is nothing to reset on a connection that
+    is going away.
     """
+    if conn.closed:
+        return
     conn.autocommit = False
 
 
