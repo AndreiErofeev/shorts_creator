@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 
+from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import ClientError
 
 
@@ -15,6 +16,19 @@ class NoSuchUpload(Exception):
     """
 
 
+class NonSeekableSource(Exception):
+    """`put` was handed a source that cannot seek (repair cycle 1, blocker C).
+
+    s3transfer's `upload_fileobj` only bounds memory to chunk size x concurrency for a
+    SEEKABLE source (`UploadSeekableInputManager`). A non-seekable source falls back to
+    `UploadNonSeekableInputManager`, whose `get_put_object_body` does
+    `self._initial_data + fileobj.read()` for any body under the multipart threshold — an
+    unbounded read that reinstates the exact full-materialization bug this ticket closes.
+    Refusing loudly here beats buffering the whole file silently; no caller needs a
+    non-seekable source to work.
+    """
+
+
 @dataclass(frozen=True)
 class UploadPart:
     part_number: int
@@ -22,7 +36,7 @@ class UploadPart:
 
 
 class BlobStore(Protocol):
-    def put(self, key: str, data: bytes) -> None: ...
+    def put(self, key: str, source: BinaryIO) -> None: ...
 
     def get(self, key: str) -> bytes: ...
 
@@ -56,9 +70,36 @@ class S3BlobStore:
     client: Any  # boto3 s3 client
     bucket: str
     presign_expires_in: int = 3600
+    # KAN-116 repair cycle 1, blocker D: sourced from defaults.toml's server.blob_store
+    # by main.py/workers/wiring.py, matching boto3's own TransferConfig.DEFAULTS so this
+    # is a naming of the existing ceiling, not a retune of it — see put() below.
+    multipart_threshold_bytes: int = 8 * 1024 * 1024
+    multipart_chunksize_bytes: int = 8 * 1024 * 1024
+    max_concurrency: int = 10
 
-    def put(self, key: str, data: bytes) -> None:
-        self.client.put_object(Bucket=self.bucket, Key=key, Body=data)
+    def put(self, key: str, source: BinaryIO) -> None:
+        # KAN-116: upload_fileobj (s3transfer's managed transfer), not put_object — a
+        # single put_object PUT is capped at S3's 5 GiB per-request ceiling, exactly the
+        # Source Video ceiling this stores, so a full-size import would sit right at that
+        # boundary; upload_fileobj switches to multipart above its (default 8 MiB)
+        # threshold and reads `source` a chunk at a time, so memory stays bounded by
+        # chunk size x concurrency, not file size, up to S3's 5 TB multipart ceiling —
+        # but only for a SEEKABLE source (s3transfer's UploadSeekableInputManager). A
+        # non-seekable source falls back to UploadNonSeekableInputManager, which reads
+        # the whole remaining body into memory unconditionally for anything under the
+        # multipart threshold (repair cycle 1, blocker C) — reinstating exactly the bug
+        # this ticket closes. The precondition below refuses that case loudly instead.
+        if not getattr(source, "seekable", lambda: False)():
+            raise NonSeekableSource(
+                "S3BlobStore.put requires a seekable source — a non-seekable one would "
+                "make s3transfer buffer the whole body in memory before uploading"
+            )
+        transfer_config = TransferConfig(
+            multipart_threshold=self.multipart_threshold_bytes,
+            multipart_chunksize=self.multipart_chunksize_bytes,
+            max_concurrency=self.max_concurrency,
+        )
+        self.client.upload_fileobj(source, self.bucket, key, Config=transfer_config)
 
     def get(self, key: str) -> bytes:
         return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()

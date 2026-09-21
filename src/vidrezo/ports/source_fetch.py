@@ -112,10 +112,29 @@ class YtDlpSourceFetch:
                 raise SourceFetchRefused(str(error), client="yt-dlp") from error
 
             downloaded = info.get("requested_downloads") or [info]
-            data = Path(downloaded[0]["filepath"]).read_bytes()
-            self.blob_store.put(blob_key, data)
+            # Repair cycle 1, blocker E: this fetcher's format string
+            # (bestvideo+bestaudio/best) yields exactly one requested_downloads entry
+            # today, so `downloaded[0]` has always been safe in practice. A future
+            # multi-format selector or download_ranges would add more entries; taking
+            # [0] silently would undercount bytes_fetched (the 5 GB backstop's input)
+            # and leave the other downloaded file(s) un-uploaded with no error at all.
+            if len(downloaded) != 1:
+                raise RuntimeError(
+                    f"YtDlpSourceFetch expected exactly one downloaded component, got "
+                    f"{len(downloaded)}; refusing to silently stat/upload only the first"
+                )
+            filepath = Path(downloaded[0]["filepath"])
+            # KAN-116: stat, not len(data) off a materialized buffer — the file is
+            # already complete on disk (yt-dlp finished writing it above), so its size on
+            # disk is exactly what the old `len(data)` read off the full in-memory copy.
+            # This is what feeds the 5 GB backstop and the delete-on-oversize cleanup
+            # (engine/source_video.py, jobs/handlers.py) — it must stay correct even
+            # though nothing here materializes the file to compute it anymore.
+            bytes_fetched = filepath.stat().st_size
+            with filepath.open("rb") as source:
+                self.blob_store.put(blob_key, source)
             return FetchResult(
                 duration_seconds=float(info.get("duration") or 0.0),
-                bytes_fetched=len(data),
+                bytes_fetched=bytes_fetched,
                 client=_client_from_info(info),
             )

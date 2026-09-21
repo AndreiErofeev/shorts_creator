@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import itertools
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, BinaryIO
 
 from vidrezo.ports.blob_store import NoSuchUpload
 from vidrezo.ports.mailer import Mail
@@ -92,8 +93,16 @@ class FakeBlobStore:
     aborted: list[str] = field(default_factory=list)
     _upload_ids: itertools.count = field(default_factory=lambda: itertools.count(1))
 
-    def put(self, key: str, data: bytes) -> None:
-        self.objects[key] = data
+    def put(self, key: str, source: BinaryIO) -> None:
+        # KAN-116: read in bounded chunks, like upload_fileobj would, rather than
+        # source.read() with no size — a whole-file .read() here would silently
+        # reintroduce the full-materialization bug in the one place the tests look, even
+        # though nothing downstream distinguishes the two ways of arriving at the same
+        # bytes.
+        chunks = []
+        while chunk := source.read(64 * 1024):
+            chunks.append(chunk)
+        self.objects[key] = b"".join(chunks)
 
     def get(self, key: str) -> bytes:
         return self.objects[key]
@@ -186,5 +195,5 @@ class FakeSourceFetch:
         )
         if url in self.refusals:
             raise SourceFetchRefused(f"refused: {url}", client=self.refusals[url])
-        self.blob_store.put(blob_key, b"fake-fetched-bytes")
+        self.blob_store.put(blob_key, io.BytesIO(b"fake-fetched-bytes"))
         return self.results.get(url, self.default_result)

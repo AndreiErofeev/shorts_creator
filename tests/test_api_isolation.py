@@ -3,12 +3,13 @@
 Anything it sends over the open internet has to move into a worker instead.
 """
 
+import io
 import socket
 
 import boto3
 import pytest
 
-from vidrezo.ports.blob_store import S3BlobStore
+from vidrezo.ports.blob_store import NonSeekableSource, S3BlobStore
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
@@ -80,7 +81,11 @@ class TestS3BlobStorePresignIsLocal:
     to send. `create_multipart_upload`, `complete_multipart_upload`, `list_parts` and
     `abort_multipart_upload` are genuine vendor calls and remain unverified by this suite;
     proving those needs the on-demand contract suite the spec carves out for adapters, which
-    KAN-89 does not add for BlobStore (see the test report)."""
+    KAN-89 does not add for BlobStore (see the test report). `put` (KAN-116) has since
+    gained its own narrower proof below: not that it reaches S3 correctly end to end
+    (still unverified, same as the others), but that its *call shape* — the right
+    method, with the caller's file object and the right bucket/key, verbatim — is what a
+    stubbed client actually receives."""
 
     def test_presign_part_never_touches_the_network(self, no_outbound_network):
         client = boto3.client(
@@ -95,3 +100,132 @@ class TestS3BlobStorePresignIsLocal:
 
         assert url.startswith("https://")
         assert "PartNumber=3" in url or "partNumber=3" in url
+
+
+class TestS3BlobStorePutCallShape:
+    """KAN-116 changed `S3BlobStore.put` from `put_object(..., Body=data)` to
+    `upload_fileobj(source, bucket, key)` (s3transfer's managed, chunked, auto-multipart
+    upload — `put_object` alone is capped at S3's 5 GiB single-PUT ceiling, exactly the
+    Source Video ceiling this stores). No test exercised either version of `put` against
+    even a stubbed client before this — this doesn't make a network call (there is none:
+    the stub never touches a socket), so it can't prove the upload actually lands in S3,
+    but it does pin the one thing a silent regression back to `put_object` (or to reading
+    `source` into `bytes` before handing it over) would break: the exact vendor method
+    called, and that the caller's file object — not a copy, not a materialized buffer —
+    is what reaches it, alongside the right bucket and key.
+    """
+
+    def test_put_streams_via_upload_fileobj_with_the_given_source_bucket_and_key(self):
+        calls = []
+
+        class _StubS3Client:
+            def upload_fileobj(self, Fileobj, Bucket, Key, **kwargs):
+                calls.append({"fileobj": Fileobj, "bucket": Bucket, "key": Key})
+
+            def put_object(self, **kwargs):
+                raise AssertionError(
+                    "S3BlobStore.put must stream via upload_fileobj, not put_object"
+                )
+
+        store = S3BlobStore(client=_StubS3Client(), bucket="vidrezo-test-bucket")
+        source = io.BytesIO(b"hello world")
+
+        store.put("source-videos/x/import", source)
+
+        assert len(calls) == 1
+        assert calls[0]["fileobj"] is source
+        assert calls[0]["bucket"] == "vidrezo-test-bucket"
+        assert calls[0]["key"] == "source-videos/x/import"
+
+
+class TestS3BlobStorePutSeekabilityGuard:
+    """Repair cycle 1, blocker C: `put`'s docstring/comment claimed unconditionally that
+    memory "stays bounded by chunk size x concurrency, not file size" — true only for a
+    SEEKABLE source. Verified against the installed s3transfer (1.43.95):
+    `upload_fileobj` picks `UploadSeekableInputManager` when the source is both readable
+    and seekable (reads serially, hands each chunk to workers as an independent BytesIO)
+    but falls back to `UploadNonSeekableInputManager` otherwise, whose
+    `get_put_object_body` does `self._initial_data + fileobj.read()` — an unbounded read
+    — for any body under the multipart threshold. That silently reinstates the exact
+    full-materialization bug KAN-116 closes. `put` must refuse a non-seekable source
+    loudly instead of silently buffering it whole; no caller needs a non-seekable source
+    to work, so this only proves the refusal, not a working path for one.
+    """
+
+    def test_put_accepts_a_seekable_source(self):
+        calls = []
+
+        class _StubS3Client:
+            def upload_fileobj(self, Fileobj, Bucket, Key, **kwargs):
+                calls.append(Fileobj)
+
+        store = S3BlobStore(client=_StubS3Client(), bucket="vidrezo-test-bucket")
+
+        store.put("source-videos/x/import", io.BytesIO(b"hello world"))
+
+        assert len(calls) == 1
+
+    def test_put_refuses_a_non_seekable_source_instead_of_silently_buffering_it(self):
+        calls = []
+
+        class _StubS3Client:
+            def upload_fileobj(self, Fileobj, Bucket, Key, **kwargs):
+                calls.append(Fileobj)
+
+        class _NonSeekableSource:
+            """A minimal readable that is honest about not being seekable — the shape of
+            a streamed HTTP response body or a pipe, unlike every real source this repo
+            actually hands `put` today (a temp file opened with Path.open('rb'), or
+            io.BytesIO in tests — both seekable)."""
+
+            def read(self, size=-1):
+                return b""
+
+            def seekable(self):
+                return False
+
+        store = S3BlobStore(client=_StubS3Client(), bucket="vidrezo-test-bucket")
+
+        with pytest.raises(NonSeekableSource):
+            store.put("source-videos/x/import", _NonSeekableSource())
+
+        assert calls == [], "must refuse before ever reaching upload_fileobj"
+
+
+class TestS3BlobStorePutTransferConfig:
+    """Repair cycle 1, blocker D: `put` called `upload_fileobj` with no `Config=`, so
+    multipart_chunksize x max_concurrency — the worker's real ~80 MB memory ceiling —
+    came entirely from boto3's own TransferConfig.DEFAULTS, findable nowhere in this
+    repo. `S3BlobStore` now takes the three values as its own fields (defaults.toml's
+    `server.blob_store`, threaded in by main.py/wiring.py) and builds a `TransferConfig`
+    from them. Deliberately distinct-from-boto3's-defaults numbers here (not the real
+    defaults.toml values, which are chosen to MATCH boto3's defaults and so would not
+    distinguish "used my fields" from "used bare TransferConfig()") prove `put` actually
+    threads its own fields through, not just that the numbers happen to agree.
+    """
+
+    def test_its_own_multipart_and_concurrency_fields_reach_upload_fileobjs_transfer_config(
+        self,
+    ):
+        calls = []
+
+        class _StubS3Client:
+            def upload_fileobj(self, Fileobj, Bucket, Key, Config=None, **kwargs):
+                calls.append(Config)
+
+        store = S3BlobStore(
+            client=_StubS3Client(),
+            bucket="vidrezo-test-bucket",
+            multipart_threshold_bytes=12_582_912,
+            multipart_chunksize_bytes=5_242_880,
+            max_concurrency=4,
+        )
+
+        store.put("source-videos/x/import", io.BytesIO(b"hello world"))
+
+        assert len(calls) == 1
+        transfer_config = calls[0]
+        assert transfer_config is not None
+        assert transfer_config.multipart_threshold == 12_582_912
+        assert transfer_config.multipart_chunksize == 5_242_880
+        assert transfer_config.max_concurrency == 4

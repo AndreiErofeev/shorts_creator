@@ -33,11 +33,14 @@ class ApiHasNoSourceFetch(SourceFetch):
     """yt-dlp egress is exactly the vendor call ADR 0002 keeps off the API; the import
     Job's handler fetches, not the API (KAN-91 D6)."""
 
-    def fetch(self, *, url: str, blob_key: str, max_height_px: int) -> FetchResult:
+    def fetch(
+        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
+    ) -> FetchResult:
         raise RuntimeError("the API must not fetch source media; an import Job does")
 
 
 def build_app():
+    config = load_config()
     return create_app(
         pool=build_pool(os.environ["VIDREZO_DATABASE_URL"]),
         ports=Ports(
@@ -51,12 +54,20 @@ def build_app():
             # Presigning (create_multipart_upload, presign_part) is local SigV4 math and S3
             # is one of the two endpoints ADR 0002 leaves the API — legal here, unlike Mailer.
             blob_store=S3BlobStore(
-                client=boto3.client("s3"), bucket=os.environ["VIDREZO_MEDIA_BUCKET"]
+                client=boto3.client("s3"),
+                bucket=os.environ["VIDREZO_MEDIA_BUCKET"],
+                multipart_threshold_bytes=config.setting(
+                    "blob_store", "multipart_threshold_bytes"
+                ),
+                multipart_chunksize_bytes=config.setting(
+                    "blob_store", "multipart_chunksize_bytes"
+                ),
+                max_concurrency=config.setting("blob_store", "max_concurrency"),
             ),
             media=ApiHasNoMedia(),
             source_fetch=ApiHasNoSourceFetch(),
         ),
-        config=load_config(),
+        config=config,
     )
 
 
