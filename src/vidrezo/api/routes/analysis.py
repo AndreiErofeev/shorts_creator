@@ -20,6 +20,7 @@ from vidrezo.domain.analysis import (
     offerable_candidate_counts,
     quote_credits,
 )
+from vidrezo.domain.candidate import tier_for
 from vidrezo.domain.credit_ledger import BalanceWouldGoNegative, CreditEntryKind
 from vidrezo.domain.jobs import JobKind, JobStatus
 from vidrezo.ports import Ports
@@ -322,4 +323,57 @@ def confirm_analysis(
         "analysis_id": str(analysis_id),
         "analysis_cost": credits,
         "credits_charged": credits if charged else 0,
+    }
+
+
+@router.get("/{analysis_id}/candidates")
+def list_candidates(
+    source_video_id: UUID,
+    analysis_id: UUID,
+    pool: ConnectionPool = Depends(get_pool),
+    config: Config = Depends(get_config),
+    account: tuple[UUID, str] = Depends(get_current_account),
+) -> dict[str, Any]:
+    """D5: a minimal read surface -- ranked Candidates, a derived tier, and an honest
+    `requested_count`/`returned_count` (AC3: fewer than requested is stated, never
+    padded), mirroring `_offer_table`'s `note` pattern. `score` (AC2) is never in this
+    payload, in any form -- only `tier_for()`'s derived label.
+    """
+    account_id, _email = account
+    with pool.connection() as conn:
+        # Authorization: 404s the same way a source video owned by someone else does,
+        # before this Analysis's existence (or its candidate_count) is ever revealed.
+        _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
+        analysis = store.get_analysis(conn, analysis_id=analysis_id)
+        if analysis is None or analysis.source_video_id != source_video_id:
+            raise HTTPException(status_code=404, detail="Analysis not found")
+        rows = store.candidates_for_analysis(conn, analysis_id=analysis_id)
+
+    thresholds = config.setting("segmentation", "tier_thresholds")
+    candidates = [
+        {
+            "id": str(row.id),
+            "title": row.title,
+            "reason": row.reason,
+            "tier": tier_for(row.score, thresholds=thresholds),
+            "state": row.state,
+            "rank": row.rank,
+            "start_seconds": row.start_seconds,
+            "end_seconds": row.end_seconds,
+        }
+        for row in rows
+    ]
+    requested_count = analysis.candidate_count
+    returned_count = len(candidates)
+    note = None
+    if returned_count < requested_count:
+        note = config.public["copy"]["analysis"]["candidates_shortfall_template"].format(
+            returned=returned_count, requested=requested_count
+        )
+
+    return {
+        "requested_count": requested_count,
+        "returned_count": returned_count,
+        "note": note,
+        "candidates": candidates,
     }

@@ -1,0 +1,691 @@
+import copy
+import json
+from uuid import UUID
+
+import httpx
+import pytest
+
+from tests.fakes import FakeSegmentation, _fixture_raw_candidate
+from tests.test_transcription import _ready_source_video
+from tests.test_transcription import analyze as _analyze
+from vidrezo.api import store as api_store
+from vidrezo.config import Config
+from vidrezo.domain.candidate import apply_critic_extension, tier_for
+from vidrezo.engine import segmentation as segmentation_engine
+from vidrezo.jobs.runner import JobRunner
+from vidrezo.ports.segmentation import (
+    CritiqueResult,
+    MissingReasoningTokens,
+    OpenRouterSegmentation,
+    RawCandidate,
+    SegmentationResult,
+    TranscriptLine,
+    reasoning_tokens_for,
+)
+from vidrezo.ports.transcription import Word
+from vidrezo.workers.wiring import build_segmentation
+
+FIFTY_FIVE_MINUTES = 55 * 60
+
+# Re-exposed under its own name: a plain `from tests.test_transcription import analyze`
+# collides with every test below that also takes `analyze` as a parameter (ruff F811).
+analyze = _analyze
+
+
+def _confirm_with_count(client, source_video_id: str, *, candidate_count: int):
+    body = {
+        "preset": "standard",
+        "lo_seconds": 30,
+        "hi_seconds": 180,
+        "candidate_count": candidate_count,
+    }
+    return client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+
+
+def _candidates(pool, analysis_id: UUID) -> list[api_store.CandidateRow]:
+    with pool.connection() as conn:
+        return api_store.candidates_for_analysis(conn, analysis_id=analysis_id)
+
+
+def _with_segmentation_server(config: Config, **overrides) -> Config:
+    server = copy.deepcopy(config.server)
+    server["segmentation"].update(overrides)
+    return Config(public=config.public, server=server)
+
+
+def _drain_with(pool, ports, config: Config):
+    return JobRunner(pool=pool, ports=ports, config=config).drain
+
+
+class TestCandidatePersistsFullProvenance:
+    """AC1: both verbatim quotes, transcript line range, title, reason, score and full
+    provenance (model, prompt version, critic verdict, guard_moves)."""
+
+    def test_a_candidate_carries_everything_ac1_requires(
+        self, analyze, drain, clean_database, config
+    ):
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        fixture = _fixture_raw_candidate()
+        assert row.title == fixture.title
+        assert row.reason == fixture.reason
+        assert row.score == fixture.score
+        assert row.start_quote == fixture.start_quote
+        assert row.end_quote == fixture.end_quote
+        assert (row.start_line_idx, row.end_line_idx) == (0, 0)
+        assert row.start_seconds == 0.0
+        assert row.end_seconds == 1.4
+        assert row.match_start_ratio == 1.0
+        assert row.match_end_ratio == 1.0
+        assert row.snap == "quote/quote"
+        assert row.state == "proposed"
+        assert row.model == config.setting("segmentation", "active_model")
+        assert row.prompt_version == config.setting("segmentation", "prompt_version")
+        assert row.critic_verdict is None  # critic off by default (AC4)
+        assert row.guard_moves == []  # KAN-95's own column, empty in this slice (D2)
+
+    def test_the_analysis_row_records_what_segmentation_actually_ran(
+        self, analyze, drain, clean_database, config
+    ):
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        with clean_database.connection() as conn:
+            row = api_store.get_analysis(conn, analysis_id=analysis_id)
+        assert row.model == config.setting("segmentation", "active_model")
+        assert row.prompt_version == config.setting("segmentation", "prompt_version")
+        assert row.critic_enabled is False
+
+
+class TestScoreNeverAppearsInAnyApiResponse:
+    """AC2: the numeric score appears in no API response the creator can reach; only a
+    tier derived at read time from config thresholds."""
+
+    def test_the_candidates_route_never_serves_the_raw_score(self, analyze, client, drain):
+        source_video_id, analysis_id = analyze()
+        drain()
+
+        response = client.get(f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates")
+
+        assert response.status_code == 200
+        assert '"score"' not in response.text
+        # The tier label, not the number, is what's in the payload.
+        body = response.json()
+        [candidate] = body["candidates"]
+        assert "score" not in candidate
+        assert candidate["tier"] in {"best", "strong", "good"}
+
+    def test_the_tier_matches_the_configured_thresholds(
+        self, analyze, client, drain, segmentation, config
+    ):
+        thresholds = config.setting("segmentation", "tier_thresholds")
+        best_score = thresholds["best_min"]
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=0,
+                        end_idx=0,
+                        title="t",
+                        start_quote="Привет и",
+                        end_quote="добро пожаловать",
+                        reason="r",
+                        score=best_score,
+                    )
+                ]
+            )
+        ]
+        source_video_id, analysis_id = analyze()
+
+        drain()
+
+        body = client.get(
+            f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates"
+        ).json()
+        [candidate] = body["candidates"]
+        assert candidate["tier"] == tier_for(best_score, thresholds=thresholds) == "best"
+
+    def test_another_account_cannot_read_this_analysiss_candidates(
+        self, analyze, second_client, make_account, sign_in_token, drain
+    ):
+        source_video_id, analysis_id = analyze()
+        drain()
+        make_account("other@example.com")
+        second_client.post("/auth/session", json={"token": sign_in_token("other@example.com")})
+
+        response = second_client.get(
+            f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates"
+        )
+
+        assert response.status_code == 404
+
+
+class TestFewerThanRequestedIsStatedNeverPadded:
+    """AC3: returning fewer Candidates than requested is stated in the response, never
+    padded."""
+
+    def test_the_response_states_the_shortfall_and_does_not_pad(
+        self, client, sign_in_as, grant_credits, blob_store, media, drain, segmentation, config
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=5)
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        body = client.get(
+            f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates"
+        ).json()
+        assert body["requested_count"] == 5
+        assert body["returned_count"] == 1  # the fixture generator returns exactly one
+        assert len(body["candidates"]) == 1  # never padded to 5
+        assert body["note"] == config.public["copy"]["analysis"][
+            "candidates_shortfall_template"
+        ].format(returned=1, requested=5)
+
+    def test_no_shortfall_note_when_enough_are_returned(
+        self, client, sign_in_as, grant_credits, blob_store, media, drain, segmentation
+    ):
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=0,
+                        end_idx=0,
+                        title=f"t{i}",
+                        start_quote="Привет и",
+                        end_quote="добро пожаловать",
+                        reason="r",
+                        score=50,
+                    )
+                    for i in range(5)
+                ]
+            )
+        ]
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=5)
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        body = client.get(
+            f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates"
+        ).json()
+        assert (body["requested_count"], body["returned_count"]) == (5, 5)
+        assert body["note"] is None
+
+
+class TestZeroCandidatesStillSucceeds:
+    """D4: zero Candidates persists none; the Analysis (and the Source Video) still
+    succeed -- Refund-on-failure is KAN-96, not built here."""
+
+    def test_zero_candidates_persists_none_and_the_source_video_still_becomes_ready(
+        self, analyze, client, drain, clean_database, segmentation
+    ):
+        segmentation.responses = [SegmentationResult(candidates=[])]
+        source_video_id, analysis_id = analyze()
+
+        drain()
+
+        assert _candidates(clean_database, analysis_id) == []
+        assert client.get(f"/source-videos/{source_video_id}").json()["stage"] == "ready"
+        body = client.get(
+            f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates"
+        ).json()
+        assert (body["requested_count"], body["returned_count"]) == (10, 0)
+        assert body["note"]
+
+
+class TestCriticOffByDefaultAndExtendOnly:
+    """AC4: the critic is off by default, one config switch, and may only extend
+    boundaries -- never shrink them."""
+
+    def test_off_by_default_no_critique_call_is_made(self, analyze, drain, segmentation):
+        analyze()
+
+        drain()
+
+        assert segmentation.critique_calls == []
+
+    def test_when_enabled_a_widened_boundary_is_kept_and_recorded(
+        self, analyze, clean_database, ports, config, segmentation
+    ):
+        # Two lines (words_per_line=4) so the critic has somewhere to extend into.
+        words = [
+            Word(text="Первое", start=0.0, end=0.5),
+            Word(text="слово", start=0.5, end=1.0),
+            Word(text="здесь", start=1.0, end=1.5),
+            Word(text="тест", start=1.5, end=2.0),
+            Word(text="Второе", start=2.0, end=2.5),
+            Word(text="слово", start=2.5, end=3.0),
+            Word(text="тоже", start=3.0, end=3.5),
+            Word(text="тест", start=3.5, end=4.0),
+        ]
+        ports.transcription.words = words
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=1,
+                        end_idx=1,
+                        title="t",
+                        start_quote="Второе слово",
+                        end_quote="тоже тест",
+                        reason="r",
+                        score=90,
+                    )
+                ]
+            )
+        ]
+        segmentation.critique_responses = [
+            CritiqueResult(
+                start_idx=0, end_idx=1, start_quote="Первое слово", end_quote="тоже тест"
+            )
+        ]
+        custom_config = _with_segmentation_server(config, critic_enabled=True, words_per_line=4)
+
+        _source_video_id, analysis_id = analyze()
+        _drain_with(clean_database, ports, custom_config)()
+
+        assert len(segmentation.critique_calls) == 1
+        [row] = _candidates(clean_database, analysis_id)
+        assert row.start_seconds == 0.0  # extended earlier
+        assert row.end_seconds == 4.0  # unchanged
+        assert row.critic_verdict == {
+            "start_extended": True,
+            "end_extended": False,
+            "start_rejected": False,
+            "end_rejected": False,
+        }
+
+    def test_a_narrowing_proposal_is_rejected_and_the_original_boundary_kept(self):
+        """Engine-level: `critique_candidate` must not trust the LLM's proposal
+        verbatim -- a proposal that pulls the end in earlier is ignored outright."""
+        words = [
+            Word(text="Alpha", start=0.0, end=1.0),
+            Word(text="Beta", start=1.0, end=2.0),
+            Word(text="Gamma", start=2.0, end=3.0),
+            Word(text="Delta", start=3.0, end=4.0),
+        ]
+        original = segmentation_engine.MatchedCandidate(
+            chunk_index=0,
+            start_line_idx=0,
+            end_line_idx=1,
+            title="t",
+            reason="r",
+            score=50,
+            start_quote="Alpha",
+            end_quote="Delta",
+            start_seconds=0.0,
+            end_seconds=4.0,
+            match_start_ratio=1.0,
+            match_end_ratio=1.0,
+            snap="quote/quote",
+        )
+        fake = FakeSegmentation(
+            critique_responses=[
+                CritiqueResult(start_idx=0, end_idx=0, start_quote="Alpha", end_quote="Beta")
+            ]
+        )
+
+        verdict = segmentation_engine.critique_candidate(
+            segmentation=fake,
+            words=words,
+            candidate=original,
+            language="en",
+            words_per_line=2,
+        )
+
+        assert verdict.end_rejected is True
+        assert verdict.end_seconds == 4.0  # original kept, the narrowing is ignored
+        assert verdict.start_rejected is False
+        assert verdict.start_seconds == 0.0  # unchanged, not narrower either
+
+
+class TestReasoningTokensPinnedPerModel:
+    """AC5: reasoning tokens are pinned explicitly per model, for both generator and
+    critic calls, never left to the vendor's own default."""
+
+    def test_the_generator_call_carries_its_own_pinned_cap(self):
+        seen: list[httpx.Request] = []
+        body = {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "candidates": [
+                                    {
+                                        "start_idx": 0,
+                                        "end_idx": 0,
+                                        "title": "t",
+                                        "start_quote": "a b",
+                                        "end_quote": "c d",
+                                        "needs_context": "nothing",
+                                        "reason": "r",
+                                        "score": 77,
+                                    }
+                                ]
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+        adapter = OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=_recording_client("https://openrouter.ai", body, seen),
+        )
+
+        result = adapter.segment(
+            lines=[TranscriptLine(0, 0.0, 1.0, "a b c d")],
+            language="ru",
+            lo_seconds=15,
+            hi_seconds=60,
+            candidate_count=5,
+        )
+
+        [request] = seen
+        sent = json.loads(request.content)
+        assert sent["model"] == "deepseek/deepseek-v4-flash"
+        assert sent["reasoning"] == {"max_tokens": 8000}
+        [candidate] = result.candidates
+        assert candidate.score == 77
+        assert not hasattr(candidate, "needs_context")  # AC8
+
+    def test_the_critic_call_carries_its_own_smaller_cap(self):
+        seen: list[httpx.Request] = []
+        body = {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {"start_idx": 0, "end_idx": 1, "start_quote": "a", "end_quote": "d"}
+                        )
+                    }
+                }
+            ]
+        }
+        adapter = OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=_recording_client("https://openrouter.ai", body, seen),
+        )
+
+        adapter.critique(
+            lines=[TranscriptLine(0, 0.0, 1.0, "a b c d")],
+            start_idx=0,
+            end_idx=0,
+            language="ru",
+        )
+
+        [request] = seen
+        sent = json.loads(request.content)
+        assert sent["reasoning"] == {"max_tokens": 2000}
+
+    def test_a_missing_api_key_fails_the_call_instead_of_sending_it(self):
+        seen: list[httpx.Request] = []
+        adapter = OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="",
+            client=_recording_client("https://openrouter.ai", {}, seen),
+        )
+
+        with pytest.raises(RuntimeError, match="VIDREZO_OPENROUTER_API_KEY"):
+            adapter.segment(
+                lines=[TranscriptLine(0, 0.0, 1.0, "a")],
+                language="ru",
+                lo_seconds=15,
+                hi_seconds=60,
+                candidate_count=1,
+            )
+        assert seen == []
+
+    def test_a_model_with_no_pinned_budget_is_a_config_startup_error(self, config):
+        with pytest.raises(MissingReasoningTokens, match="unpinned/model"):
+            reasoning_tokens_for(
+                table=config.setting("segmentation", "reasoning_tokens"), model="unpinned/model"
+            )
+
+    def test_the_worker_refuses_to_build_the_adapter_for_an_unpinned_model(self, config):
+        bad_config = _with_segmentation_server(config, active_model="unpinned/model")
+
+        with pytest.raises(MissingReasoningTokens):
+            build_segmentation(bad_config)
+
+
+class TestTitlesAlwaysGenerated:
+    """AC6: titles are always generated and stored, regardless of any Feature Flag --
+    no invite-link Feature Flag gates Candidate creation."""
+
+    def test_a_title_is_always_persisted_with_no_feature_flags_granted(
+        self, analyze, drain, clean_database
+    ):
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        assert row.title  # non-empty, unconditionally
+
+
+class TestChunkedSourcesRankGlobally:
+    """AC7: Chunked sources rank globally across chunks -- the merge-and-sort happens
+    after every chunk's Segmentation call, not per chunk."""
+
+    def test_the_top_n_are_the_best_scores_across_every_chunk_not_per_chunk(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        clean_database,
+    ):
+        def _candidate(score: int) -> RawCandidate:
+            return RawCandidate(
+                start_idx=0,
+                end_idx=0,
+                title=f"c{score}",
+                start_quote="Привет и",
+                end_quote="добро пожаловать",
+                reason="r",
+                score=score,
+            )
+
+        segmentation.responses = [
+            SegmentationResult(candidates=[_candidate(95), _candidate(85), _candidate(10)]),
+            SegmentationResult(candidates=[_candidate(90), _candidate(80), _candidate(5)]),
+        ]
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=FIFTY_FIVE_MINUTES
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=5)
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(segmentation.calls) == 2  # one Segmentation call per chunk
+        assert [row.score for row in rows] == [95, 90, 85, 80, 10]  # global, not per-chunk
+        assert 5 not in [row.score for row in rows]  # the true bottom score is excluded
+        assert {row.chunk_index for row in rows} == {0, 1}  # both chunks contributed
+
+
+class TestNeedsContextNeverPersistedOrUsed:
+    """AC8: the generator's `needs_context` self-report is not persisted or used."""
+
+    def test_raw_candidate_has_no_needs_context_field_at_all(self):
+        candidate = RawCandidate(
+            start_idx=0,
+            end_idx=0,
+            title="t",
+            start_quote="a",
+            end_quote="b",
+            reason="r",
+            score=50,
+        )
+        assert not hasattr(candidate, "needs_context")
+
+    def test_it_is_absent_from_the_persisted_candidate_and_the_api_response(
+        self, analyze, client, drain, clean_database
+    ):
+        source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        assert not hasattr(row, "needs_context")
+        response = client.get(f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates")
+        assert "needs_context" not in response.text
+
+
+class TestQuoteMatchFallsBackToTheLineBoundary:
+    """The match/snap provenance AC1 requires: a quote that does not match above
+    threshold snaps to the line boundary instead, ratio recorded either way."""
+
+    def test_a_non_matching_quote_snaps_to_the_line(self):
+        words = [
+            Word(text="Alpha", start=0.0, end=1.0),
+            Word(text="Beta", start=1.0, end=2.0),
+            Word(text="Gamma", start=2.0, end=3.0),
+        ]
+        fake = FakeSegmentation(
+            responses=[
+                SegmentationResult(
+                    candidates=[
+                        RawCandidate(
+                            start_idx=0,
+                            end_idx=0,
+                            title="t",
+                            start_quote="zzz not present anywhere",
+                            end_quote="Gamma",
+                            reason="r",
+                            score=50,
+                        )
+                    ]
+                )
+            ]
+        )
+
+        [matched] = segmentation_engine.segment_chunk(
+            segmentation=fake,
+            words=words,
+            language="en",
+            lo_seconds=15,
+            hi_seconds=60,
+            candidate_count=5,
+            words_per_line=12,
+            chunk_index=0,
+        )
+
+        assert matched.snap == "line/quote"
+        assert matched.start_seconds == 0.0  # the line's own start, not a quote match
+        assert matched.match_start_ratio < 0.70
+
+
+class TestDegenerateCandidatesAreDroppedNotCrashed:
+    def test_a_candidate_whose_match_inverts_start_and_end_is_dropped(self):
+        words = [Word(text="Alpha", start=0.0, end=1.0), Word(text="Beta", start=1.0, end=2.0)]
+        fake = FakeSegmentation(
+            responses=[
+                SegmentationResult(
+                    candidates=[
+                        RawCandidate(
+                            start_idx=0,
+                            end_idx=0,
+                            title="t",
+                            start_quote="Beta",
+                            end_quote="Alpha",
+                            reason="r",
+                            score=50,
+                        )
+                    ]
+                )
+            ]
+        )
+
+        matched = segmentation_engine.segment_chunk(
+            segmentation=fake,
+            words=words,
+            language="en",
+            lo_seconds=15,
+            hi_seconds=60,
+            candidate_count=5,
+            words_per_line=12,
+            chunk_index=0,
+        )
+
+        assert matched == []  # dropped, not persisted, and nothing raised
+
+
+class TestCriticExtensionDomainFunction:
+    """Pure unit tests of the extend-only rule itself (D3)."""
+
+    def test_a_genuine_widening_on_both_sides_is_kept(self):
+        verdict = apply_critic_extension(
+            original_start=10.0, original_end=20.0, proposed_start=8.0, proposed_end=22.0
+        )
+        assert (verdict.start_seconds, verdict.end_seconds) == (8.0, 22.0)
+        assert (verdict.start_extended, verdict.end_extended) == (True, True)
+        assert (verdict.start_rejected, verdict.end_rejected) == (False, False)
+
+    def test_a_narrowing_on_both_sides_is_fully_rejected(self):
+        verdict = apply_critic_extension(
+            original_start=10.0, original_end=20.0, proposed_start=12.0, proposed_end=18.0
+        )
+        assert (verdict.start_seconds, verdict.end_seconds) == (10.0, 20.0)
+        assert (verdict.start_rejected, verdict.end_rejected) == (True, True)
+
+    def test_a_mixed_proposal_extends_one_side_and_rejects_the_other(self):
+        verdict = apply_critic_extension(
+            original_start=10.0, original_end=20.0, proposed_start=5.0, proposed_end=18.0
+        )
+        assert (verdict.start_seconds, verdict.end_seconds) == (5.0, 20.0)
+        assert (verdict.start_extended, verdict.end_rejected) == (True, True)
+
+
+class TestTierDomainFunction:
+    def test_boundaries_are_inclusive_at_the_minimum(self):
+        thresholds = {"best_min": 80, "strong_min": 60}
+        assert tier_for(80, thresholds=thresholds) == "best"
+        assert tier_for(79, thresholds=thresholds) == "strong"
+        assert tier_for(60, thresholds=thresholds) == "strong"
+        assert tier_for(59, thresholds=thresholds) == "good"
+        assert tier_for(0, thresholds=thresholds) == "good"
+
+
+def _recording_client(base_url: str, body: dict, seen: list[httpx.Request]) -> httpx.Client:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=body)
+
+    return httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler))

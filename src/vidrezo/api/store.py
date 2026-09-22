@@ -13,6 +13,7 @@ from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
 from vidrezo.config import Config
+from vidrezo.domain.candidate import CandidateState
 from vidrezo.domain.credit_ledger import (
     BELOW_ZERO_SQLSTATE,
     BalanceWouldGoNegative,
@@ -287,9 +288,7 @@ def get_source_video(conn: Connection, *, source_video_id: UUID) -> SourceVideoR
 
 def update_source_video_language(conn: Connection, *, source_video_id: UUID, language: str) -> None:
     """The creator's correction (PATCH /source-videos/{id}); overwrites whatever ASR found."""
-    conn.execute(
-        "UPDATE source_video SET language = %s WHERE id = %s", (language, source_video_id)
-    )
+    conn.execute("UPDATE source_video SET language = %s WHERE id = %s", (language, source_video_id))
 
 
 def record_detected_language(conn: Connection, *, source_video_id: UUID, language: str) -> None:
@@ -842,8 +841,9 @@ def feature_flags_for_account(conn: Connection, *, account_id: UUID) -> list[str
 # --- Analysis (KAN-92) --------------------------------------------------------------
 # D1: a minimal row (id, account_id, source_video_id, window, preset, candidate_count,
 # state, created_at) — the Charge's reference_id points here, not at the enqueued Job.
-# model/prompt_version/critic/rerun_count (spec-mvp.md's eventual shape) belong to
-# slice 07/KAN-93 and must not appear here.
+# model/prompt_version/critic_enabled (spec-mvp.md's eventual shape) are KAN-94's own
+# addition (0015_candidate.sql) — nullable, since confirm-time still does not know them;
+# the Analysis Job's segmentation phase fills them in once it actually runs.
 
 
 @dataclass(frozen=True)
@@ -857,6 +857,9 @@ class AnalysisRow:
     candidate_count: int
     state: str
     created_at: datetime
+    model: str | None
+    prompt_version: str | None
+    critic_enabled: bool | None
 
 
 def insert_analysis(
@@ -893,10 +896,29 @@ def insert_analysis(
 def get_analysis(conn: Connection, *, analysis_id: UUID) -> AnalysisRow | None:
     row = conn.execute(
         "SELECT id, account_id, source_video_id, preset, clip_lo_seconds, clip_hi_seconds,"
-        " candidate_count, state, created_at FROM analysis WHERE id = %s",
+        " candidate_count, state, created_at, model, prompt_version, critic_enabled"
+        " FROM analysis WHERE id = %s",
         (analysis_id,),
     ).fetchone()
     return AnalysisRow(*row) if row else None
+
+
+def record_segmentation_params(
+    conn: Connection,
+    *,
+    analysis_id: UUID,
+    model: str,
+    prompt_version: str,
+    critic_enabled: bool,
+) -> None:
+    """Written once, when the Analysis Job's segmentation phase actually runs (never at
+    confirm time) -- so it is set even on a zero-Candidate outcome, which is how the
+    Candidates route can say "0 of N" rather than leave the creator wondering whether
+    Segmentation ran at all."""
+    conn.execute(
+        "UPDATE analysis SET model = %s, prompt_version = %s, critic_enabled = %s WHERE id = %s",
+        (model, prompt_version, critic_enabled, analysis_id),
+    )
 
 
 @dataclass(frozen=True)
@@ -1019,3 +1041,108 @@ def add_job_vendor_cost(conn: Connection, *, job_id: UUID, microcents: int) -> N
         "UPDATE job SET vendor_cost_microcents = vendor_cost_microcents + %s WHERE id = %s",
         (microcents, job_id),
     )
+
+
+# --- Candidates (KAN-94) ------------------------------------------------------------
+# D2: start_seconds/end_seconds are the raw quote-to-word-timestamp match, with no guard
+# chain applied yet (KAN-95 owns the 0.15s pad, duration clamp, dedupe, pause/scene-change
+# snap on top of these). `rank` is the global cross-chunk order Segmentation produced —
+# persisted rather than re-derived from score at read time, since AC2 forbids the score
+# itself from ever answering that question again.
+
+
+@dataclass(frozen=True)
+class CandidateRow:
+    id: UUID
+    analysis_id: UUID
+    chunk_index: int
+    rank: int
+    start_line_idx: int
+    end_line_idx: int
+    title: str
+    reason: str
+    score: int
+    start_quote: str
+    end_quote: str
+    start_seconds: float
+    end_seconds: float
+    match_start_ratio: float
+    match_end_ratio: float
+    snap: str
+    state: str
+    model: str
+    prompt_version: str
+    critic_verdict: dict[str, Any] | None
+    guard_moves: list[dict[str, Any]]
+    created_at: datetime
+
+
+def insert_candidate(
+    conn: Connection,
+    *,
+    candidate_id: UUID,
+    analysis_id: UUID,
+    chunk_index: int,
+    rank: int,
+    start_line_idx: int,
+    end_line_idx: int,
+    title: str,
+    reason: str,
+    score: int,
+    start_quote: str,
+    end_quote: str,
+    start_seconds: float,
+    end_seconds: float,
+    match_start_ratio: float,
+    match_end_ratio: float,
+    snap: str,
+    model: str,
+    prompt_version: str,
+    critic_verdict: dict[str, Any] | None,
+    guard_moves: list[dict[str, Any]],
+    now: datetime,
+) -> None:
+    conn.execute(
+        "INSERT INTO candidate (id, analysis_id, chunk_index, rank, start_line_idx,"
+        " end_line_idx, title, reason, score, start_quote, end_quote, start_seconds,"
+        " end_seconds, match_start_ratio, match_end_ratio, snap, state, model,"
+        " prompt_version, critic_verdict, guard_moves, created_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,"
+        " %s, %s, %s, %s, %s)",
+        (
+            candidate_id,
+            analysis_id,
+            chunk_index,
+            rank,
+            start_line_idx,
+            end_line_idx,
+            title,
+            reason,
+            score,
+            start_quote,
+            end_quote,
+            start_seconds,
+            end_seconds,
+            match_start_ratio,
+            match_end_ratio,
+            snap,
+            CandidateState.PROPOSED,
+            model,
+            prompt_version,
+            Jsonb(critic_verdict) if critic_verdict is not None else None,
+            Jsonb(guard_moves),
+            now,
+        ),
+    )
+
+
+def candidates_for_analysis(conn: Connection, *, analysis_id: UUID) -> list[CandidateRow]:
+    rows = conn.execute(
+        "SELECT id, analysis_id, chunk_index, rank, start_line_idx, end_line_idx, title,"
+        " reason, score, start_quote, end_quote, start_seconds, end_seconds,"
+        " match_start_ratio, match_end_ratio, snap, state, model, prompt_version,"
+        " critic_verdict, guard_moves, created_at"
+        " FROM candidate WHERE analysis_id = %s ORDER BY rank",
+        (analysis_id,),
+    ).fetchall()
+    return [CandidateRow(*row) for row in rows]

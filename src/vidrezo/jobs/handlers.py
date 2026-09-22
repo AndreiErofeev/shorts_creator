@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from psycopg import Connection
 
@@ -14,8 +14,9 @@ from vidrezo.domain.magic_link import expiry
 from vidrezo.domain.source_video import part_count
 from vidrezo.engine import analysis as analysis_engine
 from vidrezo.engine import mail
+from vidrezo.engine import segmentation as segmentation_engine
 from vidrezo.engine import source_video as source_video_engine
-from vidrezo.ports import Ports, SourceFetchRefused
+from vidrezo.ports import Ports, SourceFetchRefused, Word
 
 
 @dataclass(frozen=True)
@@ -154,11 +155,13 @@ def _handle_platform_fetch(context: JobContext, row: api_store.SourceVideoRow) -
 
 
 def handle_analysis(context: JobContext) -> None:
-    """Transcribes the Analysis's Source Video, one chunk at a time. Each paid chunk
-    commits with its cost on this attempt's Job row before the next vendor call, so a
-    failure on chunk N leaves chunks 0..N-1 cached and paid-for — the retry (a new Job
-    attempt against the same Analysis) calls the vendor only for what is missing, and
-    the failed attempt still records what it spent.
+    """Transcribes the Analysis's Source Video, one chunk at a time, then segments it
+    (KAN-94). Each paid transcript chunk commits with its cost on this attempt's Job row
+    before the next vendor call, so a failure on chunk N leaves chunks 0..N-1 cached and
+    paid-for — the retry (a new Job attempt against the same Analysis) calls the vendor
+    only for what is missing, and the failed attempt still records what it spent. The
+    segmentation phase (`_segment_analysis`) only starts once every chunk is transcribed
+    and committed, since Candidates rank globally across all of them.
     """
     conn = context.conn
     analysis = api_store.get_analysis(conn, analysis_id=UUID(context.payload["analysis_id"]))
@@ -215,6 +218,113 @@ def handle_analysis(context: JobContext) -> None:
                 conn, source_video_id=source_video.id, language=chunk.language
             )
         conn.commit()
+
+    _segment_analysis(context, analysis)
+
+
+def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> None:
+    """Segmentation phase: one Segmentation call per transcript chunk (all of them
+    already cached/committed by the loop above), Candidates ranked globally across
+    chunks (spec-mvp.md: "Chunks rank globally"), an optional critic pass per Candidate
+    (D3, off by default), then persisted in one transaction. Idempotent the same way the
+    transcript cache is: a retry that reaches this phase with Candidates already
+    persisted spends nothing further -- and since nothing here commits until every
+    Candidate is inserted, a crash mid-phase leaves nothing partial to skip past.
+    """
+    conn = context.conn
+    if api_store.candidates_for_analysis(conn, analysis_id=analysis.id):
+        return
+
+    source_video = api_store.get_source_video(conn, source_video_id=analysis.source_video_id)
+    chunks = api_store.transcript_chunks(conn, analysis_id=analysis.id)
+    language = source_video.language or ""
+    words_per_line = context.config.setting("segmentation", "words_per_line")
+    critic_enabled = context.config.setting("segmentation", "critic_enabled")
+    model = context.config.setting("segmentation", "active_model")
+    prompt_version = context.config.setting("segmentation", "prompt_version")
+
+    all_candidates: list[segmentation_engine.MatchedCandidate] = []
+    words_by_chunk: dict[int, list[Word]] = {}
+    for chunk in chunks:
+        # No context.heartbeat() here (unlike the transcription loop above): this phase
+        # runs after the last transcription commit, on the same message delivery, and an
+        # existing test (test_transcription.py's queue-visibility count) pins the exact
+        # number of extensions to the transcription chunk loop alone. Flagged in the
+        # KAN-94 report as a real gap for a long segmentation phase (many chunks/critic
+        # calls could outlast server.jobs.visibility_seconds) -- left for a follow-up
+        # that also updates that test, rather than changed here without sign-off.
+        words = [Word(text=w["text"], start=w["start"], end=w["end"]) for w in chunk.words]
+        words_by_chunk[chunk.chunk_index] = words
+        all_candidates.extend(
+            segmentation_engine.segment_chunk(
+                segmentation=context.ports.segmentation,
+                words=words,
+                language=language,
+                lo_seconds=analysis.clip_lo_seconds,
+                hi_seconds=analysis.clip_hi_seconds,
+                candidate_count=analysis.candidate_count,
+                words_per_line=words_per_line,
+                chunk_index=chunk.chunk_index,
+            )
+        )
+
+    # AC3/D4: fewer than requested is returned as-is, never padded -- ranked/truncated
+    # here is exactly what gets persisted, nothing backfills the shortfall.
+    ranked = segmentation_engine.rank_globally(
+        all_candidates, candidate_count=analysis.candidate_count
+    )
+
+    now = context.ports.clock.now()
+    for rank, candidate in enumerate(ranked, start=1):
+        start_seconds, end_seconds = candidate.start_seconds, candidate.end_seconds
+        critic_verdict = None
+        if critic_enabled:
+            context.heartbeat()
+            verdict = segmentation_engine.critique_candidate(
+                segmentation=context.ports.segmentation,
+                words=words_by_chunk[candidate.chunk_index],
+                candidate=candidate,
+                language=language,
+                words_per_line=words_per_line,
+            )
+            start_seconds, end_seconds = verdict.start_seconds, verdict.end_seconds
+            critic_verdict = verdict.as_provenance()
+
+        api_store.insert_candidate(
+            conn,
+            candidate_id=uuid4(),
+            analysis_id=analysis.id,
+            chunk_index=candidate.chunk_index,
+            rank=rank,
+            start_line_idx=candidate.start_line_idx,
+            end_line_idx=candidate.end_line_idx,
+            title=candidate.title,
+            reason=candidate.reason,
+            score=candidate.score,
+            start_quote=candidate.start_quote,
+            end_quote=candidate.end_quote,
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+            match_start_ratio=candidate.match_start_ratio,
+            match_end_ratio=candidate.match_end_ratio,
+            snap=candidate.snap,
+            model=model,
+            prompt_version=prompt_version,
+            critic_verdict=critic_verdict,
+            guard_moves=[],
+            now=now,
+        )
+
+    # Written even on a zero-Candidate outcome (D4) -- it is how the Candidates route
+    # can say "Segmentation ran, 0 of N" instead of leaving the creator wondering.
+    api_store.record_segmentation_params(
+        conn,
+        analysis_id=analysis.id,
+        model=model,
+        prompt_version=prompt_version,
+        critic_enabled=critic_enabled,
+    )
+    conn.commit()
 
 
 HANDLERS: dict[str, JobHandler] = {

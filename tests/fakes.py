@@ -12,6 +12,12 @@ from vidrezo.ports.blob_store import NoSuchUpload
 from vidrezo.ports.mailer import Mail
 from vidrezo.ports.media import AudioChunk, ProbeResult
 from vidrezo.ports.queue import QueueMessage
+from vidrezo.ports.segmentation import (
+    CritiqueResult,
+    RawCandidate,
+    SegmentationResult,
+    TranscriptLine,
+)
 from vidrezo.ports.source_fetch import FetchResult, SourceFetchRefused
 from vidrezo.ports.transcription import TranscriptionResult, Word
 
@@ -207,9 +213,7 @@ class FakeSourceFetch:
         )
     )
 
-    def fetch(
-        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
-    ) -> FetchResult:
+    def fetch(self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int) -> FetchResult:
         self.calls.append(
             {
                 "url": url,
@@ -269,3 +273,75 @@ class FakeTranscription:
             vendor_cost_microcents=self.vendor_cost_microcents,
             cost_source="vendor",
         )
+
+
+# --- Segmentation (KAN-94) ---------------------------------------------------------
+
+
+def _fixture_raw_candidate() -> RawCandidate:
+    """Matches `_fixture_words()` above: "Привет и" pins the start, "добро пожаловать"
+    the end, both inside the one line four words makes at the default words_per_line."""
+    return RawCandidate(
+        start_idx=0,
+        end_idx=0,
+        title="Тестовый заголовок",
+        start_quote="Привет и",
+        end_quote="добро пожаловать",
+        reason="Обоснование",
+        score=85,
+    )
+
+
+@dataclass
+class FakeSegmentation:
+    """Scriptable Segmentation port. `responses` scripts `segment()`'s return value by
+    call index (one call per transcript chunk across a whole test, 0-based; the last
+    entry repeats for calls beyond the list, same shape as FakeTranscription's `words`).
+    `critique_responses` does the same for `critique()` -- left empty, `critique()`
+    echoes back the boundary it was given (no extension proposed). `fail_on_calls`
+    (1-based, counted across `segment()` calls only) raises instead of returning.
+    `calls`/`critique_calls` record every invocation's arguments for assertion."""
+
+    responses: list[SegmentationResult] = field(
+        default_factory=lambda: [SegmentationResult(candidates=[_fixture_raw_candidate()])]
+    )
+    critique_responses: list[CritiqueResult] = field(default_factory=list)
+    fail_on_calls: set[int] = field(default_factory=set)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    critique_calls: list[dict[str, Any]] = field(default_factory=list)
+
+    def segment(
+        self,
+        *,
+        lines: list[TranscriptLine],
+        language: str,
+        lo_seconds: int,
+        hi_seconds: int,
+        candidate_count: int,
+    ) -> SegmentationResult:
+        self.calls.append(
+            {
+                "lines": lines,
+                "language": language,
+                "lo_seconds": lo_seconds,
+                "hi_seconds": hi_seconds,
+                "candidate_count": candidate_count,
+            }
+        )
+        if len(self.calls) in self.fail_on_calls:
+            raise RuntimeError("segmentation vendor returned 503")
+        index = min(len(self.calls) - 1, len(self.responses) - 1)
+        return self.responses[index]
+
+    def critique(
+        self, *, lines: list[TranscriptLine], start_idx: int, end_idx: int, language: str
+    ) -> CritiqueResult:
+        self.critique_calls.append(
+            {"lines": lines, "start_idx": start_idx, "end_idx": end_idx, "language": language}
+        )
+        if not self.critique_responses:
+            return CritiqueResult(
+                start_idx=start_idx, end_idx=end_idx, start_quote="", end_quote=""
+            )
+        index = min(len(self.critique_calls) - 1, len(self.critique_responses) - 1)
+        return self.critique_responses[index]

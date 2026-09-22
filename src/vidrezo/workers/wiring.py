@@ -11,12 +11,14 @@ from vidrezo.db import build_pool as build_db_pool
 from vidrezo.ports import (
     FfmpegMedia,
     HttpTranscription,
+    OpenRouterSegmentation,
     Ports,
     S3BlobStore,
     SmtpMailer,
     SqsJobQueue,
     SystemClock,
     YtDlpSourceFetch,
+    reasoning_tokens_for,
     vendor_profile_from_config,
 )
 
@@ -36,6 +38,28 @@ def build_transcription(config: Config) -> HttpTranscription:
         client=httpx.Client(
             base_url=profile.base_url,
             timeout=config.setting("transcription", "request_timeout_seconds"),
+        ),
+    )
+
+
+def build_segmentation(config: Config) -> OpenRouterSegmentation:
+    import httpx
+
+    model = config.setting("segmentation", "active_model")
+    generator_tokens, critic_tokens = reasoning_tokens_for(
+        table=config.setting("segmentation", "reasoning_tokens"), model=model
+    )
+    api_key_env = config.setting("segmentation", "api_key_env")
+    return OpenRouterSegmentation(
+        model=model,
+        generator_reasoning_tokens=generator_tokens,
+        critic_reasoning_tokens=critic_tokens,
+        api_key_env=api_key_env,
+        # .get: every worker builds every port; only the Analysis worker needs this key.
+        api_key=os.environ.get(api_key_env, ""),
+        client=httpx.Client(
+            base_url=config.setting("segmentation", "base_url"),
+            timeout=config.setting("segmentation", "request_timeout_seconds"),
         ),
     )
 
@@ -69,4 +93,5 @@ def build_ports(config: Config) -> Ports:
         media=FfmpegMedia(blob_store=blob_store),
         source_fetch=YtDlpSourceFetch(blob_store=blob_store),
         transcription=build_transcription(config),
+        segmentation=build_segmentation(config),
     )

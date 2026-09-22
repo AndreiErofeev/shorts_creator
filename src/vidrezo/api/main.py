@@ -12,6 +12,12 @@ from vidrezo.db import build_pool
 from vidrezo.ports import Ports, S3BlobStore, SqsJobQueue, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer
 from vidrezo.ports.media import AudioChunk, Media, ProbeResult
+from vidrezo.ports.segmentation import (
+    CritiqueResult,
+    Segmentation,
+    SegmentationResult,
+    TranscriptLine,
+)
 from vidrezo.ports.source_fetch import FetchResult, SourceFetch
 from vidrezo.ports.transcription import Transcription, TranscriptionResult
 
@@ -46,9 +52,7 @@ class ApiHasNoSourceFetch(SourceFetch):
     """yt-dlp egress is exactly the vendor call ADR 0002 keeps off the API; the import
     Job's handler fetches, not the API (KAN-91 D6)."""
 
-    def fetch(
-        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
-    ) -> FetchResult:
+    def fetch(self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int) -> FetchResult:
         raise RuntimeError("the API must not fetch source media; an import Job does")
 
 
@@ -64,6 +68,26 @@ class ApiHasNoTranscription(Transcription):
         prompt: str | None,
     ) -> TranscriptionResult:
         raise RuntimeError("the API must not transcribe; an Analysis Job does")
+
+
+class ApiHasNoSegmentation(Segmentation):
+    """OpenRouter is a vendor call ADR 0002 keeps off the API; the Analysis Job segments."""
+
+    def segment(
+        self,
+        *,
+        lines: list[TranscriptLine],
+        language: str,
+        lo_seconds: int,
+        hi_seconds: int,
+        candidate_count: int,
+    ) -> SegmentationResult:
+        raise RuntimeError("the API must not segment; an Analysis Job does")
+
+    def critique(
+        self, *, lines: list[TranscriptLine], start_idx: int, end_idx: int, language: str
+    ) -> CritiqueResult:
+        raise RuntimeError("the API must not segment; an Analysis Job does")
 
 
 def build_app():
@@ -83,17 +107,14 @@ def build_app():
             blob_store=S3BlobStore(
                 client=boto3.client("s3"),
                 bucket=os.environ["VIDREZO_MEDIA_BUCKET"],
-                multipart_threshold_bytes=config.setting(
-                    "blob_store", "multipart_threshold_bytes"
-                ),
-                multipart_chunksize_bytes=config.setting(
-                    "blob_store", "multipart_chunksize_bytes"
-                ),
+                multipart_threshold_bytes=config.setting("blob_store", "multipart_threshold_bytes"),
+                multipart_chunksize_bytes=config.setting("blob_store", "multipart_chunksize_bytes"),
                 max_concurrency=config.setting("blob_store", "max_concurrency"),
             ),
             media=ApiHasNoMedia(),
             source_fetch=ApiHasNoSourceFetch(),
             transcription=ApiHasNoTranscription(),
+            segmentation=ApiHasNoSegmentation(),
         ),
         config=config,
     )

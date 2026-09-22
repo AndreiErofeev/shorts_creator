@@ -53,6 +53,14 @@ export type AnalysisCopy = {
   request_credits_cta: string;
   confirm_failed: string;
   preset_labels: Record<string, string>;
+  // KAN-94: the Candidates list on the same screen, once Segmentation has run.
+  candidates_title: string;
+  candidates_empty: string;
+  // Server-rendered with {returned}/{requested} already interpolated (AC3) — read
+  // straight off the candidates response's own `note`, not built from this template
+  // client-side; kept here only so /config's completeness tests can pin it exists.
+  candidates_shortfall_template: string;
+  tier_labels: Record<string, string>;
 };
 
 export type SourceVideoLanguageCopy = {

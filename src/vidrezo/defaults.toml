@@ -117,11 +117,23 @@ invalid_request = "That request doesn't make sense for this Analysis."
 insufficient_balance = "You need {credits_required} Credits for this Analysis, but you have {balance}. You are short {shortfall}."
 request_credits_cta = "Request more Credits"
 confirm_failed = "We could not reach Vidrezo just then. Try again."
+# KAN-94 AC3: rendered whenever returned_count < requested_count -- never padded, so the
+# tier labels below stay honest about what the engine would actually stand behind.
+candidates_shortfall_template = "Found {returned} of {requested} requested candidates."
+candidates_title = "Candidates"
+candidates_empty = "No candidates yet."
 
 [public.copy.analysis.preset_labels]
 short = "Short"
 standard = "Standard"
 long = "Long"
+
+# KAN-94 AC2: the score itself is never rendered -- only this label, keyed by the tier
+# tier_for() derives server-side from [server.segmentation.tier_thresholds].
+[public.copy.analysis.tier_labels]
+best = "Best"
+strong = "Strong"
+good = "Good"
 
 [public.copy.source_video_language]
 label = "Spoken language"
@@ -312,6 +324,34 @@ rate_cents_per_hour = 11.1
 [server.transcription.vendors.groq.extra_form_fields]
 response_format = "verbose_json"
 "timestamp_granularities[]" = "word"
+
+# KAN-94 (ADR 0003): DeepSeek V4 Flash as both generator and critic, through OpenRouter.
+# One vendor, one adapter -- model and critic are config switches (D7), not a
+# multi-vendor VendorProfile like transcription's.
+[server.segmentation]
+active_model = "deepseek/deepseek-v4-flash"
+# ADR 0003: off by default; when on it may only extend a Candidate's boundaries.
+critic_enabled = false
+# Coupled to ports/segmentation.py's PROMPT/CRITIC_PROMPT constants -- bump both together.
+prompt_version = "v2"
+api_key_env = "VIDREZO_OPENROUTER_API_KEY"
+base_url = "https://openrouter.ai"
+request_timeout_seconds = 600
+# Whisper gives words, not sentences (KAN-93) -- lines for the prompt/quote-match window
+# are fixed-size word batches, this many words each.
+words_per_line = 12
+
+# AC2: tier is derived at read time from these, never the score itself.
+[server.segmentation.tier_thresholds]
+best_min = 80
+strong_min = 60
+
+# ADR 0003: "reasoning tokens are pinned explicitly per model" -- a model absent here is
+# a config/startup error (workers/wiring.py's build_segmentation), never a silent,
+# vendor-default, unbounded call.
+[server.segmentation.reasoning_tokens."deepseek/deepseek-v4-flash"]
+generator = 8000
+critic = 2000
 
 [server.mail.magic_link]
 subject = "Your Vidrezo sign-in link"
