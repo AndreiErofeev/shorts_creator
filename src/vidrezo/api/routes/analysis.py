@@ -209,9 +209,8 @@ def confirm_analysis(
                 # mints `attempt + 1` once the latest attempt is FAILED, which KAN-89
                 # needs so a failed import can be retried; inheriting that licence here
                 # made a FAILED Job read as "no Analysis exists yet" and charged the
-                # account a second time for work it had already bought. Reachable with
-                # no new code: nothing handles `JobKind.ANALYSIS` yet (KAN-93), so the
-                # runner raises `KeyError` on the first drain and marks the Job FAILED.
+                # account a second time for work it had already bought. Reachable
+                # whenever transcription fails (a vendor error, a worker crash).
                 #
                 # A FAILED attempt is paid-for work that did not run, so it earns a
                 # fresh attempt against the same Analysis -- never a second Charge.

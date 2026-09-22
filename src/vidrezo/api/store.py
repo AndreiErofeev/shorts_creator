@@ -99,8 +99,7 @@ def get_or_create_account(
     ).fetchone()
     if existing is None:
         raise RuntimeError(
-            f"account for {email!r} exists but is not active — cannot redeem an"
-            " Invite Link into it"
+            f"account for {email!r} exists but is not active — cannot redeem an Invite Link into it"
         )
     return existing[0], False
 
@@ -234,6 +233,7 @@ class SourceVideoRow:
     source_url: str | None
     duration_seconds: float | None
     receive_failed_reason: str | None
+    language: str | None
 
 
 def insert_source_video(
@@ -278,11 +278,27 @@ def insert_source_video(
 def get_source_video(conn: Connection, *, source_video_id: UUID) -> SourceVideoRow | None:
     row = conn.execute(
         "SELECT id, account_id, kind, filename, declared_bytes, blob_key, upload_id,"
-        " platform, source_url, duration_seconds, receive_failed_reason"
+        " platform, source_url, duration_seconds, receive_failed_reason, language"
         " FROM source_video WHERE id = %s",
         (source_video_id,),
     ).fetchone()
     return SourceVideoRow(*row) if row else None
+
+
+def update_source_video_language(conn: Connection, *, source_video_id: UUID, language: str) -> None:
+    """The creator's correction (PATCH /source-videos/{id}); overwrites whatever ASR found."""
+    conn.execute(
+        "UPDATE source_video SET language = %s WHERE id = %s", (language, source_video_id)
+    )
+
+
+def record_detected_language(conn: Connection, *, source_video_id: UUID, language: str) -> None:
+    """ASR's detection fills the column only while it is empty, so it never overwrites a
+    creator's correction made before or during the Analysis (D2)."""
+    conn.execute(
+        "UPDATE source_video SET language = %s WHERE id = %s AND language IS NULL",
+        (language, source_video_id),
+    )
 
 
 def record_probe_result(
@@ -905,3 +921,101 @@ def job_by_idempotency_key(
         (kind, idempotency_key),
     ).fetchone()
     return JobIdempotencyRow(*row) if row else None
+
+
+# --- Transcription (KAN-93) -------------------------------------------------
+
+
+def latest_analysis_job_for_source_video(
+    conn: Connection, *, source_video_id: UUID
+) -> LatestJobRow | None:
+    """The most recently queued Analysis Job across every Analysis of this Source Video —
+    `latest_job_for` sees only the Import Job (reference_type="source_video")."""
+    row = conn.execute(
+        "SELECT job.kind, job.status FROM job JOIN analysis ON analysis.id = job.reference_id"
+        " WHERE job.reference_type = 'analysis' AND analysis.source_video_id = %s"
+        " ORDER BY job.queued_at DESC, job.seq DESC LIMIT 1",
+        (source_video_id,),
+    ).fetchone()
+    return LatestJobRow(kind=row[0], status=row[1]) if row else None
+
+
+@dataclass(frozen=True)
+class TranscriptChunkRow:
+    chunk_index: int
+    start_seconds: float
+    end_seconds: float
+    language: str
+    words: list[dict[str, Any]]  # [{text, start, end}], absolute seconds
+    vendor_cost_microcents: int
+    cost_source: str
+    job_id: UUID
+    created_at: datetime
+    expires_at: datetime
+
+
+def transcript_chunks(conn: Connection, *, analysis_id: UUID) -> list[TranscriptChunkRow]:
+    rows = conn.execute(
+        "SELECT chunk_index, start_seconds, end_seconds, language, words,"
+        " vendor_cost_microcents, cost_source, job_id, created_at, expires_at"
+        " FROM transcript WHERE analysis_id = %s ORDER BY chunk_index",
+        (analysis_id,),
+    ).fetchall()
+    return [TranscriptChunkRow(*row) for row in rows]
+
+
+def transcript_chunk_windows(
+    conn: Connection, *, analysis_id: UUID
+) -> dict[int, tuple[float, float]]:
+    """chunk_index -> (start, end) of what is already paid for, without the words."""
+    rows = conn.execute(
+        "SELECT chunk_index, start_seconds, end_seconds FROM transcript WHERE analysis_id = %s",
+        (analysis_id,),
+    ).fetchall()
+    return {index: (start, end) for index, start, end in rows}
+
+
+def delete_transcript_chunks(conn: Connection, *, analysis_id: UUID) -> None:
+    conn.execute("DELETE FROM transcript WHERE analysis_id = %s", (analysis_id,))
+
+
+def insert_transcript_chunk(
+    conn: Connection,
+    *,
+    analysis_id: UUID,
+    chunk_index: int,
+    start_seconds: float,
+    end_seconds: float,
+    language: str,
+    words: list[dict[str, Any]],
+    vendor_cost_microcents: int,
+    cost_source: str,
+    job_id: UUID,
+    now: datetime,
+    expires_at: datetime,
+) -> None:
+    conn.execute(
+        "INSERT INTO transcript (analysis_id, chunk_index, start_seconds, end_seconds,"
+        " language, words, vendor_cost_microcents, cost_source, job_id, created_at, expires_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            analysis_id,
+            chunk_index,
+            start_seconds,
+            end_seconds,
+            language,
+            Jsonb(words),
+            vendor_cost_microcents,
+            cost_source,
+            job_id,
+            now,
+            expires_at,
+        ),
+    )
+
+
+def add_job_vendor_cost(conn: Connection, *, job_id: UUID, microcents: int) -> None:
+    conn.execute(
+        "UPDATE job SET vendor_cost_microcents = vendor_cost_microcents + %s WHERE id = %s",
+        (microcents, job_id),
+    )

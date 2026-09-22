@@ -55,6 +55,14 @@ export type AnalysisCopy = {
   preset_labels: Record<string, string>;
 };
 
+export type SourceVideoLanguageCopy = {
+  label: string;
+  detected_note: string;
+  not_detected: string;
+  save_failed: string;
+  unsupported: string;
+};
+
 export type AnalysisPreset = {
   lo_seconds: number;
   hi_seconds: number;
@@ -69,11 +77,16 @@ export type AppConfig = {
     source_video: SourceVideoCopy;
     account: AccountCopy;
     analysis: AnalysisCopy;
+    source_video_language: SourceVideoLanguageCopy;
   };
   source_video: {
     part_size_bytes: number;
     poll_interval_ms: number;
     max_resume_attempts: number;
+  };
+  source_video_language: {
+    // ISO 639-1 code -> label; the PATCH route accepts only these keys.
+    options: Record<string, string>;
   };
   analysis: {
     // typical_clip_seconds and the absolute 15s/300s clamp are server-only (D4) — the

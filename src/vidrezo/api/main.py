@@ -11,8 +11,9 @@ from vidrezo.config import load_config
 from vidrezo.db import build_pool
 from vidrezo.ports import Ports, S3BlobStore, SqsJobQueue, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer
-from vidrezo.ports.media import Media, ProbeResult
+from vidrezo.ports.media import AudioChunk, Media, ProbeResult
 from vidrezo.ports.source_fetch import FetchResult, SourceFetch
+from vidrezo.ports.transcription import Transcription, TranscriptionResult
 
 
 class ApiHasNoMailer(Mailer):
@@ -28,6 +29,18 @@ class ApiHasNoMedia(Media):
     def probe(self, key: str) -> ProbeResult:
         raise RuntimeError("the API must not probe media; an import Job does")
 
+    def extract_audio_chunk(
+        self,
+        key: str,
+        *,
+        start_seconds: float,
+        duration_seconds: float,
+        sample_rate_hz: int,
+        channels: int,
+        bitrate_bps: int,
+    ) -> AudioChunk:
+        raise RuntimeError("the API must not extract audio; an Analysis Job does")
+
 
 class ApiHasNoSourceFetch(SourceFetch):
     """yt-dlp egress is exactly the vendor call ADR 0002 keeps off the API; the import
@@ -37,6 +50,20 @@ class ApiHasNoSourceFetch(SourceFetch):
         self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
     ) -> FetchResult:
         raise RuntimeError("the API must not fetch source media; an import Job does")
+
+
+class ApiHasNoTranscription(Transcription):
+    """ASR is a vendor call ADR 0002 keeps off the API; the Analysis Job transcribes."""
+
+    def transcribe(
+        self,
+        *,
+        audio: bytes,
+        audio_duration_seconds: float,
+        language_hint: str | None,
+        prompt: str | None,
+    ) -> TranscriptionResult:
+        raise RuntimeError("the API must not transcribe; an Analysis Job does")
 
 
 def build_app():
@@ -66,6 +93,7 @@ def build_app():
             ),
             media=ApiHasNoMedia(),
             source_fetch=ApiHasNoSourceFetch(),
+            transcription=ApiHasNoTranscription(),
         ),
         config=config,
     )

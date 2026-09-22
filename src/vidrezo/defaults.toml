@@ -123,6 +123,28 @@ short = "Short"
 standard = "Standard"
 long = "Long"
 
+[public.copy.source_video_language]
+label = "Spoken language"
+detected_note = "Detected automatically. Change it if we got it wrong."
+not_detected = "Not detected yet"
+save_failed = "We could not save the language just then. Try again."
+unsupported = "We do not support that language."
+
+# KAN-93: the languages a creator can pick when correcting ASR's detection, keyed by the
+# ISO 639-1 code ASR itself reports. The override route accepts only these keys.
+[public.source_video_language.options]
+en = "English"
+ru = "Русский"
+uk = "Українська"
+es = "Español"
+pt = "Português"
+de = "Deutsch"
+fr = "Français"
+it = "Italiano"
+tr = "Türkçe"
+pl = "Polski"
+kk = "Қазақша"
+
 [public.copy.account]
 title = "Your account"
 balance_label = "Credit balance"
@@ -216,6 +238,80 @@ typical_clip_seconds = 60
 
 [server.analysis.presets.long]
 typical_clip_seconds = 120
+
+[server.transcription]
+# KAN-93. The chunk threshold is DERIVED (red-team F8), never configured directly:
+# floor(vendor_byte_cap_bytes x (1 - chunk_threshold_margin_ratio) / (encode_bitrate_bps / 8))
+# = 2,968 s (~49.5 min) at these values, so a 55-minute source chunks.
+active_vendor = "deepinfra"
+# UNVERIFIED for DeepInfra: 25 MB is OpenAI's and Groq's documented cap; DeepInfra
+# documents none. Kept because an over-tight cap only over-chunks. Probe before production.
+vendor_byte_cap_bytes = 25000000
+chunk_threshold_margin_ratio = 0.05
+# F9: must be >= server.analysis.absolute_hi_seconds (the length-window maximum), or a
+# Clip longer than the overlap cannot be found across a seam. Pinned by a test.
+chunk_overlap_seconds = 300
+# 16 kHz mono 64 kbps mp3 = 28.8 MB/source hour (docs/design/unit-costs.md).
+encode_sample_rate_hz = 16000
+encode_channels = 1
+encode_bitrate_bps = 64000
+request_timeout_seconds = 600
+
+# OpenAI-shaped vendors (Groq) report the language as a Whisper name, not a code. Names
+# missing here read as "not detected" — the creator picks it — never a wrong hint.
+[server.transcription.language_codes]
+english = "en"
+russian = "ru"
+ukrainian = "uk"
+spanish = "es"
+portuguese = "pt"
+german = "de"
+french = "fr"
+italian = "it"
+turkish = "tr"
+polish = "pl"
+kazakh = "kk"
+
+# One adapter, driven by these profiles (D9): every vendor difference is data here, never
+# a code branch. Swapping vendor = change active_vendor and set that profile's key env var.
+# Never a Batch/bulk path: those store audio on disk, outside Zero Data Retention.
+[server.transcription.vendors.deepinfra]
+# Native inference path, not DeepInfra's OpenAI compat layer (audio is not on it).
+base_url = "https://api.deepinfra.com"
+path = "/v1/inference/openai/whisper-large-v3"
+model = ""  # baked into the path
+api_key_env = "VIDREZO_DEEPINFRA_API_KEY"
+audio_field = "audio"
+prompt_field = "initial_prompt"
+language_field = "language"
+response_words_key = "words"
+response_word_text_key = "text"
+response_language_key = "language"
+response_duration_key = "duration"
+response_cost_key = "inference_status.cost"  # dollars
+rate_cents_per_hour = 2.7  # $0.00045/min; used only when the response carries no cost
+
+[server.transcription.vendors.deepinfra.extra_form_fields]
+task = "transcribe"
+
+[server.transcription.vendors.groq]
+base_url = "https://api.groq.com"
+path = "/openai/v1/audio/transcriptions"
+model = "whisper-large-v3"
+api_key_env = "VIDREZO_GROQ_API_KEY"
+audio_field = "file"
+prompt_field = "prompt"
+language_field = "language"
+response_words_key = "words"
+response_word_text_key = "word"
+response_language_key = "language"
+response_duration_key = "duration"
+response_cost_key = ""  # Groq reports no cost; falls back to rate x duration
+rate_cents_per_hour = 11.1
+
+[server.transcription.vendors.groq.extra_form_fields]
+response_format = "verbose_json"
+"timestamp_granularities[]" = "word"
 
 [server.mail.magic_link]
 subject = "Your Vidrezo sign-in link"

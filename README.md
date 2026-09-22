@@ -61,7 +61,10 @@ The mail worker (`python -m vidrezo.workers.mail`) drains the queue once and exi
 `VIDREZO_SMTP_HOST` and `VIDREZO_MAIL_SENDER` as well. The import worker
 (`python -m vidrezo.workers.importer`) is the same shape and needs no extra env vars — it
 fetches a platform URL with yt-dlp, direct egress, no proxy (KAN-37), and writes straight to
-`VIDREZO_MEDIA_BUCKET`. Both currently run any Job kind their shared `JobRunner` dispatches;
+`VIDREZO_MEDIA_BUCKET`. The analysis worker (`python -m vidrezo.workers.analysis`) transcribes
+through the vendor named by `server.transcription.active_vendor` and needs that profile's key
+env var (`VIDREZO_DEEPINFRA_API_KEY` by default, `VIDREZO_GROQ_API_KEY` for Groq) plus
+`ffmpeg` on the path. All three currently run any Job kind their shared `JobRunner` dispatches;
 task-type isolation is a deploy-time split, not a code split. Nothing deploys until the
 infrastructure slice, so the SQS adapter and the real yt-dlp call path are unexercised outside
 a real AWS account.

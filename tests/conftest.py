@@ -15,6 +15,7 @@ from tests.fakes import (
     FakeMailer,
     FakeMedia,
     FakeSourceFetch,
+    FakeTranscription,
 )
 from vidrezo.api.app import create_app
 from vidrezo.config import load_config
@@ -183,6 +184,11 @@ def source_fetch(blob_store: FakeBlobStore):
 
 
 @pytest.fixture
+def transcription():
+    return FakeTranscription()
+
+
+@pytest.fixture
 def ports(
     clock: FakeClock,
     mailer: FakeMailer,
@@ -190,6 +196,7 @@ def ports(
     blob_store: FakeBlobStore,
     media: FakeMedia,
     source_fetch: FakeSourceFetch,
+    transcription: FakeTranscription,
 ) -> Ports:
     return Ports(
         clock=clock,
@@ -198,6 +205,7 @@ def ports(
         blob_store=blob_store,
         media=media,
         source_fetch=source_fetch,
+        transcription=transcription,
     )
 
 

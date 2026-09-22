@@ -320,13 +320,13 @@ class TestAFailedAnalysisJobIsRetriedNotRecharged:
     `insert_job` deliberately mints `attempt + 1` once the latest attempt is FAILED --
     KAN-89 needs that, so a failed import can be retried. `confirm` inherited the same
     licence and treated a FAILED Job as "no Analysis exists yet", which on a *charging*
-    endpoint means the account pays again for work it already bought. Reachable today
-    with no new code: no handler is registered for `JobKind.ANALYSIS`, so the runner
-    raises `KeyError` on the first drain and marks the Job FAILED.
+    endpoint means the account pays again for work it already bought. The failure is
+    arranged by failing the vendor call, so the runner marks the Job FAILED.
     """
 
     def test_reconfirming_after_the_job_failed_charges_once_and_reuses_the_same_analysis(
-        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database, clock
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database, clock,
+        transcription,
     ):
         account_id = sign_in_as("creator@example.com")
         grant_credits(account_id, 500)
@@ -338,10 +338,10 @@ class TestAFailedAnalysisJobIsRetriedNotRecharged:
         first = client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
         assert first.status_code == 201
 
-        # A worker picks the Analysis Job up. Nothing handles JobKind.ANALYSIS yet
-        # (KAN-93), so the runner's `self._handlers[claimed.kind]` raises KeyError and
-        # the job lands FAILED -- the precondition, arranged through the real runner
+        # A worker picks the Analysis Job up and the vendor call fails, so the job lands
+        # FAILED -- the precondition, arranged through the real handler and runner
         # rather than by writing 'failed' into the table by hand.
+        transcription.fail_on_calls = {1}
         drain()
         with clean_database.connection() as conn:
             assert conn.execute("SELECT status FROM job WHERE kind = 'analysis'").fetchone() == (
@@ -363,7 +363,7 @@ class TestAFailedAnalysisJobIsRetriedNotRecharged:
 
     def test_the_retry_enqueues_a_new_attempt_against_that_same_analysis(
         self, client, sign_in_as, blob_store, media, drain, grant_credits,
-        clean_database, clock, queue,
+        clean_database, clock, queue, transcription,
     ):
         """Charging once must not mean stranding the user: they paid, the attempt
         failed, so re-confirming mints a fresh Job attempt pointing at the Analysis
@@ -379,6 +379,7 @@ class TestAFailedAnalysisJobIsRetriedNotRecharged:
         body = _confirm_body()
 
         first = client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+        transcription.fail_on_calls = {1}
         drain()
         clock.advance(1)
         client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
@@ -472,7 +473,7 @@ class TestTheResponseSeparatesCostFromWhatThisCallCharged:
         assert second["credits_charged"] == 0
 
     def test_a_retry_after_a_failed_job_reports_the_cost_but_charges_nothing(
-        self, client, sign_in_as, blob_store, media, drain, grant_credits, clock
+        self, client, sign_in_as, blob_store, media, drain, grant_credits, clock, transcription
     ):
         account_id = sign_in_as("creator@example.com")
         grant_credits(account_id, 500)
@@ -482,7 +483,8 @@ class TestTheResponseSeparatesCostFromWhatThisCallCharged:
         request = _confirm_body()
 
         client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=request)
-        drain()  # no ANALYSIS handler yet -> KeyError -> the Job lands FAILED
+        transcription.fail_on_calls = {1}
+        drain()  # the vendor call fails -> the Job lands FAILED
         clock.advance(1)
         retry = client.post(
             f"/source-videos/{source_video_id}/analysis/confirm", json=request
