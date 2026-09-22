@@ -356,15 +356,20 @@ class TestARetrySkipsPaidTranscription:
         assert (chunk.start_seconds, chunk.end_seconds) == (0.0, FIFTY_FIVE_MINUTES)
 
     def test_the_job_keeps_its_queue_message_invisible_across_every_chunk(
-        self, analyze, drain, queue, transcription
+        self, analyze, drain, queue, transcription, segmentation
     ):
         analyze(duration_seconds=FIFTY_FIVE_MINUTES)
         before = len(queue.visibility_extensions)
 
         drain()
 
-        # One extension when the runner claims the Job, then one per chunk.
-        assert len(queue.visibility_extensions) - before == 1 + len(transcription.calls)
+        # One extension when the runner claims the Job, then one per transcription
+        # chunk, then one per Segmentation call (KAN-94 repair cycle 1 -- Segmentation
+        # runs once per transcript chunk too, right after the transcription loop, on
+        # the same message delivery; critic is off by default here, so it adds none).
+        assert len(queue.visibility_extensions) - before == (
+            1 + len(transcription.calls) + len(segmentation.calls)
+        )
 
     def test_a_sub_cent_vendor_cost_is_recorded_not_rounded_away(
         self, analyze, drain, clean_database, transcription

@@ -540,6 +540,43 @@ class TestChunkedSourcesRankGlobally:
         assert {row.chunk_index for row in rows} == {0, 1}  # both chunks contributed
 
 
+class TestSegmentationHeartbeatsExtendJobVisibility:
+    """Repair cycle 1: a long segmentation phase (one Segmentation call per
+    transcript chunk, potentially many critic calls) must not let the SQS message
+    go visible again mid-Job -- mirrors the transcription loop's own per-chunk
+    heartbeat (jobs/handlers.py's `_segment_analysis`)."""
+
+    def test_a_heartbeat_is_sent_per_segmentation_call(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        queue,
+        transcription,
+        segmentation,
+    ):
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=FIFTY_FIVE_MINUTES
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=5)
+        assert confirmed.status_code == 201
+        before = len(queue.visibility_extensions)
+
+        drain()
+
+        assert len(segmentation.calls) == len(transcription.calls) > 0  # one per chunk
+        # 1 (Job claim) + one per transcription chunk + one per segmentation chunk
+        # (critic stays off by default here, so it adds none).
+        assert len(queue.visibility_extensions) - before == (
+            1 + len(transcription.calls) + len(segmentation.calls)
+        )
+
+
 class TestNeedsContextNeverPersistedOrUsed:
     """AC8: the generator's `needs_context` self-report is not persisted or used."""
 

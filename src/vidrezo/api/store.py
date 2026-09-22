@@ -288,7 +288,9 @@ def get_source_video(conn: Connection, *, source_video_id: UUID) -> SourceVideoR
 
 def update_source_video_language(conn: Connection, *, source_video_id: UUID, language: str) -> None:
     """The creator's correction (PATCH /source-videos/{id}); overwrites whatever ASR found."""
-    conn.execute("UPDATE source_video SET language = %s WHERE id = %s", (language, source_video_id))
+    conn.execute(
+        "UPDATE source_video SET language = %s WHERE id = %s", (language, source_video_id)
+    )
 
 
 def record_detected_language(conn: Connection, *, source_video_id: UUID, language: str) -> None:

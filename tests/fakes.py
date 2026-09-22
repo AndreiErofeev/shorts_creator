@@ -213,7 +213,9 @@ class FakeSourceFetch:
         )
     )
 
-    def fetch(self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int) -> FetchResult:
+    def fetch(
+        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
+    ) -> FetchResult:
         self.calls.append(
             {
                 "url": url,

@@ -52,7 +52,9 @@ class ApiHasNoSourceFetch(SourceFetch):
     """yt-dlp egress is exactly the vendor call ADR 0002 keeps off the API; the import
     Job's handler fetches, not the API (KAN-91 D6)."""
 
-    def fetch(self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int) -> FetchResult:
+    def fetch(
+        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
+    ) -> FetchResult:
         raise RuntimeError("the API must not fetch source media; an import Job does")
 
 
@@ -107,8 +109,12 @@ def build_app():
             blob_store=S3BlobStore(
                 client=boto3.client("s3"),
                 bucket=os.environ["VIDREZO_MEDIA_BUCKET"],
-                multipart_threshold_bytes=config.setting("blob_store", "multipart_threshold_bytes"),
-                multipart_chunksize_bytes=config.setting("blob_store", "multipart_chunksize_bytes"),
+                multipart_threshold_bytes=config.setting(
+                    "blob_store", "multipart_threshold_bytes"
+                ),
+                multipart_chunksize_bytes=config.setting(
+                    "blob_store", "multipart_chunksize_bytes"
+                ),
                 max_concurrency=config.setting("blob_store", "max_concurrency"),
             ),
             media=ApiHasNoMedia(),

@@ -246,13 +246,10 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     all_candidates: list[segmentation_engine.MatchedCandidate] = []
     words_by_chunk: dict[int, list[Word]] = {}
     for chunk in chunks:
-        # No context.heartbeat() here (unlike the transcription loop above): this phase
-        # runs after the last transcription commit, on the same message delivery, and an
-        # existing test (test_transcription.py's queue-visibility count) pins the exact
-        # number of extensions to the transcription chunk loop alone. Flagged in the
-        # KAN-94 report as a real gap for a long segmentation phase (many chunks/critic
-        # calls could outlast server.jobs.visibility_seconds) -- left for a follow-up
-        # that also updates that test, rather than changed here without sign-off.
+        # Same reasoning as the transcription loop above: one Segmentation call per
+        # chunk can outlast server.jobs.visibility_seconds (900s default) on its own,
+        # so this phase re-extends visibility per chunk too (repair cycle 1).
+        context.heartbeat()
         words = [Word(text=w["text"], start=w["start"], end=w["end"]) for w in chunk.words]
         words_by_chunk[chunk.chunk_index] = words
         all_candidates.extend(
