@@ -1,4 +1,4 @@
-import { AnalyzeView } from "./analyze-view";
+import { AnalyzeScreen } from "./analyze-screen";
 import { loadConfig } from "@/lib/config";
 
 export default async function AnalyzePage({ params }: { params: Promise<{ id: string }> }) {
@@ -7,11 +7,7 @@ export default async function AnalyzePage({ params }: { params: Promise<{ id: st
 
   return (
     <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6">
-      <AnalyzeView
-        sourceVideoId={id}
-        copy={config.copy.analysis}
-        analysisConfig={config.analysis}
-      />
+      <AnalyzeScreen sourceVideoId={id} config={config} />
     </main>
   );
 }

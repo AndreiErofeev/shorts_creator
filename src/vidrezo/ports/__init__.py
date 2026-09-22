@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from vidrezo.ports.blob_store import BlobStore, NoSuchUpload, S3BlobStore, UploadPart
 from vidrezo.ports.clock import Clock, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer, SmtpMailer
-from vidrezo.ports.media import FfmpegMedia, Media, ProbeResult
+from vidrezo.ports.media import AudioChunk, FfmpegMedia, Media, ProbeResult
 from vidrezo.ports.queue import JobQueue, QueueMessage, SqsJobQueue
 from vidrezo.ports.source_fetch import (
     FetchResult,
@@ -19,12 +19,22 @@ from vidrezo.ports.source_fetch import (
     SourceFetchRefused,
     YtDlpSourceFetch,
 )
+from vidrezo.ports.transcription import (
+    HttpTranscription,
+    Transcription,
+    TranscriptionResult,
+    VendorProfile,
+    Word,
+    vendor_profile_from_config,
+)
 
 __all__ = [
+    "AudioChunk",
     "BlobStore",
     "Clock",
     "FetchResult",
     "FfmpegMedia",
+    "HttpTranscription",
     "JobQueue",
     "Mail",
     "Mailer",
@@ -39,8 +49,13 @@ __all__ = [
     "SourceFetchRefused",
     "SqsJobQueue",
     "SystemClock",
+    "Transcription",
+    "TranscriptionResult",
     "UploadPart",
+    "VendorProfile",
+    "Word",
     "YtDlpSourceFetch",
+    "vendor_profile_from_config",
 ]
 
 
@@ -52,3 +67,4 @@ class Ports:
     blob_store: BlobStore
     media: Media
     source_fetch: SourceFetch
+    transcription: Transcription

@@ -71,6 +71,9 @@ class JobRunner:
                         ports=self._ports,
                         config=self._config,
                         conn=conn,
+                        heartbeat=lambda: self._ports.queue.extend_visibility(
+                            message.receipt, self._visibility_seconds
+                        ),
                     )
                 )
         except Exception as error:

@@ -10,9 +10,10 @@ from typing import Any, BinaryIO
 
 from vidrezo.ports.blob_store import NoSuchUpload
 from vidrezo.ports.mailer import Mail
-from vidrezo.ports.media import ProbeResult
+from vidrezo.ports.media import AudioChunk, ProbeResult
 from vidrezo.ports.queue import QueueMessage
 from vidrezo.ports.source_fetch import FetchResult, SourceFetchRefused
+from vidrezo.ports.transcription import TranscriptionResult, Word
 
 
 @dataclass
@@ -149,9 +150,33 @@ class FakeBlobStore:
 @dataclass
 class FakeMedia:
     probed_duration_seconds: float = 60.0
+    extracted: list[dict[str, Any]] = field(default_factory=list)
 
     def probe(self, key: str) -> ProbeResult:
         return ProbeResult(duration_seconds=self.probed_duration_seconds)
+
+    def extract_audio_chunk(
+        self,
+        key: str,
+        *,
+        start_seconds: float,
+        duration_seconds: float,
+        sample_rate_hz: int,
+        channels: int,
+        bitrate_bps: int,
+    ) -> AudioChunk:
+        call = {
+            "key": key,
+            "start_seconds": start_seconds,
+            "duration_seconds": duration_seconds,
+            "sample_rate_hz": sample_rate_hz,
+            "channels": channels,
+            "bitrate_bps": bitrate_bps,
+        }
+        self.extracted.append(call)
+        # The chunk's own start travels in the bytes so FakeTranscription can tell chunks
+        # apart without a side channel.
+        return AudioChunk(data=f"{start_seconds}".encode(), duration_seconds=duration_seconds)
 
 
 # --- Import (KAN-91) -------------------------------------------------------------------
@@ -197,3 +222,50 @@ class FakeSourceFetch:
             raise SourceFetchRefused(f"refused: {url}", client=self.refusals[url])
         self.blob_store.put(blob_key, io.BytesIO(b"fake-fetched-bytes"))
         return self.results.get(url, self.default_result)
+
+
+# --- Transcription (KAN-93) ------------------------------------------------------------
+
+
+def _fixture_words() -> list[Word]:
+    return [
+        Word(text="Привет", start=0.0, end=0.42),
+        Word(text="и", start=0.42, end=0.5),
+        Word(text="добро", start=0.5, end=0.81),
+        Word(text="пожаловать", start=0.81, end=1.4),
+    ]
+
+
+@dataclass
+class FakeTranscription:
+    """Returns the same chunk-relative fixture words for every chunk, detecting
+    `detected_language` unless a hint is given. `fail_on_calls` holds the 1-based call
+    numbers that raise instead, so a test can fail chunk N of attempt 1 and let the retry
+    through. `calls` records every call's hint and chunk start (FakeMedia puts it in the
+    audio bytes)."""
+
+    detected_language: str = "ru"
+    words: list[Word] = field(default_factory=_fixture_words)
+    vendor_cost_microcents: int = 2_250
+    fail_on_calls: set[int] = field(default_factory=set)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+
+    def transcribe(
+        self,
+        *,
+        audio: bytes,
+        audio_duration_seconds: float,
+        language_hint: str | None,
+        prompt: str | None,
+    ) -> TranscriptionResult:
+        self.calls.append(
+            {"chunk_start": float(audio.decode()), "language_hint": language_hint, "prompt": prompt}
+        )
+        if len(self.calls) in self.fail_on_calls:
+            raise RuntimeError("vendor returned 503")
+        return TranscriptionResult(
+            words=list(self.words),
+            language=language_hint or self.detected_language,
+            vendor_cost_microcents=self.vendor_cost_microcents,
+            cost_source="vendor",
+        )

@@ -10,17 +10,34 @@ from vidrezo.config import Config
 from vidrezo.db import build_pool as build_db_pool
 from vidrezo.ports import (
     FfmpegMedia,
+    HttpTranscription,
     Ports,
     S3BlobStore,
     SmtpMailer,
     SqsJobQueue,
     SystemClock,
     YtDlpSourceFetch,
+    vendor_profile_from_config,
 )
 
 
 def build_pool() -> ConnectionPool:
     return build_db_pool(os.environ["VIDREZO_DATABASE_URL"], min_size=1, max_size=2)
+
+
+def build_transcription(config: Config) -> HttpTranscription:
+    import httpx
+
+    profile = vendor_profile_from_config(config, config.setting("transcription", "active_vendor"))
+    return HttpTranscription(
+        profile=profile,
+        # .get: every worker builds every port; only the Analysis worker needs this key.
+        api_key=os.environ.get(profile.api_key_env, ""),
+        client=httpx.Client(
+            base_url=profile.base_url,
+            timeout=config.setting("transcription", "request_timeout_seconds"),
+        ),
+    )
 
 
 def build_ports(config: Config) -> Ports:
@@ -51,4 +68,5 @@ def build_ports(config: Config) -> Ports:
         blob_store=blob_store,
         media=FfmpegMedia(blob_store=blob_store),
         source_fetch=YtDlpSourceFetch(blob_store=blob_store),
+        transcription=build_transcription(config),
     )

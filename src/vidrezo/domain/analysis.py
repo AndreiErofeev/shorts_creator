@@ -12,8 +12,9 @@ ANALYSIS_REFERENCE_TYPE = "analysis"
 
 
 class AnalysisState(StrEnum):
-    """A single value today (D1): confirmed-and-charged, not yet picked up by the
-    Analysis pipeline (slice 07/KAN-93). Do not add states nothing sets."""
+    """A single value today (D1): confirmed-and-charged. Transcription progress is the
+    Analysis Job's status and the `transcript` rows (KAN-93), not a state here. Do not
+    add states nothing sets."""
 
     CONFIRMED = "confirmed"
 

@@ -10,7 +10,9 @@ from psycopg import Connection
 from vidrezo.api import store as api_store
 from vidrezo.config import Config
 from vidrezo.domain.jobs import JobKind
+from vidrezo.domain.magic_link import expiry
 from vidrezo.domain.source_video import part_count
+from vidrezo.engine import analysis as analysis_engine
 from vidrezo.engine import mail
 from vidrezo.engine import source_video as source_video_engine
 from vidrezo.ports import Ports, SourceFetchRefused
@@ -25,6 +27,10 @@ class JobContext:
     ports: Ports
     config: Config
     conn: Connection
+    # Re-extends the queue message's visibility. A handler whose work can outlast
+    # server.jobs.visibility_seconds calls it between steps, or a second worker sees the
+    # message, finds the Job RUNNING, and acks it away (KAN-93: one call per chunk).
+    heartbeat: Callable[[], None] = lambda: None
 
 
 JobHandler = Callable[[JobContext], None]
@@ -147,4 +153,72 @@ def _handle_platform_fetch(context: JobContext, row: api_store.SourceVideoRow) -
     )
 
 
-HANDLERS: dict[str, JobHandler] = {JobKind.MAIL: handle_mail, JobKind.IMPORT: handle_import}
+def handle_analysis(context: JobContext) -> None:
+    """Transcribes the Analysis's Source Video, one chunk at a time. Each paid chunk
+    commits with its cost on this attempt's Job row before the next vendor call, so a
+    failure on chunk N leaves chunks 0..N-1 cached and paid-for — the retry (a new Job
+    attempt against the same Analysis) calls the vendor only for what is missing, and
+    the failed attempt still records what it spent.
+    """
+    conn = context.conn
+    analysis = api_store.get_analysis(conn, analysis_id=UUID(context.payload["analysis_id"]))
+    source_video = api_store.get_source_video(conn, source_video_id=analysis.source_video_id)
+    source_video_retention_days, _clip_days = api_store.retention_for_account(
+        conn, account_id=analysis.account_id
+    )
+    windows = analysis_engine.plan_chunks(
+        config=context.config, duration_seconds=source_video.duration_seconds
+    )
+    cached = api_store.transcript_chunk_windows(conn, analysis_id=analysis.id)
+    if any(windows[index : index + 1] != [window] for index, window in cached.items()):
+        # The chunk plan changed since those chunks were paid for (a retuned byte cap or
+        # encode): keeping them would leave gaps or overlaps nobody asked for.
+        api_store.delete_transcript_chunks(conn, analysis_id=analysis.id)
+        conn.commit()
+        cached = {}
+
+    for chunk_index, window in enumerate(windows):
+        if chunk_index in cached:
+            continue
+        context.heartbeat()
+        # Re-read per chunk: the creator may correct the language mid-Analysis, and a
+        # language detected on chunk 0 is the hint for every later chunk.
+        language = api_store.get_source_video(conn, source_video_id=source_video.id).language
+        chunk = analysis_engine.transcribe_chunk(
+            media=context.ports.media,
+            transcription=context.ports.transcription,
+            config=context.config,
+            key=source_video.blob_key,
+            window=window,
+            language_hint=language,
+        )
+        now = context.ports.clock.now()
+        api_store.insert_transcript_chunk(
+            conn,
+            analysis_id=analysis.id,
+            chunk_index=chunk_index,
+            start_seconds=chunk.start_seconds,
+            end_seconds=chunk.end_seconds,
+            language=chunk.language,
+            words=[{"text": w.text, "start": w.start, "end": w.end} for w in chunk.words],
+            vendor_cost_microcents=chunk.vendor_cost_microcents,
+            cost_source=chunk.cost_source,
+            job_id=context.job_id,
+            now=now,
+            expires_at=expiry(now, source_video_retention_days * 86_400),
+        )
+        api_store.add_job_vendor_cost(
+            conn, job_id=context.job_id, microcents=chunk.vendor_cost_microcents
+        )
+        if chunk.language:
+            api_store.record_detected_language(
+                conn, source_video_id=source_video.id, language=chunk.language
+            )
+        conn.commit()
+
+
+HANDLERS: dict[str, JobHandler] = {
+    JobKind.MAIL: handle_mail,
+    JobKind.IMPORT: handle_import,
+    JobKind.ANALYSIS: handle_analysis,
+}

@@ -44,10 +44,12 @@ export function AnalyzeView({
   sourceVideoId,
   copy,
   analysisConfig,
+  onConfirmed,
 }: {
   sourceVideoId: string;
   copy: AnalysisCopy;
   analysisConfig: AppConfig["analysis"];
+  onConfirmed?: () => void;
 }) {
   const [preset, setPreset] = useState(() => defaultPreset(analysisConfig.presets));
   const [state, setState] = useState<State>({ status: "loading" });
@@ -141,6 +143,7 @@ export function AnalyzeView({
         analysisCost: confirmed.analysis_cost,
         creditsCharged: confirmed.credits_charged,
       });
+      onConfirmed?.();
     } catch {
       setState({ status: "failed" });
     }

@@ -359,11 +359,17 @@ def read_source_video(
     with pool.connection() as conn:
         row = _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
         latest_job = store.latest_job_for(conn, reference_type="source_video", reference_id=row.id)
+        latest_analysis_job = store.latest_analysis_job_for_source_video(
+            conn, source_video_id=row.id
+        )
 
     stage = stage_for(
         latest_job=LatestJob(status=latest_job.status) if latest_job else None,
         duration_seconds=row.duration_seconds,
         receive_failed_reason=row.receive_failed_reason,
+        latest_analysis_job=(
+            LatestJob(status=latest_analysis_job.status) if latest_analysis_job else None
+        ),
     )
     return {
         "id": str(row.id),
@@ -371,4 +377,31 @@ def read_source_video(
         "stage_label": config.public["stages"][stage],
         "duration_seconds": row.duration_seconds,
         "message": row.receive_failed_reason,
+        "language": row.language,
     }
+
+
+class UpdateSourceVideoRequest(BaseModel):
+    language: str
+
+
+@router.patch("/{source_video_id}")
+def update_source_video(
+    source_video_id: UUID,
+    request: UpdateSourceVideoRequest,
+    pool: ConnectionPool = Depends(get_pool),
+    config: Config = Depends(get_config),
+    account: tuple[UUID, str] = Depends(get_current_account),
+) -> dict[str, Any]:
+    """The creator's language correction (D2). Only codes the UI offers are accepted."""
+    if request.language not in config.public["source_video_language"]["options"]:
+        raise HTTPException(
+            status_code=422, detail=config.public["copy"]["source_video_language"]["unsupported"]
+        )
+    account_id, _email = account
+    with pool.connection() as conn:
+        row = _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
+        store.update_source_video_language(
+            conn, source_video_id=row.id, language=request.language
+        )
+    return {"id": str(row.id), "language": request.language}
