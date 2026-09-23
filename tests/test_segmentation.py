@@ -1,6 +1,6 @@
 import copy
 import json
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -12,6 +12,7 @@ from vidrezo.api import store as api_store
 from vidrezo.config import Config
 from vidrezo.domain.candidate import apply_critic_extension, tier_for
 from vidrezo.engine import segmentation as segmentation_engine
+from vidrezo.jobs.handlers import JobContext, _segment_analysis
 from vidrezo.jobs.runner import JobRunner
 from vidrezo.ports.segmentation import (
     CritiqueResult,
@@ -726,3 +727,361 @@ def _recording_client(base_url: str, body: dict, seen: list[httpx.Request]) -> h
         return httpx.Response(200, json=body)
 
     return httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler))
+
+
+def _content_client(base_url: str, content: str) -> httpx.Client:
+    """Like `_recording_client`, but returns a raw `choices[0].message.content` string
+    the caller controls verbatim -- for probing what `OpenRouterSegmentation` does with
+    a response that does not parse to the schema."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    return httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler))
+
+
+class TestTierIsDerivedAtReadTimeNotStored:
+    """AC2, probed directly: retiering by changing config thresholds, with no data
+    change and no Job re-run, must move the tier a persisted Candidate reports -- proof
+    the tier is computed fresh on every read, never cached or written alongside the
+    score."""
+
+    def test_changing_thresholds_after_persisting_moves_the_tier_without_a_rerun(
+        self, analyze, client, drain, config
+    ):
+        source_video_id, analysis_id = analyze()  # fixture Candidate score is 85
+        drain()
+
+        before = client.get(
+            f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates"
+        ).json()
+        [candidate] = before["candidates"]
+        assert candidate["tier"] == "best"  # 85 >= the default best_min (80)
+
+        # Mutate the live config in place -- no Job runs again, no Candidate row changes.
+        config.server["segmentation"]["tier_thresholds"]["best_min"] = 90
+
+        after = client.get(
+            f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates"
+        ).json()
+        [candidate_after] = after["candidates"]
+        assert candidate_after["id"] == candidate["id"]  # same row
+        assert candidate_after["tier"] == "strong"  # same score, 85 < the new best_min
+
+
+class TestScoreAndSegmentationTunablesNeverLeakThroughConfig:
+    """AC2, the other creator-reachable surface: `/config` is public and served raw
+    (README/CLAUDE.md: every tunable lives in defaults.toml, `[server.*]` never crosses
+    into `/config`). Neither the score nor any of the segmentation knobs that could be
+    used to infer it belong there."""
+
+    def test_config_never_serves_the_segmentation_server_section(self, client):
+        body = client.get("/config").json()
+
+        assert "segmentation" not in body
+        text = client.get("/config").text
+        assert '"score"' not in text
+        assert "tier_thresholds" not in text
+        assert "reasoning_tokens" not in text
+        assert "active_model" not in text
+
+
+class TestMalformedGeneratorResponseRaisesRatherThanSilentlyProducingNothing:
+    """Probe: what does a generator response that does not parse to the schema do?
+    `OpenRouterSegmentation.segment()` raises -- it does not swallow the error and
+    return zero candidates for that chunk. (Whether that's the right behaviour for the
+    *phase* as a whole is a separate question -- see
+    TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure below.)"""
+
+    def test_content_that_is_not_json_raises(self):
+        adapter = OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=_content_client("https://openrouter.ai", "not json at all"),
+        )
+
+        with pytest.raises(json.JSONDecodeError):
+            adapter.segment(
+                lines=[TranscriptLine(0, 0.0, 1.0, "a")],
+                language="ru",
+                lo_seconds=15,
+                hi_seconds=60,
+                candidate_count=1,
+            )
+
+    def test_a_candidate_missing_a_required_schema_key_raises(self):
+        content = json.dumps({"candidates": [{"start_idx": 0, "end_idx": 0}]})  # no title etc.
+        adapter = OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=_content_client("https://openrouter.ai", content),
+        )
+
+        with pytest.raises(KeyError):
+            adapter.segment(
+                lines=[TranscriptLine(0, 0.0, 1.0, "a")],
+                language="ru",
+                lo_seconds=15,
+                hi_seconds=60,
+                candidate_count=1,
+            )
+
+
+class TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure:
+    """spec-mvp.md :233 -- "An Analysis fails ... only when it ends with zero usable
+    Candidates. A critic error, Candidates dropped by guards, or a retried malformed
+    response all still succeed." `_segment_analysis` (jobs/handlers.py) computes every
+    chunk's Candidates and runs every critic call on one open connection, committed once
+    at the very end -- so any single failure anywhere in the phase currently rolls back
+    every Candidate already produced for the whole Analysis, including ones that needed
+    neither a retry nor a critic call at all. Both scenarios below reproduce that."""
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "DEFECT: a critic error on one Candidate rolls back every Candidate already"
+            " computed for this Analysis (the whole phase is one all-or-nothing"
+            " transaction in _segment_analysis) -- the Job ends 'failed' with zero"
+            " Candidates persisted, even though one Candidate's own critic call never"
+            " ran into trouble. spec-mvp.md :233: 'A critic error ... still succeed[s].'"
+        ),
+    )
+    def test_a_critic_error_on_one_candidate_does_not_discard_a_candidate_whose_critique_succeeded(
+        self, analyze, clean_database, ports, config, segmentation
+    ):
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=0,
+                        end_idx=0,
+                        title="t1",
+                        start_quote="Привет и",
+                        end_quote="добро пожаловать",
+                        reason="r",
+                        score=90,
+                    ),
+                    RawCandidate(
+                        start_idx=0,
+                        end_idx=0,
+                        title="t2",
+                        start_quote="Привет и",
+                        end_quote="добро пожаловать",
+                        reason="r",
+                        score=80,
+                    ),
+                ]
+            )
+        ]
+        # Ranked by score, "t1" (90) is critiqued first and succeeds; "t2" (80) is
+        # critiqued second and fails.
+        segmentation.critique_fail_on_calls = {2}
+        custom_config = _with_segmentation_server(config, critic_enabled=True)
+
+        _source_video_id, analysis_id = analyze()
+        _drain_with(clean_database, ports, custom_config)()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) >= 1  # "t1" should have survived "t2"'s critic failure
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "DEFECT: one transcript chunk's Segmentation call failing discards every"
+            " Candidate already produced by every other chunk in the same Analysis (the"
+            " whole phase collects all chunks before persisting anything) -- the Job"
+            " ends 'failed' with zero Candidates, even though another chunk's proposals"
+            " were usable. spec-mvp.md :233: an Analysis fails only when it ends with"
+            " zero usable Candidates, not when one chunk's call among several failed."
+        ),
+    )
+    def test_one_chunks_generator_failure_does_not_discard_another_chunks_candidates(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        clean_database,
+    ):
+        def _candidate(score: int) -> RawCandidate:
+            return RawCandidate(
+                start_idx=0,
+                end_idx=0,
+                title="t",
+                start_quote="Привет и",
+                end_quote="добро пожаловать",
+                reason="r",
+                score=score,
+            )
+
+        segmentation.responses = [
+            SegmentationResult(candidates=[_candidate(90)]),
+            SegmentationResult(candidates=[_candidate(80)]),
+        ]
+        segmentation.fail_on_calls = {2}  # the second chunk's Segmentation call fails
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=FIFTY_FIVE_MINUTES
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=5)
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) == 1  # the first chunk's Candidate should have survived
+
+
+class TestSegmentationPhaseIsIdempotentOnRerun:
+    """Decision: an idempotent re-run of the Job does not duplicate Candidates. The
+    guard is the first line of `_segment_analysis`: if this Analysis already has
+    Candidates, it returns immediately, calling the Segmentation port not at all."""
+
+    def test_rerunning_the_segmentation_phase_persists_nothing_new_and_calls_no_vendor(
+        self, analyze, drain, clean_database, ports, config
+    ):
+        _source_video_id, analysis_id = analyze()
+        drain()
+        [original] = _candidates(clean_database, analysis_id)
+        calls_before = len(ports.segmentation.calls)
+
+        with clean_database.connection() as conn:
+            analysis = api_store.get_analysis(conn, analysis_id=analysis_id)
+            _segment_analysis(
+                JobContext(
+                    job_id=uuid4(),
+                    attempt=2,
+                    payload={},
+                    message={},
+                    ports=ports,
+                    config=config,
+                    conn=conn,
+                ),
+                analysis,
+            )
+            conn.commit()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) == 1
+        assert rows[0].id == original.id  # the same row, not a duplicate
+        assert len(ports.segmentation.calls) == calls_before  # no new vendor call at all
+
+
+class TestRussianHyphenSplitQuoteMatching:
+    """KAN-13 prototype's own motivating defect (kan94-brief.md, ported into
+    `_find_quote`/`_norm`): Whisper RU has no punctuation and splits a hyphenated place
+    name like "Саксония-Анхальт" across separate ASR word tokens, hyphen included as its
+    own token -- but the LLM's verbatim quote still writes it as one hyphenated word. The
+    fuzzy character-level match must still find it, not fall back to the line boundary.
+    """
+
+    def test_a_hyphenated_word_split_across_three_asr_tokens_still_matches_the_quote(self):
+        words = [
+            Word(text="в", start=0.0, end=0.2),
+            Word(text="Саксония", start=0.2, end=0.9),
+            Word(text="-", start=0.9, end=0.95),
+            Word(text="Анхальт", start=0.95, end=1.6),
+            Word(text="живут", start=1.6, end=2.0),
+        ]
+        fake = FakeSegmentation(
+            responses=[
+                SegmentationResult(
+                    candidates=[
+                        RawCandidate(
+                            start_idx=0,
+                            end_idx=0,
+                            title="t",
+                            start_quote="в Саксония-Анхальт",
+                            end_quote="Саксония-Анхальт живут",
+                            reason="r",
+                            score=50,
+                        )
+                    ]
+                )
+            ]
+        )
+
+        [matched] = segmentation_engine.segment_chunk(
+            segmentation=fake,
+            words=words,
+            language="ru",
+            lo_seconds=15,
+            hi_seconds=60,
+            candidate_count=5,
+            words_per_line=12,
+            chunk_index=0,
+        )
+
+        assert matched.snap == "quote/quote"  # matched the quote, not a line fallback
+        assert matched.match_start_ratio >= segmentation_engine.QUOTE_MATCH_THRESHOLD
+        assert matched.match_end_ratio >= segmentation_engine.QUOTE_MATCH_THRESHOLD
+        assert matched.start_seconds == 0.0  # "в" -- the true first word of the quote
+        assert matched.end_seconds == 2.0  # "живут" -- the true last word of the quote
+
+
+class TestCriticMixedExtendAndRejectEndToEnd:
+    """AC4, end to end (not just the pure domain function): a single critic response
+    that widens one boundary and narrows the other must, once persisted, show the widen
+    kept and the narrowing rejected independently on each side."""
+
+    def test_a_widen_on_one_side_and_a_narrow_on_the_other_are_decided_independently(
+        self, analyze, clean_database, ports, config, segmentation
+    ):
+        words = [
+            Word(text="Первое", start=0.0, end=0.5),
+            Word(text="слово", start=0.5, end=1.0),
+            Word(text="здесь", start=1.0, end=1.5),
+            Word(text="тест", start=1.5, end=2.0),
+            Word(text="Второе", start=2.0, end=2.5),
+            Word(text="слово", start=2.5, end=3.0),
+            Word(text="тоже", start=3.0, end=3.5),
+            Word(text="тест", start=3.5, end=4.0),
+        ]
+        ports.transcription.words = words
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=1,
+                        end_idx=1,
+                        title="t",
+                        start_quote="Второе слово",
+                        end_quote="тоже тест",
+                        reason="r",
+                        score=90,
+                    )
+                ]
+            )
+        ]
+        # Widen start into line 0 (a genuine extension); narrow end back to line 1's own
+        # start (a shrink) -- the two sides must be judged independently.
+        segmentation.critique_responses = [
+            CritiqueResult(
+                start_idx=0, end_idx=1, start_quote="Первое слово", end_quote="Второе слово"
+            )
+        ]
+        custom_config = _with_segmentation_server(config, critic_enabled=True, words_per_line=4)
+
+        _source_video_id, analysis_id = analyze()
+        _drain_with(clean_database, ports, custom_config)()
+
+        [row] = _candidates(clean_database, analysis_id)
+        assert row.start_seconds == 0.0  # extended earlier -- kept
+        assert row.end_seconds == 4.0  # narrowing to "Второе слово" rejected -- original kept
+        assert row.critic_verdict == {
+            "start_extended": True,
+            "end_extended": False,
+            "start_rejected": False,
+            "end_rejected": True,
+        }

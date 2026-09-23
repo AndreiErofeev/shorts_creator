@@ -213,9 +213,7 @@ class FakeSourceFetch:
         )
     )
 
-    def fetch(
-        self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int
-    ) -> FetchResult:
+    def fetch(self, *, url: str, blob_key: str, max_height_px: int, max_bytes: int) -> FetchResult:
         self.calls.append(
             {
                 "url": url,
@@ -301,7 +299,8 @@ class FakeSegmentation:
     entry repeats for calls beyond the list, same shape as FakeTranscription's `words`).
     `critique_responses` does the same for `critique()` -- left empty, `critique()`
     echoes back the boundary it was given (no extension proposed). `fail_on_calls`
-    (1-based, counted across `segment()` calls only) raises instead of returning.
+    (1-based, counted across `segment()` calls only) raises instead of returning;
+    `critique_fail_on_calls` is the same idea, counted across `critique()` calls only.
     `calls`/`critique_calls` record every invocation's arguments for assertion."""
 
     responses: list[SegmentationResult] = field(
@@ -309,6 +308,7 @@ class FakeSegmentation:
     )
     critique_responses: list[CritiqueResult] = field(default_factory=list)
     fail_on_calls: set[int] = field(default_factory=set)
+    critique_fail_on_calls: set[int] = field(default_factory=set)
     calls: list[dict[str, Any]] = field(default_factory=list)
     critique_calls: list[dict[str, Any]] = field(default_factory=list)
 
@@ -341,6 +341,8 @@ class FakeSegmentation:
         self.critique_calls.append(
             {"lines": lines, "start_idx": start_idx, "end_idx": end_idx, "language": language}
         )
+        if len(self.critique_calls) in self.critique_fail_on_calls:
+            raise RuntimeError("segmentation vendor returned malformed critique JSON")
         if not self.critique_responses:
             return CritiqueResult(
                 start_idx=start_idx, end_idx=end_idx, start_quote="", end_quote=""
