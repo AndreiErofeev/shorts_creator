@@ -475,7 +475,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
                 current,
                 guard_moves=[
                     *current.guard_moves,
-                    {"guard": "scene_change", "error": True, "reason": str(error)[:200]},
+                    {"guard": "scene_snap", "error": True, "reason": str(error)[:200]},
                 ],
             )
         else:

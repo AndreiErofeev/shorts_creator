@@ -148,19 +148,21 @@ def snap_to_word(
     padded value or the unpadded one. See `enforce_word_safety` for the no-pad
     variant every later guard re-checks with -- padding must never accumulate across
     guards that merely re-verify a boundary they didn't move. `source_duration_seconds`
-    (review r3 nit), when given, bounds the padded end from above -- the start is
-    already bounded below at 0.0 -- so the pad can never push a boundary past the
-    Source Video's own probed length, the one place an overshoot was otherwise
-    possible (every later guard is transitively bounded by real ASR/detector data)."""
+    (review r3 nit), when given, bounds the padded end target from above -- the start
+    is already bounded below at 0.0 the same way -- before word-safety snapping is
+    applied, not after: AC1 always wins over this defensive bound, so if the word
+    containing the bounded target itself overruns the probed duration, the boundary
+    still ends at that word's own edge rather than landing inside it."""
     moves: list[GuardMove] = []
 
     new_start = _safe_start(max(0.0, start - pad_seconds), words)
     if new_start != start:
         moves.append(GuardMove("word_snap", "start", start, new_start))
 
-    new_end = _safe_end(end + pad_seconds, words)
+    end_target = end + pad_seconds
     if source_duration_seconds is not None:
-        new_end = min(new_end, source_duration_seconds)
+        end_target = min(end_target, source_duration_seconds)
+    new_end = _safe_end(end_target, words)
     if new_end != end:
         moves.append(GuardMove("word_snap", "end", end, new_end))
 

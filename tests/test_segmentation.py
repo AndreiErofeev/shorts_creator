@@ -2078,6 +2078,30 @@ class TestWordSnapDomainFunction:
 
         assert end == 10.15
 
+    def test_word_safety_wins_over_the_duration_bound_when_the_containing_word_overruns_it(
+        self,
+    ):
+        """Review r1 round-2 MAJOR: the old fix bounded `new_end` with a plain `min()`
+        *after* `_safe_end` had already snapped it -- so when the padded target landed
+        inside a word whose own end overran `source_duration_seconds`, the post-snap
+        clamp pulled the boundary back inside that word (AC1 violation, with no
+        guard_moves entry, since the pre/post clamp values happened to be equal). The
+        fix bounds the pad TARGET first: `_safe_end` then sees the clamped target,
+        finds it's inside the word, and extends to that word's own edge -- past the
+        bound -- since AC1 always wins over this defensive one. Word `[9.9, 10.5]`,
+        `source_duration_seconds=10.0`: the un-padded end (9.85) pads out to exactly
+        10.0, which is inside the word."""
+        words = [Word("a", 0.81, 9.85), Word("b", 9.9, 10.5)]
+
+        _start, end, moves = candidate_domain.snap_to_word(
+            0.0, 9.85, words, pad_seconds=0.15, source_duration_seconds=10.0
+        )
+
+        assert end == 10.5  # the word's own edge, not clamped inside it at 10.0
+        assert not (9.9 < end < 10.5)  # AC1: never strictly inside the word
+        end_moves = [m for m in moves if m.boundary == "end"]
+        assert end_moves and end_moves[-1].after == end  # provenance agrees
+
     def test_a_zero_length_word_is_never_treated_as_containing_a_boundary(self):
         """Probe (e): a zero-duration word (`start == end`, a real ASR artifact) can
         never satisfy the strict `word.start < t < word.end` containment check --
@@ -2622,11 +2646,14 @@ class TestSceneCutsFaultIsolatedLikeTheCriticNeverFailsTheWholeAttempt:
         # guarded) boundaries -- scene-snap never ran to completion, so it never moved
         # them.
         assert row.end_seconds > row.start_seconds
-        [error_move] = [m for m in row.guard_moves if m["guard"] == "scene_change"]
+        # Review r3 round-2 minor: unified on "scene_snap" for both the happy path
+        # and the error path -- same logical guard, one provenance name -- rather
+        # than a separately-named "scene_change" for the error entry.
+        [error_move] = [m for m in row.guard_moves if m["guard"] == "scene_snap" and m.get("error")]
         assert error_move["error"] is True
         assert isinstance(error_move["reason"], str) and error_move["reason"]
-        # No scene_snap entry either -- the guard never got as far as recording one.
-        assert not any(m["guard"] == "scene_snap" for m in row.guard_moves)
+        # No successful scene_snap entry -- the guard never got as far as recording one.
+        assert not any(m["guard"] == "scene_snap" and not m.get("error") for m in row.guard_moves)
 
     def test_every_surviving_candidates_own_scene_cuts_failure_is_tolerated_independently(
         self, analyze, drain, clean_database, media, transcription, segmentation
@@ -2669,7 +2696,7 @@ class TestSceneCutsFaultIsolatedLikeTheCriticNeverFailsTheWholeAttempt:
         rows = _candidates(clean_database, analysis_id)
         assert len(rows) == 2  # both survive, neither discarded by the shared failure
         for row in rows:
-            assert any(m["guard"] == "scene_change" and m.get("error") for m in row.guard_moves)
+            assert any(m["guard"] == "scene_snap" and m.get("error") for m in row.guard_moves)
 
 
 class TestSceneChangeRealAdapterMeasuredNotAssumed:
@@ -2813,6 +2840,13 @@ class TestNoSpeakerOrDiarizationLogicAnywhere:
         transcription,
         clean_database,
     ):
+        # Review r3 round-2 minor: the scene guard used to persist its error-path
+        # entries under a different name ("scene_change") than its happy-path ones
+        # ("scene_snap"), which this whitelist never caught since nothing here used to
+        # exercise the error path. Forcing scene_cuts to raise proves the fix actually
+        # keeps every guard_moves entry -- happy path and error path alike -- under one
+        # name.
+        media.scene_cuts_raises = True
         words = load_transcript("ru")
         transcription.words = words
         segmentation.responses = [SegmentationResult(candidates=load_candidates("ru"))]
@@ -2829,6 +2863,9 @@ class TestNoSpeakerOrDiarizationLogicAnywhere:
         rows = _candidates(clean_database, analysis_id)
         guard_names = {m["guard"] for row in rows for m in row.guard_moves}
         assert guard_names <= {"word_snap", "duration_clamp", "pause_snap", "scene_snap"}
+        assert any(
+            m["guard"] == "scene_snap" and m.get("error") for row in rows for m in row.guard_moves
+        )
 
 
 def _guarded(
@@ -3163,6 +3200,87 @@ class TestGuardInvariantsHoldAcrossFixturesAndPresets:
             for b in rows:
                 if a.id != b.id:
                     assert not (a.start_seconds < b.end_seconds and b.start_seconds < a.end_seconds)
+
+
+class TestWordSnapDurationBoundNeverReintroducesAWordUnsafeBoundaryAtTheSeam:
+    """Review r1 round-2 MAJOR, seam-level companion to the domain test above: drives a
+    chunk whose last word's own end genuinely overruns the Source Video's probed
+    duration (a realistic ffprobe-vs-ASR mismatch) through the real analyze()/drain()
+    seam, and asserts the persisted Candidate never lands inside that word and that
+    guard_moves agrees with what was actually persisted."""
+
+    def test_a_last_word_overrunning_the_probed_source_duration_never_persists_a_word_unsafe_end(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        transcription,
+        clean_database,
+    ):
+        # The candidate itself sits in the transcript's last ~50s (well inside the
+        # "short" preset's [15, 60] window) so duration-clamp never needs to pull it
+        # away from the chunk's own last word -- but the Source Video's probed
+        # duration (150.0, set below) is exactly what "short" + candidate_count=5
+        # needs at the offer-table boundary (150 / typical_clip_seconds 30 == 5).
+        words = [
+            Word(text="Привет", start=100.0, end=100.42),
+            Word(text="и", start=100.42, end=100.5),
+            Word(text="добро", start=100.5, end=100.81),
+            Word(text="пожаловать", start=100.81, end=149.85),
+            # The chunk's own last word ends 0.5s past the probed source duration
+            # (150.0) set below -- the exact shape review r1's probe reproduced.
+            Word(text="текст", start=149.9, end=150.5),
+        ]
+        transcription.words = words
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=0,
+                        end_idx=0,
+                        title="t",
+                        start_quote="Привет и",
+                        end_quote="добро пожаловать",
+                        reason="r",
+                        score=85,
+                    )
+                ]
+            )
+        ]
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=150.0
+        )
+        confirmed = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm",
+            json={"preset": "short", "lo_seconds": 15, "hi_seconds": 60, "candidate_count": 5},
+        )
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) == 1
+        row = rows[0]
+
+        # AC1: the persisted end must never land inside the overrunning word, even
+        # though it exceeds the probed duration (150.0) by design -- AC1 wins.
+        assert not (149.9 < row.end_seconds < 150.5)
+        assert row.end_seconds == 150.5
+
+        # guard_moves must agree with what was actually persisted, not go silent the
+        # way the pre-fix code did when the pre/post-clamp values happened to match.
+        word_snap_end_moves = [
+            m for m in row.guard_moves if m["guard"] == "word_snap" and m["boundary"] == "end"
+        ]
+        assert word_snap_end_moves
+        assert word_snap_end_moves[-1]["after"] == row.end_seconds
 
 
 class TestGuardChainToleratesWordsOutOfChronologicalOrder:
