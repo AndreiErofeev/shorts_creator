@@ -125,6 +125,8 @@ def _match_candidate(
     flat_words: Sequence[Word],
     chunk_index: int,
     quote_match_threshold: float,
+    title_max_len: int,
+    reason_max_len: int,
 ) -> MatchedCandidate:
     start_line_idx = max(0, min(raw.start_idx, len(lines) - 1))
     end_line_idx = max(start_line_idx, min(raw.end_idx, len(lines) - 1))
@@ -149,9 +151,13 @@ def _match_candidate(
         chunk_index=chunk_index,
         start_line_idx=start_line_idx,
         end_line_idx=end_line_idx,
-        title=raw.title,
-        reason=raw.reason,
-        score=raw.score,
+        # r2 round-2 MAJOR: enforced here, not only in the adapter's private parse --
+        # this is the one place every Segmentation implementation's output passes
+        # through, so the invariant (DB candidate_score_check; storage/response size)
+        # holds regardless of which port implementation produced `raw`.
+        title=raw.title[:title_max_len],
+        reason=raw.reason[:reason_max_len],
+        score=max(0, min(100, raw.score)),
         start_quote=raw.start_quote,
         end_quote=raw.end_quote,
         start_seconds=start_seconds,
@@ -169,15 +175,22 @@ def match_candidates(
     flat_words: Sequence[Word],
     chunk_index: int,
     quote_match_threshold: float,
+    title_max_len: int,
+    reason_max_len: int,
 ) -> list[MatchedCandidate]:
     """Pure matching, no port call: fuzzy-matches every raw proposal's quotes back to
-    word timestamps. Split out from `segment_chunk` (D13 fix 1) so the handler's
-    per-chunk malformed-response retry can wrap only the port call, not this -- a future
-    bug in here must fail loudly like any other engine bug, not get silently reclassified
-    as "the vendor sent bad data". A raw proposal that resolves to a non-positive
-    duration (a malformed quote pair) is dropped here rather than crashing the whole
-    Analysis -- the same "still succeeds" ethos spec-mvp.md gives guard-dropped
-    Candidates, one step earlier."""
+    word timestamps, and clamps score/title/reason to the DB/storage invariants
+    (r2 round-2 MAJOR: this, not `OpenRouterSegmentation`'s private parse, is the one
+    place every `Segmentation` implementation's output passes through, so a
+    `RawCandidate(score=150)` from any adapter -- real or fake -- can never reach
+    `insert_candidate` and abort the whole insert loop over one bad candidate). Split
+    out from `segment_chunk` (D13 fix 1) so the handler's per-chunk malformed-response
+    retry can wrap only the port call, not this -- a future bug in here must fail
+    loudly like any other engine bug, not get silently reclassified as "the vendor sent
+    bad data". A raw proposal that resolves to a non-positive duration (a malformed
+    quote pair) is dropped here rather than crashing the whole Analysis -- the same
+    "still succeeds" ethos spec-mvp.md gives guard-dropped Candidates, one step
+    earlier."""
     matched = [
         _match_candidate(
             raw,
@@ -185,6 +198,8 @@ def match_candidates(
             flat_words=flat_words,
             chunk_index=chunk_index,
             quote_match_threshold=quote_match_threshold,
+            title_max_len=title_max_len,
+            reason_max_len=reason_max_len,
         )
         for raw in raw_candidates
     ]
@@ -202,6 +217,8 @@ def segment_chunk(
     words_per_line: int,
     chunk_index: int,
     quote_match_threshold: float,
+    title_max_len: int,
+    reason_max_len: int,
 ) -> list[MatchedCandidate]:
     """One Segmentation call for this chunk's transcript, then `match_candidates`.
     Engine-level convenience (and test seam) that combines both steps; the handler
@@ -223,6 +240,8 @@ def segment_chunk(
         flat_words=words,
         chunk_index=chunk_index,
         quote_match_threshold=quote_match_threshold,
+        title_max_len=title_max_len,
+        reason_max_len=reason_max_len,
     )
 
 
@@ -243,6 +262,8 @@ def critique_candidate(
     language: str,
     words_per_line: int,
     quote_match_threshold: float,
+    title_max_len: int,
+    reason_max_len: int,
 ) -> CriticVerdict:
     """D3: one call per Candidate. The critic sees the same line window the generator's
     own quote match used (its clip, plus one line of margin either side to have somewhere
@@ -269,6 +290,8 @@ def critique_candidate(
         flat_words=words,
         chunk_index=candidate.chunk_index,
         quote_match_threshold=quote_match_threshold,
+        title_max_len=title_max_len,
+        reason_max_len=reason_max_len,
     )
     return apply_critic_extension(
         original_start=candidate.start_seconds,

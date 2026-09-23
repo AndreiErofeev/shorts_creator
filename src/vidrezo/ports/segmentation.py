@@ -341,4 +341,14 @@ class OpenRouterSegmentation:
             headers={"Authorization": f"Bearer {self.api_key}"},
         )
         response.raise_for_status()
-        return _extract_content(response.json())
+        # Round-2 repair (r1 BLOCKER): the *outer* HTTP body decode -- a CDN error page,
+        # a truncated response, any 200 whose body simply isn't JSON -- must convert to
+        # MalformedSegmentationResponse exactly like `_extract_content`'s inner
+        # `choices` lookup does, or it escapes the handler's
+        # `except MalformedSegmentationResponse` unclassified and fails the whole Job
+        # attempt (the same bug class as the empty-`choices` case, one call earlier).
+        try:
+            body = response.json()
+        except json.JSONDecodeError as error:
+            raise MalformedSegmentationResponse(f"response body was not JSON: {error}") from error
+        return _extract_content(body)

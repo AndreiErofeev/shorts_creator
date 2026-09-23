@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import json
 from uuid import UUID
 
@@ -434,6 +435,8 @@ class TestCriticOffByDefaultAndExtendOnly:
             language="en",
             words_per_line=2,
             quote_match_threshold=0.70,
+            title_max_len=200,
+            reason_max_len=500,
         )
 
         assert verdict.end_rejected is True
@@ -745,6 +748,8 @@ class TestQuoteMatchFallsBackToTheLineBoundary:
             words_per_line=12,
             chunk_index=0,
             quote_match_threshold=0.70,
+            title_max_len=200,
+            reason_max_len=500,
         )
 
         assert matched.snap == "line/quote"
@@ -783,6 +788,8 @@ class TestDegenerateCandidatesAreDroppedNotCrashed:
             words_per_line=12,
             chunk_index=0,
             quote_match_threshold=0.70,
+            title_max_len=200,
+            reason_max_len=500,
         )
 
         assert matched == []  # dropped, not persisted, and nothing raised
@@ -829,6 +836,8 @@ class TestOutOfRangeGeneratorIndicesAreClampedNotCrashed:
             words_per_line=2,
             chunk_index=0,
             quote_match_threshold=0.70,
+            title_max_len=200,
+            reason_max_len=500,
         )
         return matched
 
@@ -1099,6 +1108,146 @@ class TestEmptyChoicesIsClassifiedAsMalformed:
             )
 
 
+class TestNonJsonHttpBodyIsClassifiedAsMalformed:
+    """Round-2 repair (r1 BLOCKER): the outer HTTP response body -- not just the
+    model's own `content` field inside it -- must classify as
+    MalformedSegmentationResponse. OpenRouter, or anything in front of it (a CDN error
+    page, a truncated response), can return HTTP 200 with a body that isn't JSON at
+    all; `response.json()` must not leak a raw `json.JSONDecodeError` past the
+    handler's per-chunk retry (spec-mvp.md :233)."""
+
+    def _mock_adapter(self, body: bytes) -> OpenRouterSegmentation:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=body)
+
+        return OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=httpx.Client(
+                base_url="https://openrouter.ai", transport=httpx.MockTransport(handler)
+            ),
+        )
+
+    def test_a_non_json_response_body_raises_malformed_not_json_decode_error(self):
+        adapter = self._mock_adapter(b"not json at all, an html error page maybe <html>")
+
+        with pytest.raises(MalformedSegmentationResponse):
+            adapter.segment(
+                lines=[TranscriptLine(0, 0.0, 1.0, "a")],
+                language="ru",
+                lo_seconds=15,
+                hi_seconds=60,
+                candidate_count=1,
+            )
+
+    def test_a_non_json_response_body_also_raises_malformed_for_critique(self):
+        adapter = self._mock_adapter(b"<html>502 bad gateway</html>")
+
+        with pytest.raises(MalformedSegmentationResponse):
+            adapter.critique(
+                lines=[TranscriptLine(0, 0.0, 1.0, "a")], start_idx=0, end_idx=0, language="ru"
+            )
+
+    def test_a_chunk_with_a_non_json_body_is_retried_and_other_chunks_still_persist(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        ports,
+        config,
+        clean_database,
+    ):
+        """Seam-level: swaps the real `OpenRouterSegmentation` in for
+        `ports.segmentation` (ADR 0002 means the API app never calls this port at all,
+        so this only changes what the worker-side drain below does) behind a transport
+        that returns a non-JSON body for the first chunk's calls and a well-formed one
+        for the second chunk's -- proving the fix holds through the real per-chunk
+        retry loop in `_segment_analysis`, not just at the adapter's own boundary."""
+        calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls <= 2:  # chunk 1's initial attempt + its one malformed_retries retry
+                return httpx.Response(200, content=b"not json")
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "candidates": [
+                                            {
+                                                "start_idx": 0,
+                                                "end_idx": 0,
+                                                "title": "t",
+                                                "start_quote": "Привет и",
+                                                "end_quote": "добро пожаловать",
+                                                "reason": "r",
+                                                "score": 80,
+                                            }
+                                        ]
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+        real_adapter = OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=httpx.Client(
+                base_url="https://openrouter.ai", transport=httpx.MockTransport(handler)
+            ),
+        )
+        custom_ports = dataclasses.replace(ports, segmentation=real_adapter)
+        segmentation_drain = _drain_with(clean_database, custom_ports, config)
+
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=FIFTY_FIVE_MINUTES
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=5)
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        segmentation_drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) == 1  # only chunk 2's candidate -- chunk 1 gave up after retrying
+        assert rows[0].chunk_index == 1
+        assert calls == 3  # chunk 1: 2 malformed calls, chunk 2: 1 well-formed call
+        with clean_database.connection() as conn:
+            [(status,)] = conn.execute(
+                "SELECT status FROM job WHERE kind = 'analysis' ORDER BY attempt DESC LIMIT 1"
+            ).fetchall()
+        assert status == "succeeded"  # the whole attempt still succeeds (spec-mvp.md :233)
+
+
 class TestScoreIsClampedAtTheParseBoundary:
     """D13 fix 2 (review-repair 1): a score outside 0-100 from the model (LLMs
     routinely drift outside an asked numeric range) is clamped at the same parse
@@ -1203,6 +1352,100 @@ class TestTitleAndReasonAreTruncatedAtTheParseBoundary:
 
         assert len(result.candidates[0].title) == 200
         assert len(result.candidates[0].reason) == 500
+
+
+class TestScoreAndLengthInvariantsEnforcedForAnySegmentationImplementation:
+    """Round-2 repair (r2 MAJOR): score clamp and title/reason truncation must hold
+    regardless of which Segmentation implementation produced the RawCandidate, not
+    just OpenRouterSegmentation's own private parse. FakeSegmentation bypasses that
+    parse entirely (it hands back RawCandidate objects directly), so a score/title/
+    reason it returns unmodified proves the invariant is enforced in
+    engine/segmentation.py's match_candidates -- the one place every implementation's
+    output passes through -- rather than being an accidental property of one adapter."""
+
+    def test_an_out_of_range_score_from_the_port_is_clamped_not_a_crashed_attempt(
+        self, analyze, drain, clean_database, segmentation
+    ):
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=0,
+                        end_idx=0,
+                        title="t",
+                        start_quote="Привет и",
+                        end_quote="добро пожаловать",
+                        reason="r",
+                        score=150,
+                    )
+                ]
+            )
+        ]
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) == 1  # persisted, not discarded by a candidate_score_check crash
+        assert rows[0].score == 100
+        with clean_database.connection() as conn:
+            [(status,)] = conn.execute(
+                "SELECT status FROM job WHERE kind = 'analysis' ORDER BY attempt DESC LIMIT 1"
+            ).fetchall()
+        assert status == "succeeded"
+
+    def test_a_negative_score_from_the_port_is_clamped_to_zero(
+        self, analyze, drain, clean_database, segmentation
+    ):
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=0,
+                        end_idx=0,
+                        title="t",
+                        start_quote="Привет и",
+                        end_quote="добро пожаловать",
+                        reason="r",
+                        score=-5,
+                    )
+                ]
+            )
+        ]
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        assert row.score == 0
+
+    def test_an_overlong_title_and_reason_from_the_port_are_truncated(
+        self, analyze, drain, clean_database, segmentation, config
+    ):
+        title_max_len = config.setting("segmentation", "title_max_len")
+        reason_max_len = config.setting("segmentation", "reason_max_len")
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=0,
+                        end_idx=0,
+                        title="t" * 300,
+                        start_quote="Привет и",
+                        end_quote="добро пожаловать",
+                        reason="r" * 700,
+                        score=50,
+                    )
+                ]
+            )
+        ]
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        assert len(row.title) == title_max_len
+        assert len(row.reason) == reason_max_len
 
 
 class TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure:
@@ -1464,6 +1707,8 @@ class TestRussianHyphenSplitQuoteMatching:
             words_per_line=12,
             chunk_index=0,
             quote_match_threshold=0.70,
+            title_max_len=200,
+            reason_max_len=500,
         )
 
         assert matched.snap == "quote/quote"  # matched the quote, not a line fallback

@@ -248,6 +248,8 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     model = context.config.setting("segmentation", "active_model")
     prompt_version = context.config.setting("segmentation", "prompt_version")
     quote_match_threshold = context.config.setting("segmentation", "quote_match_threshold")
+    title_max_len = context.config.setting("segmentation", "title_max_len")
+    reason_max_len = context.config.setting("segmentation", "reason_max_len")
 
     malformed_retries = context.config.setting("segmentation", "malformed_retries")
     all_candidates: list[segmentation_engine.MatchedCandidate] = []
@@ -300,6 +302,8 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
                 flat_words=words,
                 chunk_index=chunk.chunk_index,
                 quote_match_threshold=quote_match_threshold,
+                title_max_len=title_max_len,
+                reason_max_len=reason_max_len,
             )
             break
         all_candidates.extend(matched)
@@ -330,6 +334,8 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
                     language=language,
                     words_per_line=words_per_line,
                     quote_match_threshold=quote_match_threshold,
+                    title_max_len=title_max_len,
+                    reason_max_len=reason_max_len,
                 )
                 start_seconds, end_seconds = verdict.start_seconds, verdict.end_seconds
                 critic_verdict = verdict.as_provenance()
