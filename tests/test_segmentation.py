@@ -1,6 +1,6 @@
 import copy
 import json
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx
 import pytest
@@ -10,9 +10,10 @@ from tests.test_transcription import _ready_source_video
 from tests.test_transcription import analyze as _analyze
 from vidrezo.api import store as api_store
 from vidrezo.config import Config
+from vidrezo.domain.analysis import ANALYSIS_REFERENCE_TYPE
 from vidrezo.domain.candidate import apply_critic_extension, tier_for
+from vidrezo.domain.jobs import JobKind
 from vidrezo.engine import segmentation as segmentation_engine
-from vidrezo.jobs.handlers import JobContext, _segment_analysis
 from vidrezo.jobs.runner import JobRunner
 from vidrezo.ports.segmentation import (
     CritiqueResult,
@@ -61,6 +62,41 @@ def _with_segmentation_server(config: Config, **overrides) -> Config:
 
 def _drain_with(pool, ports, config: Config):
     return JobRunner(pool=pool, ports=ports, config=config).drain
+
+
+def _analysis_job_statuses(pool, analysis_id: UUID) -> list[str]:
+    with pool.connection() as conn:
+        return [
+            row[0]
+            for row in conn.execute(
+                "SELECT status FROM job WHERE kind = 'analysis' AND reference_id = %s"
+                " ORDER BY queued_at",
+                (analysis_id,),
+            ).fetchall()
+        ]
+
+
+def _retry_via_new_job_attempt(pool, ports, *, analysis_id: UUID, source_video_id: str) -> None:
+    """Mints a second Job for an already-processed Analysis and enqueues it -- the same
+    two calls `confirm_analysis` itself makes once it decides a retry is warranted
+    (api/routes/analysis.py:278-315: `store.insert_job` then `ports.queue.enqueue`),
+    invoked directly instead of through that route's FAILED-only gate. `idempotency_key`
+    omitted (`insert_job` only re-uses/increments an attempt when one is given) mints a
+    genuinely new attempt-1 row every time, exactly like every non-Analysis Job kind
+    already does. This is the nearest public boundary: it reaches the guard under test
+    (`analysis.model is not None`, jobs/handlers.py) through a real `JobRunner.drain()`
+    cycle, never by importing `_segment_analysis` or hand-building a `JobContext`."""
+    with pool.connection() as conn:
+        job_id = api_store.insert_job(
+            conn,
+            kind=JobKind.ANALYSIS,
+            payload={"analysis_id": str(analysis_id), "source_video_id": str(source_video_id)},
+            reference_type=ANALYSIS_REFERENCE_TYPE,
+            reference_id=analysis_id,
+            now=ports.clock.now(),
+        )
+        conn.commit()
+    ports.queue.enqueue({"job_id": str(job_id), "kind": str(JobKind.ANALYSIS)})
 
 
 class TestCandidatePersistsFullProvenance:
@@ -168,6 +204,50 @@ class TestScoreNeverAppearsInAnyApiResponse:
         )
 
         assert response.status_code == 404
+
+
+class TestCandidatesRouteRejectsASourceVideoAnalysisPairingMismatch:
+    """The pairing check (`analysis.source_video_id != source_video_id`,
+    api/routes/analysis.py) is a second, distinct guard from ownership of
+    `source_video_id` itself: a caller who legitimately owns *some* Source Video must
+    not be able to read a different one's Candidates just by pairing its own
+    source_video_id with someone else's analysis_id. `test_another_account_cannot_read_
+    this_analysiss_candidates` above never reaches this guard at all -- it 404s on
+    ownership of `source_video_id` first, since the other account owns no Source Video."""
+
+    def test_the_same_account_cannot_pair_it_with_a_different_source_video_of_its_own(
+        self, analyze, client, blob_store, media, drain
+    ):
+        _source_video_id, analysis_id = analyze()
+        drain()
+        other_source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+
+        response = client.get(
+            f"/source-videos/{other_source_video_id}/analysis/{analysis_id}/candidates"
+        )
+
+        assert response.status_code == 404
+        assert "candidates" not in response.json()
+
+    def test_another_account_cannot_pair_its_own_source_video_with_this_analysis(
+        self, analyze, second_client, make_account, sign_in_token, blob_store, media, drain
+    ):
+        _source_video_id, analysis_id = analyze()
+        drain()
+        make_account("other@example.com")
+        second_client.post("/auth/session", json={"token": sign_in_token("other@example.com")})
+        others_source_video_id = _ready_source_video(
+            second_client, blob_store, media, drain, duration_seconds=600
+        )
+
+        response = second_client.get(
+            f"/source-videos/{others_source_video_id}/analysis/{analysis_id}/candidates"
+        )
+
+        assert response.status_code == 404
+        assert "candidates" not in response.json()
 
 
 class TestFewerThanRequestedIsStatedNeverPadded:
@@ -708,6 +788,96 @@ class TestDegenerateCandidatesAreDroppedNotCrashed:
         assert matched == []  # dropped, not persisted, and nothing raised
 
 
+class TestOutOfRangeGeneratorIndicesAreClampedNotCrashed:
+    """A generator response is free-form LLM output with no guarantee `start_idx`/
+    `end_idx` fall inside the chunk's actual line count. `_match_candidate`
+    (engine/segmentation.py) clamps both into `[0, len(lines) - 1]` and forces
+    `end_line_idx >= start_line_idx`, so none of these ever reach an out-of-bounds
+    `lines[...]` index or the DB's own `start_line_idx >= 0` / `end_line_idx >=
+    start_line_idx` CHECK constraints (migrations/0015_candidate.sql). Three lines
+    (words_per_line=2 over six words), so a valid index is 0..2."""
+
+    @staticmethod
+    def _six_words() -> list[Word]:
+        return [Word(text=f"w{i}", start=float(i), end=float(i) + 0.9) for i in range(6)]
+
+    def _matched(self, *, start_idx: int, end_idx: int) -> segmentation_engine.MatchedCandidate:
+        fake = FakeSegmentation(
+            responses=[
+                SegmentationResult(
+                    candidates=[
+                        RawCandidate(
+                            start_idx=start_idx,
+                            end_idx=end_idx,
+                            title="t",
+                            start_quote="does not match anything",
+                            end_quote="does not match anything either",
+                            reason="r",
+                            score=50,
+                        )
+                    ]
+                )
+            ]
+        )
+        [matched] = segmentation_engine.segment_chunk(
+            segmentation=fake,
+            words=self._six_words(),
+            language="en",
+            lo_seconds=15,
+            hi_seconds=60,
+            candidate_count=5,
+            words_per_line=2,
+            chunk_index=0,
+            quote_match_threshold=0.70,
+        )
+        return matched
+
+    def test_negative_indices_clamp_to_the_first_line(self):
+        matched = self._matched(start_idx=-5, end_idx=-3)
+
+        assert (matched.start_line_idx, matched.end_line_idx) == (0, 0)
+        assert matched.end_seconds > matched.start_seconds
+
+    def test_indices_beyond_the_line_count_clamp_to_the_last_line(self):
+        matched = self._matched(start_idx=999, end_idx=999_999)
+
+        assert (matched.start_line_idx, matched.end_line_idx) == (2, 2)
+        assert matched.end_seconds > matched.start_seconds
+
+    def test_an_inverted_start_after_end_is_corrected_not_left_inverted(self):
+        matched = self._matched(start_idx=2, end_idx=0)
+
+        assert matched.start_line_idx == matched.end_line_idx == 2  # end pulled up to start
+        assert matched.end_seconds > matched.start_seconds
+
+    def test_extreme_indices_never_crash_the_attempt_end_to_end(
+        self, analyze, drain, clean_database, segmentation
+    ):
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=-100,
+                        end_idx=100_000,
+                        title="t",
+                        start_quote="zzz not present",
+                        end_quote="zzz not present either",
+                        reason="r",
+                        score=50,
+                    )
+                ]
+            )
+        ]
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        assert 0 <= row.start_line_idx <= row.end_line_idx
+        assert row.end_seconds > row.start_seconds
+        assert _analysis_job_statuses(clean_database, analysis_id)[-1] == "succeeded"
+
+
 class TestCriticExtensionDomainFunction:
     """Pure unit tests of the extend-only rule itself (D3)."""
 
@@ -1166,38 +1336,88 @@ class TestATransportErrorFailsTheWholeAttemptWithNothingPersisted:
 
 
 class TestSegmentationPhaseIsIdempotentOnRerun:
-    """Decision: an idempotent re-run of the Job does not duplicate Candidates. The
-    guard is the first line of `_segment_analysis`: if this Analysis already has
-    Candidates, it returns immediately, calling the Segmentation port not at all."""
+    """The guard (`analysis.model is not None`, jobs/handlers.py) proved through the real
+    seam, not by importing `_segment_analysis` or hand-building a `JobContext`.
 
-    def test_rerunning_the_segmentation_phase_persists_nothing_new_and_calls_no_vendor(
-        self, analyze, drain, clean_database, ports, config
+    `confirm_analysis` only mints a second Job attempt once the prior one is FAILED
+    (api/routes/analysis.py:205-231), and `_segment_analysis`'s single closing
+    `conn.commit()` (jobs/handlers.py, after `record_segmentation_params`) means a
+    *completed* phase -- Candidates persisted or not -- always ends its Job SUCCEEDED.
+    So cases (a)/(b) below, a completed phase's rerun, cannot be reached through
+    `confirm` at all: `_retry_via_new_job_attempt` (`store.insert_job` + `queue.enqueue`,
+    the same two calls `confirm_analysis` itself makes) is the nearest public boundary
+    that still reaches the guard through a real `JobRunner.drain()` cycle. Case (c), a
+    transport failure that genuinely leaves the prior attempt FAILED, *is* reachable
+    through `confirm` and is exercised that way below.
+    """
+
+    def test_a_completed_run_with_candidates_is_not_rerun(
+        self, analyze, drain, clean_database, ports
     ):
-        _source_video_id, analysis_id = analyze()
+        source_video_id, analysis_id = analyze()
         drain()
-        [original] = _candidates(clean_database, analysis_id)
+        rows_before = _candidates(clean_database, analysis_id)
+        assert len(rows_before) == 1
         calls_before = len(ports.segmentation.calls)
-
         with clean_database.connection() as conn:
-            analysis = api_store.get_analysis(conn, analysis_id=analysis_id)
-            _segment_analysis(
-                JobContext(
-                    job_id=uuid4(),
-                    attempt=2,
-                    payload={},
-                    message={},
-                    ports=ports,
-                    config=config,
-                    conn=conn,
-                ),
-                analysis,
-            )
-            conn.commit()
+            assert api_store.get_analysis(conn, analysis_id=analysis_id).model is not None
+
+        _retry_via_new_job_attempt(
+            clean_database, ports, analysis_id=analysis_id, source_video_id=source_video_id
+        )
+        drain()
+
+        rows_after = _candidates(clean_database, analysis_id)
+        assert [row.id for row in rows_after] == [row.id for row in rows_before]  # no dup
+        assert len(ports.segmentation.calls) == calls_before  # no new vendor call at all
+        assert _analysis_job_statuses(clean_database, analysis_id)[-1] == "succeeded"
+
+    def test_a_completed_run_with_zero_candidates_is_not_rerun(
+        self, analyze, drain, clean_database, ports, segmentation
+    ):
+        # D13 fix 3: the old guard (`candidates_for_analysis(...)`) was falsy on this
+        # exact outcome and would have re-run the vendor here -- this is the case that
+        # made the fix necessary.
+        segmentation.responses = [SegmentationResult(candidates=[])]
+        source_video_id, analysis_id = analyze()
+        drain()
+        assert _candidates(clean_database, analysis_id) == []
+        calls_before = len(segmentation.calls)
+        with clean_database.connection() as conn:
+            assert api_store.get_analysis(conn, analysis_id=analysis_id).model is not None
+
+        _retry_via_new_job_attempt(
+            clean_database, ports, analysis_id=analysis_id, source_video_id=source_video_id
+        )
+        drain()
+
+        assert _candidates(clean_database, analysis_id) == []  # still zero, not re-inserted
+        assert len(segmentation.calls) == calls_before  # no new vendor call
+        assert _analysis_job_statuses(clean_database, analysis_id)[-1] == "succeeded"
+
+    def test_a_transport_failure_mid_phase_leaves_no_marker_and_the_retry_resegments(
+        self, analyze, client, drain, clean_database, segmentation
+    ):
+        segmentation.fail_on_calls = {1}
+        source_video_id, analysis_id = analyze()
+
+        drain()
+
+        assert _candidates(clean_database, analysis_id) == []
+        with clean_database.connection() as conn:
+            failed_analysis = api_store.get_analysis(conn, analysis_id=analysis_id)
+        assert failed_analysis.model is None  # no marker -- nothing short-circuits a retry
+        assert _analysis_job_statuses(clean_database, analysis_id)[-1] == "failed"
+
+        segmentation.fail_on_calls = set()
+        confirmed_again = _confirm_with_count(client, source_video_id, candidate_count=10)
+        assert confirmed_again.status_code == 201  # FAILED is what confirm retries
+        drain()
 
         rows = _candidates(clean_database, analysis_id)
-        assert len(rows) == 1
-        assert rows[0].id == original.id  # the same row, not a duplicate
-        assert len(ports.segmentation.calls) == calls_before  # no new vendor call at all
+        assert len(rows) == 1  # the retry actually re-segmented, not silently skipped
+        with clean_database.connection() as conn:
+            assert api_store.get_analysis(conn, analysis_id=analysis_id).model is not None
 
 
 class TestRussianHyphenSplitQuoteMatching:
