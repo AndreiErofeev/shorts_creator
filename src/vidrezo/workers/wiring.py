@@ -95,7 +95,12 @@ def build_ports(config: Config) -> Ports:
             dead_letter_queue_url=os.environ["VIDREZO_DEAD_LETTER_QUEUE_URL"],
         ),
         blob_store=blob_store,
-        media=FfmpegMedia(blob_store=blob_store),
+        media=FfmpegMedia(
+            blob_store=blob_store,
+            scene_adaptive_threshold=config.setting(
+                "segmentation", "scene_snap_adaptive_threshold"
+            ),
+        ),
         source_fetch=YtDlpSourceFetch(blob_store=blob_store),
         transcription=build_transcription(config),
         segmentation=build_segmentation(config),
