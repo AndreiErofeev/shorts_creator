@@ -299,13 +299,24 @@ def _snap_boundary_to_pause(
     pad_seconds: float,
     max_shift_seconds: float,
 ) -> float:
+    """A gap only qualifies if `t` already sits at or past its near edge -- since the
+    computed target always lands within [gap_start, gap_end], that guarantees the
+    whole move from `t` to the target stays inside the gap's own silence, never
+    crossing real word content to get there. A gap whose *near* edge lies on the far
+    side of `t` (a pause still ahead of/behind the clip's current span) is excluded
+    outright, not just de-prioritized by distance -- otherwise the nearest-by-distance
+    pick could land on a genuine in-clip pause (e.g. a mid-sentence breath) and
+    silently eat real content from the front/back of the clip (review finding)."""
     best: float | None = None
     for gap_start, gap_end in gaps:
-        target = (
-            min(gap_end, gap_start + pad_seconds)
-            if to_start_of_gap
-            else max(gap_start, gap_end - pad_seconds)
-        )
+        if to_start_of_gap:
+            if gap_end < t:
+                continue  # gap lies entirely before t -- moving there eats content
+            target = min(gap_end, gap_start + pad_seconds)
+        else:
+            if gap_start > t:
+                continue  # gap lies entirely after t -- moving there eats content
+            target = max(gap_start, gap_end - pad_seconds)
         distance = abs(target - t)
         if distance <= max_shift_seconds and (best is None or distance < abs(best - t)):
             best = target

@@ -2066,24 +2066,50 @@ class TestOverlapDedupeDomainFunction:
 class TestPauseSnapDomainFunction:
     """D6 guard 4 / D5: a boundary snaps to the nearest inter-word gap >=
     `min_gap_seconds` within `max_shift_seconds`; a start lands at the gap's end minus
-    pad, an end at the gap's start plus pad."""
+    pad, an end at the gap's start plus pad -- only a gap whose near edge `t` has
+    already reached qualifies, so the move never crosses real content to get there
+    (review finding -- see the regression test below)."""
 
-    def test_a_boundary_snaps_to_the_nearest_qualifying_gap(self):
-        words = [
-            Word("a", 0.0, 1.0),
-            Word("b", 1.0, 2.0),
-            Word("c", 2.5, 3.5),
-            Word("d", 3.5, 4.5),
-            Word("e", 10.0, 11.0),
-        ]
+    def test_start_snaps_earlier_into_the_preceding_gap(self):
+        words = [Word("a", 0.0, 1.0), Word("b", 1.0, 2.0), Word("c", 2.5, 3.5)]
+        # The clip currently starts exactly at "c"; a 0.5s pause precedes it.
 
-        start, end, moves = candidate_domain.snap_to_pause(
-            2.3, 2.55, words, min_gap_seconds=0.3, max_shift_seconds=1.0, pad_seconds=0.05
+        start, _end, moves = candidate_domain.snap_to_pause(
+            2.5, 3.5, words, min_gap_seconds=0.3, max_shift_seconds=1.0, pad_seconds=0.05
         )
 
         assert start == 2.45  # gap (2.0, 2.5): max(2.0, 2.5-0.05)
+        assert [m.boundary for m in moves] == ["start"]
+
+    def test_end_snaps_later_into_the_following_gap(self):
+        words = [Word("a", 0.0, 1.0), Word("b", 1.0, 2.0), Word("c", 2.5, 3.5)]
+        # The clip currently ends exactly at "b"; a 0.5s pause follows it.
+
+        _start, end, moves = candidate_domain.snap_to_pause(
+            0.0, 2.0, words, min_gap_seconds=0.3, max_shift_seconds=1.0, pad_seconds=0.05
+        )
+
         assert end == 2.05  # gap (2.0, 2.5): min(2.5, 2.0+0.05)
-        assert {m.guard for m in moves} == {"pause_snap"}
+        assert [m.boundary for m in moves] == ["end"]
+
+    def test_an_in_clip_pause_ahead_of_the_boundary_never_eats_content(self):
+        # Review finding: a short pause *inside* the clip (after the current start,
+        # e.g. a mid-sentence breath) must never be considered at all for a start
+        # snap, even if it would be numerically closer than the real pre-clip
+        # silence -- only the pre-clip gap may win.
+        words = [
+            Word("pre", 9.0, 9.5),
+            Word("first", 10.0, 10.2),  # clip starts here
+            Word("breath", 10.6, 10.8),  # in-clip gap (10.2, 10.6) -- must be ignored
+            Word("rest", 10.8, 11.0),
+        ]
+
+        start, _end, moves = candidate_domain.snap_to_pause(
+            10.0, 11.0, words, min_gap_seconds=0.3, max_shift_seconds=2.0, pad_seconds=0.15
+        )
+
+        assert start == 9.85  # gap (9.5, 10.0): max(9.5, 10.0-0.15) -- pre-clip, not in-clip
+        assert moves[0].boundary == "start"
 
     def test_a_gap_smaller_than_the_minimum_is_ignored(self):
         words = [Word("a", 0.0, 1.0), Word("b", 1.1, 2.0)]  # 0.1s gap < 0.3s minimum

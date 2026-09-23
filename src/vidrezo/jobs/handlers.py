@@ -441,7 +441,10 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             hi_seconds=hi_seconds,
             finalized=finalized,
             always_record=True,  # D7: CPU cost is recorded whether or not it moved.
-            extra={"cpu_s": round(scene_start.cpu_seconds + scene_end.cpu_seconds, 4)},
+            extra_by_boundary={
+                "start": {"cpu_s": round(scene_start.cpu_seconds, 4)},
+                "end": {"cpu_s": round(scene_end.cpu_seconds, 4)},
+            },
         )
 
         finalized.append((current.start_seconds, current.end_seconds))

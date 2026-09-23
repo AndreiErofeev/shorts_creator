@@ -401,7 +401,7 @@ def apply_boundary_nudge(
     hi_seconds: float,
     finalized: Sequence[tuple[float, float]],
     always_record: bool = False,
-    extra: dict[str, Any] | None = None,
+    extra_by_boundary: dict[str, dict[str, Any]] | None = None,
 ) -> GuardedCandidate:
     """D6, second half: a post-truncation nudge (critic/pause/scene) is re-checked for
     word safety (`enforce_word_safety` -- AC1 must hold for every persisted Candidate,
@@ -410,9 +410,12 @@ def apply_boundary_nudge(
     the duration window and against every already-finalized (higher-score, this
     Analysis) Candidate's span -- break either invariant and the whole nudge is
     reverted, recorded as reverted in `guard_moves` (D6), not silently dropped from the
-    record. `always_record`/`extra` exist for scene-snap only: CPU cost is measured
-    whether or not the boundary actually moved (KAN-95 brief S3), so that guard writes a
-    provenance entry every time, carrying `cpu_s`."""
+    record. `always_record`/`extra_by_boundary` exist for scene-snap only: CPU cost is
+    measured whether or not the boundary actually moved (KAN-95 brief S3), so that
+    guard writes a provenance entry every time, carrying `cpu_s` -- keyed per boundary
+    (`{"start": {...}, "end": {...}}`), since each boundary's own window is a separate
+    detector call with its own separate cost; a single shared value would double-count
+    when summed per Candidate."""
     resnap_start, resnap_end, resnap_moves = candidate_domain.enforce_word_safety(
         proposed_start, proposed_end, words
     )
@@ -429,8 +432,9 @@ def apply_boundary_nudge(
     ):
         if before == after and not always_record:
             continue
+        extra = (extra_by_boundary or {}).get(boundary, {})
         move = candidate_domain.GuardMove(
-            guard_name, boundary, before, after, reverted=not accept, extra=extra or {}
+            guard_name, boundary, before, after, reverted=not accept, extra=extra
         )
         new_moves.append(move.as_provenance())
     if accept:
