@@ -2754,18 +2754,42 @@ class TestApiHasNoMediaRefusesSceneCuts:
     the `Media` Protocol without a matching override, so it silently inherited the
     Protocol's own stub body and returned `None` instead of raising. `vidrezo.api.main`
     builds a real `app = build_app()` at import time (real `ConnectionPool`, real
-    `boto3.client` calls) -- `build_pool` is mocked here so the import stays a pure,
-    fast unit test of the class itself, not an integration test of app startup."""
+    `boto3.client("sqs")`/`boto3.client("s3")` calls) -- `build_pool` is mocked here so
+    the import stays a pure, fast unit test of the class itself, not an integration
+    test of app startup.
+
+    Review r2 round 2 MAJOR (fixed here): the test as first written mocked only
+    `build_pool` and depended on ambient AWS credentials/region for the two `boto3`
+    client constructions, and -- worse -- depended on `test_db.py` (alphabetically
+    first) having already imported `vidrezo.api.main` in this same process, which
+    left this test's own env vars as dead code once the module was cached. Both are
+    fixed the same way `tests/test_db.py::TestRealPoolsRouteThroughBuildPool` already
+    does it: dummy `AWS_DEFAULT_REGION`/`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
+    via `monkeypatch` (boto3 needs a resolvable region to construct a client at all,
+    independent of whatever mocks `build_pool`), plus an explicit `importlib.reload`
+    when the module is already in `sys.modules` -- so `build_app()` (and its `boto3`
+    calls) genuinely re-runs inside this test's own patched environment regardless of
+    collection order, `-k` filtering, or which test happens to import the module
+    first."""
 
     def test_scene_cuts_raises_instead_of_silently_returning_none(self, monkeypatch):
+        import importlib
+        import sys
         from unittest.mock import MagicMock, patch
 
         monkeypatch.setenv("VIDREZO_DATABASE_URL", "postgresql://unused/unused")
         monkeypatch.setenv("VIDREZO_QUEUE_URL", "https://example.invalid/queue")
         monkeypatch.setenv("VIDREZO_DEAD_LETTER_QUEUE_URL", "https://example.invalid/dlq")
         monkeypatch.setenv("VIDREZO_MEDIA_BUCKET", "unused-bucket")
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
         with patch("vidrezo.db.build_pool", return_value=MagicMock()):
-            from vidrezo.api.main import ApiHasNoMedia
+            if "vidrezo.api.main" in sys.modules:
+                importlib.reload(sys.modules["vidrezo.api.main"])
+                from vidrezo.api.main import ApiHasNoMedia
+            else:
+                from vidrezo.api.main import ApiHasNoMedia
 
         with pytest.raises(RuntimeError, match="scene cuts"):
             ApiHasNoMedia().scene_cuts("some-key", windows=[(0.0, 2.0)])
