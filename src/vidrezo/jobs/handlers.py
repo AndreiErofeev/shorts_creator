@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from psycopg import Connection
 
@@ -14,8 +14,10 @@ from vidrezo.domain.magic_link import expiry
 from vidrezo.domain.source_video import part_count
 from vidrezo.engine import analysis as analysis_engine
 from vidrezo.engine import mail
+from vidrezo.engine import segmentation as segmentation_engine
 from vidrezo.engine import source_video as source_video_engine
-from vidrezo.ports import Ports, SourceFetchRefused
+from vidrezo.ports import Ports, SourceFetchRefused, Word
+from vidrezo.ports.segmentation import MalformedSegmentationResponse, TranscriptLine
 
 
 @dataclass(frozen=True)
@@ -154,11 +156,13 @@ def _handle_platform_fetch(context: JobContext, row: api_store.SourceVideoRow) -
 
 
 def handle_analysis(context: JobContext) -> None:
-    """Transcribes the Analysis's Source Video, one chunk at a time. Each paid chunk
-    commits with its cost on this attempt's Job row before the next vendor call, so a
-    failure on chunk N leaves chunks 0..N-1 cached and paid-for — the retry (a new Job
-    attempt against the same Analysis) calls the vendor only for what is missing, and
-    the failed attempt still records what it spent.
+    """Transcribes the Analysis's Source Video, one chunk at a time, then segments it
+    (KAN-94). Each paid transcript chunk commits with its cost on this attempt's Job row
+    before the next vendor call, so a failure on chunk N leaves chunks 0..N-1 cached and
+    paid-for — the retry (a new Job attempt against the same Analysis) calls the vendor
+    only for what is missing, and the failed attempt still records what it spent. The
+    segmentation phase (`_segment_analysis`) only starts once every chunk is transcribed
+    and committed, since Candidates rank globally across all of them.
     """
     conn = context.conn
     analysis = api_store.get_analysis(conn, analysis_id=UUID(context.payload["analysis_id"]))
@@ -215,6 +219,167 @@ def handle_analysis(context: JobContext) -> None:
                 conn, source_video_id=source_video.id, language=chunk.language
             )
         conn.commit()
+
+    _segment_analysis(context, analysis)
+
+
+def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> None:
+    """Segmentation phase: one Segmentation call per transcript chunk (all of them
+    already cached/committed by the loop above), Candidates ranked globally across
+    chunks (spec-mvp.md: "Chunks rank globally"), an optional critic pass per Candidate
+    (D3, off by default), then persisted in one transaction. Idempotent the same way the
+    transcript cache is: guarded on `analysis.model` (D13 fix 3) -- a marker
+    `record_segmentation_params` writes unconditionally, including on a zero-Candidate
+    outcome, in the same transaction as the Candidate inserts below, so a transport
+    failure mid-phase leaves no marker (a retry re-segments) but a completed phase, even
+    one that persisted zero Candidates, is never re-run and never re-pays the vendor.
+    The old guard (`candidates_for_analysis(...)`) was fooled by exactly that
+    zero-Candidate case, since an empty list is falsy.
+    """
+    conn = context.conn
+    if analysis.model is not None:
+        return
+
+    source_video = api_store.get_source_video(conn, source_video_id=analysis.source_video_id)
+    chunks = api_store.transcript_chunks(conn, analysis_id=analysis.id)
+    language = source_video.language or ""
+    words_per_line = context.config.setting("segmentation", "words_per_line")
+    critic_enabled = context.config.setting("segmentation", "critic_enabled")
+    model = context.config.setting("segmentation", "active_model")
+    prompt_version = context.config.setting("segmentation", "prompt_version")
+    quote_match_threshold = context.config.setting("segmentation", "quote_match_threshold")
+    title_max_len = context.config.setting("segmentation", "title_max_len")
+    reason_max_len = context.config.setting("segmentation", "reason_max_len")
+
+    malformed_retries = context.config.setting("segmentation", "malformed_retries")
+    all_candidates: list[segmentation_engine.MatchedCandidate] = []
+    words_by_chunk: dict[int, list[Word]] = {}
+    for chunk in chunks:
+        words = [Word(text=w["text"], start=w["start"], end=w["end"]) for w in chunk.words]
+        words_by_chunk[chunk.chunk_index] = words
+        lines = segmentation_engine.build_lines(words, words_per_line=words_per_line)
+        # D11 (repair cycle 2): a malformed/unparseable response for this chunk is
+        # re-asked up to malformed_retries times; still malformed, this chunk
+        # contributes zero Candidates and the phase continues (spec-mvp.md :233 --
+        # an Analysis fails only when it ends with zero usable Candidates overall). A
+        # transport/vendor error (anything else) is not caught here -- it propagates,
+        # failing this whole Job attempt; nothing has been persisted yet (insertion
+        # only happens below, after every chunk and the global ranking are done), so
+        # the retry redoes the phase from scratch with no duplicates.
+        matched: list[segmentation_engine.MatchedCandidate] = []
+        for attempt in range(malformed_retries + 1):
+            # Same reasoning as the transcription loop above: one Segmentation call
+            # can outlast server.jobs.visibility_seconds (900s default) on its own,
+            # so this phase re-extends visibility per call, retries included.
+            context.heartbeat()
+            if not lines:
+                matched = []
+                break
+            # D13 fix 1: only the port call itself is inside this try/except --
+            # matching (segmentation_engine.match_candidates, below, outside it) is
+            # this feature's own domain logic, not vendor output, and must fail
+            # loudly like any other engine bug rather than being silently
+            # reclassified as "the vendor sent bad data".
+            try:
+                result = context.ports.segmentation.segment(
+                    lines=[
+                        TranscriptLine(line.index, line.start, line.end, line.text)
+                        for line in lines
+                    ],
+                    language=language,
+                    lo_seconds=analysis.clip_lo_seconds,
+                    hi_seconds=analysis.clip_hi_seconds,
+                    candidate_count=analysis.candidate_count,
+                )
+            except MalformedSegmentationResponse:
+                matched = []
+                if attempt == malformed_retries:
+                    break
+                continue
+            matched = segmentation_engine.match_candidates(
+                result.candidates,
+                lines=lines,
+                flat_words=words,
+                chunk_index=chunk.chunk_index,
+                quote_match_threshold=quote_match_threshold,
+                title_max_len=title_max_len,
+                reason_max_len=reason_max_len,
+            )
+            break
+        all_candidates.extend(matched)
+
+    # AC3/D4: fewer than requested is returned as-is, never padded -- ranked/truncated
+    # here is exactly what gets persisted, nothing backfills the shortfall.
+    ranked = segmentation_engine.rank_globally(
+        all_candidates, candidate_count=analysis.candidate_count
+    )
+
+    now = context.ports.clock.now()
+    for rank, candidate in enumerate(ranked, start=1):
+        start_seconds, end_seconds = candidate.start_seconds, candidate.end_seconds
+        critic_verdict = None
+        if critic_enabled:
+            context.heartbeat()
+            # D11: a critic error keeps the Candidate with its generator boundaries
+            # unchanged, not discarded -- unlike the generator above, this is not
+            # narrowed to malformed-content errors, since ADR 0003 treats the critic
+            # as purely additive (off by default; extend-only when on), so its own
+            # failure -- of any kind -- can never cost a Candidate that already stood
+            # on its own.
+            try:
+                verdict = segmentation_engine.critique_candidate(
+                    segmentation=context.ports.segmentation,
+                    words=words_by_chunk[candidate.chunk_index],
+                    candidate=candidate,
+                    language=language,
+                    words_per_line=words_per_line,
+                    quote_match_threshold=quote_match_threshold,
+                    title_max_len=title_max_len,
+                    reason_max_len=reason_max_len,
+                )
+                start_seconds, end_seconds = verdict.start_seconds, verdict.end_seconds
+                critic_verdict = verdict.as_provenance()
+            except Exception as error:
+                critic_verdict = {"error": True, "reason": str(error)[:200]}
+
+        api_store.insert_candidate(
+            conn,
+            candidate_id=uuid4(),
+            analysis_id=analysis.id,
+            chunk_index=candidate.chunk_index,
+            rank=rank,
+            start_line_idx=candidate.start_line_idx,
+            end_line_idx=candidate.end_line_idx,
+            title=candidate.title,
+            reason=candidate.reason,
+            score=candidate.score,
+            start_quote=candidate.start_quote,
+            end_quote=candidate.end_quote,
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+            match_start_ratio=candidate.match_start_ratio,
+            match_end_ratio=candidate.match_end_ratio,
+            snap=candidate.snap,
+            model=model,
+            prompt_version=prompt_version,
+            critic_verdict=critic_verdict,
+            guard_moves=[],
+            now=now,
+        )
+
+    # Written unconditionally -- even on a zero-Candidate outcome (D4) -- in the same
+    # transaction as the Candidate inserts above. This is the idempotency marker (D13
+    # fix 3), not just provenance: it is what `analysis.model is not None` checks
+    # above before ever calling the vendor again, and it is how the Candidates route
+    # can say "Segmentation ran, 0 of N" instead of leaving the creator wondering.
+    api_store.record_segmentation_params(
+        conn,
+        analysis_id=analysis.id,
+        model=model,
+        prompt_version=prompt_version,
+        critic_enabled=critic_enabled,
+    )
+    conn.commit()
 
 
 HANDLERS: dict[str, JobHandler] = {

@@ -12,6 +12,12 @@ from vidrezo.db import build_pool
 from vidrezo.ports import Ports, S3BlobStore, SqsJobQueue, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer
 from vidrezo.ports.media import AudioChunk, Media, ProbeResult
+from vidrezo.ports.segmentation import (
+    CritiqueResult,
+    Segmentation,
+    SegmentationResult,
+    TranscriptLine,
+)
 from vidrezo.ports.source_fetch import FetchResult, SourceFetch
 from vidrezo.ports.transcription import Transcription, TranscriptionResult
 
@@ -66,6 +72,26 @@ class ApiHasNoTranscription(Transcription):
         raise RuntimeError("the API must not transcribe; an Analysis Job does")
 
 
+class ApiHasNoSegmentation(Segmentation):
+    """OpenRouter is a vendor call ADR 0002 keeps off the API; the Analysis Job segments."""
+
+    def segment(
+        self,
+        *,
+        lines: list[TranscriptLine],
+        language: str,
+        lo_seconds: int,
+        hi_seconds: int,
+        candidate_count: int,
+    ) -> SegmentationResult:
+        raise RuntimeError("the API must not segment; an Analysis Job does")
+
+    def critique(
+        self, *, lines: list[TranscriptLine], start_idx: int, end_idx: int, language: str
+    ) -> CritiqueResult:
+        raise RuntimeError("the API must not segment; an Analysis Job does")
+
+
 def build_app():
     config = load_config()
     return create_app(
@@ -94,6 +120,7 @@ def build_app():
             media=ApiHasNoMedia(),
             source_fetch=ApiHasNoSourceFetch(),
             transcription=ApiHasNoTranscription(),
+            segmentation=ApiHasNoSegmentation(),
         ),
         config=config,
     )

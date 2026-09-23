@@ -14,6 +14,7 @@ from tests.fakes import (
     FakeJobQueue,
     FakeMailer,
     FakeMedia,
+    FakeSegmentation,
     FakeSourceFetch,
     FakeTranscription,
 )
@@ -189,6 +190,11 @@ def transcription():
 
 
 @pytest.fixture
+def segmentation():
+    return FakeSegmentation()
+
+
+@pytest.fixture
 def ports(
     clock: FakeClock,
     mailer: FakeMailer,
@@ -197,6 +203,7 @@ def ports(
     media: FakeMedia,
     source_fetch: FakeSourceFetch,
     transcription: FakeTranscription,
+    segmentation: FakeSegmentation,
 ) -> Ports:
     return Ports(
         clock=clock,
@@ -206,6 +213,7 @@ def ports(
         media=media,
         source_fetch=source_fetch,
         transcription=transcription,
+        segmentation=segmentation,
     )
 
 
