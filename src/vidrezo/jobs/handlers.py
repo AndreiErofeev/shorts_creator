@@ -244,9 +244,10 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     the shortfall count stays honest) -> critic (re-word-snapped if it moved a
     boundary) -> pause snap -> scene-change snap. Any post-truncation nudge
     (critic/pause/scene) that would break the duration window or reintroduce an
-    overlap against an already-finalized (higher-score) Candidate is reverted, recorded
-    as reverted in `guard_moves`, never dropped (D6) -- only guard 1/2/3, pre-
-    truncation, can drop a Candidate outright.
+    overlap against any OTHER Candidate's current span -- already finalized
+    (higher-score) or not yet processed (lower-score, D9 repair) -- is reverted,
+    recorded as reverted in `guard_moves`, never dropped (D6/D9) -- only guard 1/2/3,
+    pre-truncation, can drop a Candidate outright.
     """
     conn = context.conn
     if analysis.model is not None:
@@ -345,16 +346,21 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     )
 
     now = context.ports.clock.now()
-    # D4/D6 priority: each already-processed (higher-score) Candidate's final span is
-    # "finalized" before the next one runs its own critic/pause/scene pass, so a lower-
-    # score Candidate's nudge -- never a higher-score one's -- is what reverts on a
-    # newly-introduced overlap.
-    finalized: list[tuple[float, float]] = []
+    # D9 repair: `current_spans[i]` is Candidate `ranked[i]`'s own CURRENT span --
+    # its pre-nudge guarded span until it's this Candidate's turn, its fully-nudged
+    # final span afterward. Every guard call below checks its nudge against every
+    # OTHER index's current span (D9: "finalized or not yet processed"), not only the
+    # higher-score ones already locked in -- so a higher-score Candidate's own nudge
+    # that would land on a lower-score Candidate's still-untouched span is rejected up
+    # front, instead of leaving the lower Candidate to discover the collision later
+    # with nothing of its own left to revert.
+    current_spans: list[tuple[float, float]] = [(c.start_seconds, c.end_seconds) for c in ranked]
     persisted: list[tuple[segmentation_engine.GuardedCandidate, dict[str, Any] | None]] = []
-    for candidate in ranked:
+    for index, candidate in enumerate(ranked):
         words = words_by_chunk[candidate.chunk_index]
         current = candidate
         critic_verdict = None
+        other_spans = [span for i, span in enumerate(current_spans) if i != index]
         if critic_enabled:
             context.heartbeat()
             # D11: a critic error keeps the Candidate with its generator boundaries
@@ -390,7 +396,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
                     words=words,
                     lo_seconds=lo_seconds,
                     hi_seconds=hi_seconds,
-                    finalized=finalized,
+                    other_spans=other_spans,
                 )
                 critic_verdict = verdict.as_provenance()
             except Exception as error:
@@ -412,7 +418,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             words=words,
             lo_seconds=lo_seconds,
             hi_seconds=hi_seconds,
-            finalized=finalized,
+            other_spans=other_spans,
         )
 
         # D7: opened once per Candidate boundary pair (start window, end window), not
@@ -439,7 +445,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             words=words,
             lo_seconds=lo_seconds,
             hi_seconds=hi_seconds,
-            finalized=finalized,
+            other_spans=other_spans,
             always_record=True,  # D7: CPU cost is recorded whether or not it moved.
             extra_by_boundary={
                 "start": {"cpu_s": round(scene_start.cpu_seconds, 4)},
@@ -447,7 +453,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             },
         )
 
-        finalized.append((current.start_seconds, current.end_seconds))
+        current_spans[index] = (current.start_seconds, current.end_seconds)
         persisted.append((current, critic_verdict))
 
     for rank, (current, critic_verdict) in enumerate(persisted, start=1):

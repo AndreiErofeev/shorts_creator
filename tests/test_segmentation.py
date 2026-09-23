@@ -2611,43 +2611,27 @@ def _guarded(
 
 
 class TestApplyBoundaryNudgeAgainstNotYetFinalizedCandidates:
-    """Probe (d)/D6: "a post-truncation nudge that would break the window/overlap is
-    reverted and recorded, nothing dropped after truncation" -- read literally, this
-    means AC3 ("no two Candidates overlap") must hold for every *persisted* Candidate,
-    not only for whichever one's own nudge happened to be the one that moved. The real
-    pipeline (jobs/handlers.py) processes Candidates strictly higher-score-first,
-    checking each nudge only against `finalized` (the higher-score Candidates already
-    locked in) -- so a *lower*-score Candidate's own boundary is only ever re-checked
-    when IT nudges. If a higher-score Candidate's own accepted nudge extends into a
-    lower-score Candidate's untouched territory, and the lower one's own nudge proposes
-    no change (no pause gap/scene cut found), `apply_boundary_nudge` still computes
-    `overlap_ok=False` for it -- but nothing in the pipeline ever moves the lower
-    Candidate back out of the way, since "revert" only ever means "keep this
-    Candidate's own boundary exactly where it already was", and where it already was is
-    the newly-overlapping position."""
+    """Probe (d)/D6/D9 repair: "a post-truncation nudge that would break the
+    window/overlap is reverted and recorded, nothing dropped after truncation" -- read
+    literally, this means AC3 ("no two Candidates overlap") must hold for every
+    *persisted* Candidate, not only for whichever one's own nudge happened to be the
+    one that moved. D9 (binding): a nudge is checked against every OTHER Candidate's
+    CURRENT span -- already finalized (higher score) OR not yet processed (lower
+    score, still at its pre-nudge guarded span) -- via `other_spans`, not only the
+    higher-score ones already locked in. A higher-score Candidate's own nudge that
+    would land on a lower-score Candidate's still-untouched span is now rejected up
+    front (reverted, recorded), instead of leaving the lower Candidate to discover an
+    unresolvable collision later with nothing of its own left to revert."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT: apply_boundary_nudge (engine/segmentation.py) only reverts a "
-            "nudge that itself introduces an overlap with an already-finalized "
-            "higher-score Candidate. It never re-validates a Candidate whose boundary "
-            "was never touched but now overlaps because a HIGHER-score Candidate's own "
-            "earlier, accepted nudge (critic/pause/scene) extended into its space. "
-            "Since the real pipeline processes strictly higher-score-first, this is "
-            "the only order it ever runs in -- a persisted pair of Candidates can "
-            "silently overlap in violation of AC3."
-        ),
-    )
-    def test_a_higher_score_candidates_accepted_nudge_does_not_leave_a_lower_score_one_overlapping(
+    def test_a_higher_score_nudge_that_would_collide_with_a_not_yet_processed_candidate_is_reverted(
         self,
     ):
-        finalized: list[tuple[float, float]] = []
-
-        # A (score 90) is processed first (nothing finalized yet): its own scene-snap
-        # nudge extends the end from 19 to 22 -- accepted, since there's nothing to
-        # collide with.
+        # A (score 90) is processed first: its own scene-snap nudge proposes
+        # extending the end from 19 to 22. Checked (D9) against B's CURRENT span --
+        # B hasn't been processed yet, still at its own pre-nudge [21, 30] -- 22
+        # would overlap it, so the nudge is reverted; A's end stays at 19.
         a = _guarded(title="a", score=90, start=10.0, end=19.0)
+        b = _guarded(title="b", score=80, start=21.0, end=30.0)
         a = segmentation_engine.apply_boundary_nudge(
             a,
             "scene_snap",
@@ -2656,17 +2640,17 @@ class TestApplyBoundaryNudgeAgainstNotYetFinalizedCandidates:
             words=[],
             lo_seconds=5.0,
             hi_seconds=100.0,
-            finalized=finalized,
+            other_spans=[(b.start_seconds, b.end_seconds)],
             always_record=True,
             extra_by_boundary={"start": {"cpu_s": 0.0}, "end": {"cpu_s": 0.0}},
         )
-        assert a.end_seconds == 22.0
-        finalized.append((a.start_seconds, a.end_seconds))
+        assert a.end_seconds == 19.0
+        [end_move] = [m for m in a.guard_moves if m["boundary"] == "end"]
+        assert end_move["reverted"] is True
 
-        # B (score 80) starts at [21, 30] -- did NOT overlap A's original [10, 19], but
-        # does now overlap A's nudged [10, 22]. B's own scene-snap finds no cut, so it
-        # proposes its own unchanged boundaries right back.
-        b = _guarded(title="b", score=80, start=21.0, end=30.0)
+        # B (score 80) processes next, checked against A's now-final [10, 19]. B's own
+        # scene-snap finds no cut, proposing its own unchanged boundaries right back --
+        # no overlap, nothing to revert.
         b = segmentation_engine.apply_boundary_nudge(
             b,
             "scene_snap",
@@ -2675,31 +2659,19 @@ class TestApplyBoundaryNudgeAgainstNotYetFinalizedCandidates:
             words=[],
             lo_seconds=5.0,
             hi_seconds=100.0,
-            finalized=finalized,
+            other_spans=[(a.start_seconds, a.end_seconds)],
             always_record=True,
             extra_by_boundary={"start": {"cpu_s": 0.0}, "end": {"cpu_s": 0.0}},
         )
 
-        # D6/AC3: both Candidates are exactly what the real pipeline would persist
-        # (jobs/handlers.py appends `(current.start_seconds, current.end_seconds)` to
-        # `finalized`/`persisted` right after this call, unconditionally). They must
-        # not overlap.
+        # D6/AC3: both Candidates are exactly what the real pipeline would persist.
+        # They must not overlap.
         assert not (b.start_seconds < a.end_seconds and a.start_seconds < b.end_seconds)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT: same as above, in the pause_snap/critic shape "
-            "(always_record=False, the real default for both). A no-op proposal on "
-            "the lower-score Candidate (no pause gap/critic extension found) records "
-            "nothing at all in guard_moves -- not even a reverted entry -- despite "
-            "apply_boundary_nudge internally computing overlap_ok=False for it. The "
-            "overlap with the higher-score Candidate is not just unresolved; it is "
-            "completely untraceable in provenance too."
-        ),
-    )
-    def test_pause_snap_shaped_no_op_still_gets_the_overlap_recorded_or_resolved(self):
-        finalized: list[tuple[float, float]] = [(10.0, 22.0)]  # A, already finalized
+    def test_pause_snap_shaped_no_op_that_would_stay_overlapping_gets_reverted_and_recorded(
+        self,
+    ):
+        a_span = (10.0, 22.0)  # A, already finalized
         b = _guarded(title="b", score=80, start=21.0, end=30.0)
 
         b = segmentation_engine.apply_boundary_nudge(
@@ -2710,16 +2682,107 @@ class TestApplyBoundaryNudgeAgainstNotYetFinalizedCandidates:
             words=[],
             lo_seconds=5.0,
             hi_seconds=100.0,
-            finalized=finalized,
+            other_spans=[a_span],
             # always_record defaults to False, exactly like the real pause_snap/critic
             # calls in jobs/handlers.py.
         )
 
-        # Either the overlap is resolved (boundary moved out of the way) or it is at
-        # least recorded as reverted -- today, neither happens.
-        overlap_resolved = not (b.start_seconds < 22.0 and 10.0 < b.end_seconds)
-        overlap_recorded = any(m.get("reverted") for m in b.guard_moves)
-        assert overlap_resolved or overlap_recorded
+        # D9: a no-op proposal that would leave B overlapping A is reverted (a no-op
+        # can't move B further out of the way, but the invariant break is recorded).
+        assert b.start_seconds == 21.0
+        assert b.end_seconds == 30.0
+        assert any(m.get("reverted") for m in b.guard_moves)
+
+
+class TestPostTruncationNudgeNeverLeavesRealCandidatesOverlapping:
+    """D9 repair, seam level (drain()): two real-fixture (RU transcript) Candidates
+    that do NOT overlap before the post-truncation guards run must still not overlap
+    after -- even when the higher-score one's own scene-snap nudge would, uncorrected,
+    land squarely on the lower-score one's untouched span. Regression for the defect
+    `TestApplyBoundaryNudgeAgainstNotYetFinalizedCandidates` proves at the domain-
+    function level, driven here through the real `_segment_analysis` handler."""
+
+    def test_a_scripted_scene_cut_that_would_collide_two_real_candidates_is_reverted_and_recorded(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        transcription,
+        clean_database,
+    ):
+        words = load_transcript("ru")
+        transcription.words = words
+
+        # Two candidates built from the real RU transcript's own words: word-snap +
+        # duration-clamp (lo=15/hi=60, the "short" preset) settle them at A ->
+        # [88.42, 106.4], B -> [106.4, 123.7] -- genuinely non-overlapping (touching
+        # exactly at the shared boundary), neither needing the duration-clamp retry.
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=7,
+                        end_idx=10,
+                        title="a",
+                        start_quote="регулируют",
+                        end_quote="ожидающих депортаций.",
+                        reason="r",
+                        score=95,
+                    ),
+                    RawCandidate(
+                        start_idx=11,
+                        end_idx=13,
+                        title="b",
+                        start_quote="власти",
+                        end_quote="словам,",
+                        reason="r",
+                        score=80,
+                    ),
+                ]
+            )
+        ]
+        # A (score 95, processed first) gets its end scene-snapped toward 106.9 --
+        # inside B's real, not-yet-processed span. Scripted only on A's end window
+        # (call order: A-start, A-end, B-start, B-end); neither B window finds a cut.
+        media.scene_cut_windows = [
+            SceneCutWindow(cuts=[], cpu_seconds=0.01),
+            SceneCutWindow(cuts=[106.9], cpu_seconds=0.01),
+            SceneCutWindow(cuts=[], cpu_seconds=0.01),
+            SceneCutWindow(cuts=[], cpu_seconds=0.01),
+        ]
+
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+        confirmed = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm",
+            json={"preset": "short", "lo_seconds": 15, "hi_seconds": 60, "candidate_count": 5},
+        )
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        rows = {row.title: row for row in _candidates(clean_database, analysis_id)}
+        assert set(rows) == {"a", "b"}
+        a, b = rows["a"], rows["b"]
+
+        # AC3: no overlap, even though A's own scene-snap nudge tried to move its end
+        # into B's territory.
+        assert not (a.start_seconds < b.end_seconds and b.start_seconds < a.end_seconds)
+        assert a.end_seconds == pytest.approx(106.4)  # the nudge was reverted
+
+        # D9: the reverted attempt is on the record, not silently dropped.
+        [end_move] = [
+            m for m in a.guard_moves if m["guard"] == "scene_snap" and m["boundary"] == "end"
+        ]
+        assert end_move.get("reverted") is True
 
 
 class TestDedupeAndClampRunBeforeTopNKeepShortfallHonest:

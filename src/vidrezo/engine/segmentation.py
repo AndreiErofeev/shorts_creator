@@ -399,29 +399,34 @@ def apply_boundary_nudge(
     words: Sequence[Word],
     lo_seconds: float,
     hi_seconds: float,
-    finalized: Sequence[tuple[float, float]],
+    other_spans: Sequence[tuple[float, float]],
     always_record: bool = False,
     extra_by_boundary: dict[str, dict[str, Any]] | None = None,
 ) -> GuardedCandidate:
-    """D6, second half: a post-truncation nudge (critic/pause/scene) is re-checked for
-    word safety (`enforce_word_safety` -- AC1 must hold for every persisted Candidate,
-    not just after guard 1; no padding added here, or it would accumulate across every
-    later guard that re-checks a boundary it didn't itself move), then checked against
-    the duration window and against every already-finalized (higher-score, this
-    Analysis) Candidate's span -- break either invariant and the whole nudge is
-    reverted, recorded as reverted in `guard_moves` (D6), not silently dropped from the
-    record. `always_record`/`extra_by_boundary` exist for scene-snap only: CPU cost is
-    measured whether or not the boundary actually moved (KAN-95 brief S3), so that
-    guard writes a provenance entry every time, carrying `cpu_s` -- keyed per boundary
-    (`{"start": {...}, "end": {...}}`), since each boundary's own window is a separate
-    detector call with its own separate cost; a single shared value would double-count
-    when summed per Candidate."""
+    """D6, second half (D9 repair): a post-truncation nudge (critic/pause/scene) is
+    re-checked for word safety (`enforce_word_safety` -- AC1 must hold for every
+    persisted Candidate, not just after guard 1; no padding added here, or it would
+    accumulate across every later guard that re-checks a boundary it didn't itself
+    move), then checked against the duration window and against every OTHER
+    Candidate's CURRENT span in `other_spans` -- whether that Candidate has already
+    been fully processed (higher score) or hasn't been touched yet (lower score, still
+    at its pre-nudge guarded span) -- break either invariant and the whole nudge is
+    reverted, recorded as reverted in `guard_moves` (D6/D9) for every guard, not only
+    scene, even when the proposal itself was a no-op (nothing moved, but keeping the
+    Candidate where it is would violate the window/overlap invariant): AC3 must hold
+    for every persisted Candidate, not only for whichever one's own nudge happened to
+    be the one that moved. `always_record`/`extra_by_boundary` exist for scene-snap
+    only: CPU cost is measured whether or not the boundary actually moved (KAN-95 brief
+    S3), so that guard writes a provenance entry every time, carrying `cpu_s` -- keyed
+    per boundary (`{"start": {...}, "end": {...}}`), since each boundary's own window
+    is a separate detector call with its own separate cost; a single shared value
+    would double-count when summed per Candidate."""
     resnap_start, resnap_end, resnap_moves = candidate_domain.enforce_word_safety(
         proposed_start, proposed_end, words
     )
     duration_ok = lo_seconds <= (resnap_end - resnap_start) <= hi_seconds
     overlap_ok = not any(
-        resnap_start < f_end and f_start < resnap_end for f_start, f_end in finalized
+        resnap_start < o_end and o_start < resnap_end for o_start, o_end in other_spans
     )
     accept = duration_ok and overlap_ok
 
@@ -430,7 +435,12 @@ def apply_boundary_nudge(
         ("start", guarded.start_seconds, proposed_start),
         ("end", guarded.end_seconds, proposed_end),
     ):
-        if before == after and not always_record:
+        # A no-op proposal (before == after) is worth recording too when it's being
+        # reverted: the Candidate is being kept exactly where it already violates the
+        # window/overlap invariant (e.g. a higher-score neighbour's own nudge just
+        # extended into it), and that needs a `reverted: true` trace even though this
+        # guard itself never moved anything (D9).
+        if before == after and accept and not always_record:
             continue
         extra = (extra_by_boundary or {}).get(boundary, {})
         move = candidate_domain.GuardMove(
