@@ -12,10 +12,15 @@ ALTER TABLE analysis ADD COLUMN critic_enabled boolean;
 -- D2: start/end/dur are the raw quote-to-word-timestamp match, WITHOUT the 0.15s pad --
 -- that pad, the duration clamp+retry, overlap dedupe, pause snap and scene-change snap
 -- are the guard chain (KAN-95), applied on top of these values, never overwriting them.
--- match/snap record how the match itself went: match_start_ratio/match_end_ratio are the
--- difflib ratios (KAN-13 prototype's find_quote), snap is "quote/quote", "line/quote", …
--- -- "quote" when the verbatim quote matched above threshold, "line" when it fell back to
--- the line boundary. guard_moves is KAN-95's own provenance column, empty in this slice.
+-- match_start_ratio/match_end_ratio are the difflib ratios (KAN-13 prototype's
+-- find_quote) recording how the quote match itself went -- "quote" when it matched
+-- above threshold, "line" when it fell back to the line boundary.
+-- KAN-95 repurposes `snap`: no longer "quote/quote" match provenance (that lives in
+-- match_start_ratio/match_end_ratio above) -- it is now a "<start-guards>/<end-guards>"
+-- summary of which guards actually moved each boundary (e.g.
+-- "none/word_snap+duration_clamp"; engine/segmentation.py's summarize_guard_moves).
+-- guard_moves is KAN-95's own full provenance column (before/after/delta per guard
+-- move), empty only until the guard chain first runs against a Candidate.
 -- score is never read by any route the creator can reach (AC2) -- only tier_for(), a
 -- domain function reading config thresholds, derives what the API returns.
 CREATE TABLE candidate (

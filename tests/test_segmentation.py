@@ -1904,6 +1904,126 @@ class TestCriticMixedExtendAndRejectEndToEnd:
         }
 
 
+class TestCriticVerdictReflectsWhatWasActuallyAcceptedNotJustProposed:
+    """Review r1 MAJOR: `critic_verdict` (jobs/handlers.py) used to be built from the
+    critic's own proposal (`verdict.as_provenance()`) before `apply_boundary_nudge`
+    decided whether to keep it -- so a legitimate extension (per the critic's own
+    extend-only rule) that `apply_boundary_nudge` then reverted for colliding with
+    another Candidate still claimed `end_extended: true`, actively misrepresenting
+    what was actually persisted. Two candidates, word-snap/duration-clamp guarded (no
+    clamp needed -- each raw quote already spans >= 15s, the "short" preset's own
+    floor) to genuinely non-overlapping spans only ~1.7s apart: A (score 90, processed
+    first) `[0.0, 20.15]`, B (score 80, not yet processed) `[21.85, 42.15]`. The critic
+    legitimately proposes widening A's end into B's own line ("Alpha".."Echo" ->
+    27.0s) -- a real extension (`end_extended` would be True on the critic's own
+    terms) -- but `apply_boundary_nudge` correctly rejects it (D9: `other_spans`
+    includes B's still-untouched span, and 27.0 lands inside it)."""
+
+    def test_a_legitimately_extended_but_guard_reverted_boundary_is_not_claimed_as_extended(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        ports,
+        config,
+        clean_database,
+    ):
+        words = [
+            Word(text="Alpha", start=0.0, end=5.0),
+            Word(text="Beta", start=5.0, end=10.0),
+            Word(text="Gamma", start=10.0, end=15.0),
+            Word(text="Delta", start=15.0, end=20.0),
+            Word(text="Echo", start=22.0, end=27.0),
+            Word(text="Foxtrot", start=27.0, end=32.0),
+            Word(text="Golf", start=32.0, end=37.0),
+            Word(text="Hotel", start=37.0, end=42.0),
+        ]
+        ports.transcription.words = words
+        ports.segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=0,
+                        end_idx=0,
+                        title="a",
+                        start_quote="Alpha",
+                        end_quote="Delta",
+                        reason="r",
+                        score=90,
+                    ),
+                    RawCandidate(
+                        start_idx=1,
+                        end_idx=1,
+                        title="b",
+                        start_quote="Echo",
+                        end_quote="Hotel",
+                        reason="r",
+                        score=80,
+                    ),
+                ]
+            )
+        ]
+        ports.segmentation.critique_responses = [
+            # A's own critique: a genuine widen into B's line -- extend-only-legal on
+            # the critic's own terms, but colliding with B's still-untouched span.
+            CritiqueResult(start_idx=0, end_idx=1, start_quote="Alpha", end_quote="Echo"),
+            # B's own critique: echoes its already-guarded span back -- both sides
+            # narrower than the pad-extended guarded values, so both are rejected by
+            # the critic's own extend-only rule; a clean no-op, not a second
+            # collision.
+            CritiqueResult(start_idx=1, end_idx=1, start_quote="Echo", end_quote="Hotel"),
+        ]
+        custom_config = _with_segmentation_server(config, critic_enabled=True, words_per_line=4)
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+        confirmed = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm",
+            json={"preset": "short", "lo_seconds": 15, "hi_seconds": 60, "candidate_count": 5},
+        )
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        _drain_with(clean_database, ports, custom_config)()
+
+        rows = {row.title: row for row in _candidates(clean_database, analysis_id)}
+        assert set(rows) == {"a", "b"}
+        a, b = rows["a"], rows["b"]
+
+        # AC3: no overlap -- the collision is exactly what got the extension reverted.
+        assert not (a.start_seconds < b.end_seconds and b.start_seconds < a.end_seconds)
+        assert a.end_seconds == pytest.approx(20.15)  # the critic's extension to 27.0 did not land
+
+        # The bug: before this fix, critic_verdict claimed end_extended=True here
+        # regardless of the revert. Now it must not.
+        assert a.critic_verdict == {
+            "start_extended": False,
+            "end_extended": False,
+            "start_rejected": False,
+            "end_rejected": False,
+            "reverted": True,
+        }
+        [critic_end_move] = [
+            m for m in a.guard_moves if m["guard"] == "critic" and m["boundary"] == "end"
+        ]
+        assert critic_end_move.get("reverted") is True
+
+        # B's own critique is a clean no-op (both sides narrower than its own already
+        # guarded span) -- not reverted, so no "reverted" key at all (only added when
+        # true, same convention as GuardMove.as_provenance).
+        assert b.critic_verdict == {
+            "start_extended": False,
+            "end_extended": False,
+            "start_rejected": True,
+            "end_rejected": True,
+        }
+
+
 # --- Guard chain (KAN-95) ---------------------------------------------------------------
 
 
@@ -1935,6 +2055,28 @@ class TestWordSnapDomainFunction:
         start, _end, _moves = candidate_domain.snap_to_word(0.05, 1.0, words, pad_seconds=0.15)
 
         assert start == 0.0
+
+    def test_end_pad_never_exceeds_source_duration_when_given(self):
+        """Review r3 nit: the only guard whose padded value wasn't transitively bounded
+        by real word/detector data -- the last word's own end plus the pad could land
+        past the Source Video's own probed length. `source_duration_seconds` caps it."""
+        words = [Word("a", 9.9, 10.0)]
+
+        _start, end, moves = candidate_domain.snap_to_word(
+            9.9, 10.0, words, pad_seconds=0.15, source_duration_seconds=10.0
+        )
+
+        assert end == 10.0  # 10.0+0.15=10.15 would overshoot -- clamped to the bound
+        assert not any(m.boundary == "end" for m in moves)  # end never actually changed
+
+    def test_end_pad_unbounded_when_source_duration_is_not_given(self):
+        """Backward compatible: every pre-existing caller (the domain tests above, and
+        any caller not passing the new kwarg) keeps the old, unbounded behaviour."""
+        words = [Word("a", 9.9, 10.0)]
+
+        _start, end, _moves = candidate_domain.snap_to_word(9.9, 10.0, words, pad_seconds=0.15)
+
+        assert end == 10.15
 
     def test_a_zero_length_word_is_never_treated_as_containing_a_boundary(self):
         """Probe (e): a zero-duration word (`start == end`, a real ASR artifact) can
@@ -2450,6 +2592,86 @@ class TestSceneSnapCpuMeasuredNotAssumed:
         assert not end_move.get("reverted")
 
 
+class TestSceneCutsFaultIsolatedLikeTheCriticNeverFailsTheWholeAttempt:
+    """Review r3 BLOCKER: scene-snap is the same kind of additive, optional refinement
+    as the critic (ADR 0003 -- a pure nudge that can never drop a Candidate on its own,
+    AC5), so a `Media.scene_cuts` adapter error (a network blip on the signed URL, an
+    opencv/PySceneDetect error) must not fail the whole Analysis after word-snap/
+    duration-clamp/dedupe/pause-snap already produced usable Candidates
+    (spec-mvp.md :233 -- "A critic error ... all still succeed"). Before this fix
+    `_segment_analysis` had no try/except around the port call at all, unlike the
+    critic three guard-steps earlier in the same loop."""
+
+    def test_a_scene_cuts_adapter_error_keeps_the_candidate_and_the_job_succeeds(
+        self, analyze, drain, clean_database, media
+    ):
+        media.scene_cuts_raises = True
+
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        with clean_database.connection() as conn:
+            [(status,)] = conn.execute(
+                "SELECT status FROM job WHERE kind = 'analysis' ORDER BY attempt DESC LIMIT 1"
+            ).fetchall()
+        assert status == "succeeded"  # not "failed" -- the scene-snap error is tolerated
+
+        [row] = _candidates(clean_database, analysis_id)
+        # The Candidate keeps its pre-scene-snap (word-snap/duration-clamp/pause-snap
+        # guarded) boundaries -- scene-snap never ran to completion, so it never moved
+        # them.
+        assert row.end_seconds > row.start_seconds
+        [error_move] = [m for m in row.guard_moves if m["guard"] == "scene_change"]
+        assert error_move["error"] is True
+        assert isinstance(error_move["reason"], str) and error_move["reason"]
+        # No scene_snap entry either -- the guard never got as far as recording one.
+        assert not any(m["guard"] == "scene_snap" for m in row.guard_moves)
+
+    def test_every_surviving_candidates_own_scene_cuts_failure_is_tolerated_independently(
+        self, analyze, drain, clean_database, media, transcription, segmentation
+    ):
+        """Consistency (D10): the fix does not special-case "only the first call
+        raises" -- every Candidate's own scene_cuts call independently fails and is
+        independently tolerated, so an Analysis with several surviving Candidates
+        still succeeds in full, not just its first Candidate."""
+        words, quotes = _spaced_candidate_words(2)
+        transcription.words = words
+        media.scene_cuts_raises = True
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    RawCandidate(
+                        start_idx=quotes[0][0],
+                        end_idx=quotes[0][0],
+                        title="a",
+                        start_quote=quotes[0][1],
+                        end_quote=quotes[0][2],
+                        reason="r",
+                        score=90,
+                    ),
+                    RawCandidate(
+                        start_idx=quotes[1][0],
+                        end_idx=quotes[1][0],
+                        title="b",
+                        start_quote=quotes[1][1],
+                        end_quote=quotes[1][2],
+                        reason="r",
+                        score=80,
+                    ),
+                ]
+            )
+        ]
+
+        _source_video_id, analysis_id = analyze()
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) == 2  # both survive, neither discarded by the shared failure
+        for row in rows:
+            assert any(m["guard"] == "scene_change" and m.get("error") for m in row.guard_moves)
+
+
 class TestSceneChangeRealAdapterMeasuredNotAssumed:
     """D7: "measured, not assumed" -- the real PySceneDetect AdaptiveDetector, run
     through `FfmpegMedia.scene_cuts`, against a tiny ffmpeg-generated synthetic video
@@ -2496,6 +2718,30 @@ class TestSceneChangeRealAdapterMeasuredNotAssumed:
         assert window.cuts  # the hard cut at t=4.0s was found
         assert abs(window.cuts[0] - 4.0) < 0.5  # within tolerance
         assert window.cpu_seconds > 0  # a real measurement, not a placeholder
+
+
+class TestApiHasNoMediaRefusesSceneCuts:
+    """Review r2 MAJOR: `ApiHasNoMedia` (api/main.py) overrides every other `Media`
+    method to raise -- ADR 0002's fail-fast pattern, so an accidental future API-side
+    call fails loudly instead of doing the wrong thing. KAN-95 added `scene_cuts` to
+    the `Media` Protocol without a matching override, so it silently inherited the
+    Protocol's own stub body and returned `None` instead of raising. `vidrezo.api.main`
+    builds a real `app = build_app()` at import time (real `ConnectionPool`, real
+    `boto3.client` calls) -- `build_pool` is mocked here so the import stays a pure,
+    fast unit test of the class itself, not an integration test of app startup."""
+
+    def test_scene_cuts_raises_instead_of_silently_returning_none(self, monkeypatch):
+        from unittest.mock import MagicMock, patch
+
+        monkeypatch.setenv("VIDREZO_DATABASE_URL", "postgresql://unused/unused")
+        monkeypatch.setenv("VIDREZO_QUEUE_URL", "https://example.invalid/queue")
+        monkeypatch.setenv("VIDREZO_DEAD_LETTER_QUEUE_URL", "https://example.invalid/dlq")
+        monkeypatch.setenv("VIDREZO_MEDIA_BUCKET", "unused-bucket")
+        with patch("vidrezo.db.build_pool", return_value=MagicMock()):
+            from vidrezo.api.main import ApiHasNoMedia
+
+        with pytest.raises(RuntimeError, match="scene cuts"):
+            ApiHasNoMedia().scene_cuts("some-key", windows=[(0.0, 2.0)])
 
 
 class TestGuardMovesProvenanceShape:
@@ -2917,6 +3163,42 @@ class TestGuardInvariantsHoldAcrossFixturesAndPresets:
             for b in rows:
                 if a.id != b.id:
                     assert not (a.start_seconds < b.end_seconds and b.start_seconds < a.end_seconds)
+
+
+class TestGuardChainToleratesWordsOutOfChronologicalOrder:
+    """Review r3 nit: `_word_containing` (domain/candidate.py) scans `words` in list
+    order and returns the first containing match -- correct for real, non-overlapping
+    ASR output, but order-sensitive in principle. Fixed by sorting once at the single
+    point a chunk's words enter the whole guard chain (jobs/handlers.py), not inside
+    the domain helper itself. This drives a vendor response scrambled out of
+    chronological order through the real seam and confirms AC1 still holds."""
+
+    def test_a_scrambled_word_order_from_the_vendor_still_guards_correctly(
+        self, analyze, drain, clean_database, transcription
+    ):
+        words = [
+            Word(text="Привет", start=0.0, end=0.42),
+            Word(text="и", start=0.42, end=0.5),
+            Word(text="добро", start=0.5, end=0.81),
+            Word(text="пожаловать", start=0.81, end=1.4),
+            Word(text="сегодня", start=5.0, end=5.5),
+            Word(text="мы", start=5.5, end=5.7),
+            Word(text="здесь", start=30.5, end=31.0),
+            Word(text="ладно", start=31.0, end=31.4),
+        ]
+        transcription.words = list(reversed(words))  # scrambled, not chronological
+
+        _source_video_id, analysis_id = analyze()
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert rows
+        for row in rows:
+            # AC1, against the real (chronologically-ordered) words -- proves the
+            # pipeline didn't just get lucky with whichever word list order happened
+            # to be checked first.
+            assert not any(w.start < row.start_seconds < w.end for w in words)
+            assert not any(w.start < row.end_seconds < w.end for w in words)
 
 
 class TestNoSpeakerOrDiarizationIdentifierAnywhereInSrc:

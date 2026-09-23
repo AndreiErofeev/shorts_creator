@@ -134,7 +134,12 @@ def _safe_end(t: float, words: Sequence[Word]) -> float:
 
 
 def snap_to_word(
-    start: float, end: float, words: Sequence[Word], *, pad_seconds: float
+    start: float,
+    end: float,
+    words: Sequence[Word],
+    *,
+    pad_seconds: float,
+    source_duration_seconds: float | None = None,
 ) -> tuple[float, float, list[GuardMove]]:
     """D6 guard 1 (once, on the raw match): pad each boundary outward by `pad_seconds`
     (breathing room before/after the clip's own words), then re-snap -- if the pad
@@ -142,7 +147,11 @@ def snap_to_word(
     own edge rather than clipping into it. AC1: nothing crosses a word boundary, on the
     padded value or the unpadded one. See `enforce_word_safety` for the no-pad
     variant every later guard re-checks with -- padding must never accumulate across
-    guards that merely re-verify a boundary they didn't move."""
+    guards that merely re-verify a boundary they didn't move. `source_duration_seconds`
+    (review r3 nit), when given, bounds the padded end from above -- the start is
+    already bounded below at 0.0 -- so the pad can never push a boundary past the
+    Source Video's own probed length, the one place an overshoot was otherwise
+    possible (every later guard is transitively bounded by real ASR/detector data)."""
     moves: list[GuardMove] = []
 
     new_start = _safe_start(max(0.0, start - pad_seconds), words)
@@ -150,6 +159,8 @@ def snap_to_word(
         moves.append(GuardMove("word_snap", "start", start, new_start))
 
     new_end = _safe_end(end + pad_seconds, words)
+    if source_duration_seconds is not None:
+        new_end = min(new_end, source_duration_seconds)
     if new_end != end:
         moves.append(GuardMove("word_snap", "end", end, new_end))
 

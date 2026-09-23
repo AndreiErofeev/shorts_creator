@@ -22,12 +22,17 @@ call (adapter code, not a synthetic benchmark).
 ## Comparison to ADR 0003
 
 ADR 0003 claims "≈13 CPU-seconds per Analysis, not ≈10 CPU-seconds per source minute."
-At 0.886 CPU-s/Candidate: **13 / 0.886 ≈ 14.7 Candidates** reproduces the ADR's own
-number almost exactly — a typical `candidate_count` (10–20) lands right in that range.
-The per-source-minute alternative it rejects would cost ~10 CPU-s × 8 min ≈ 80 CPU-s for
-just the RU fixture alone, ~6× worse — confirms windowing (±2s around surviving
-boundaries only, not a full-source scan) is what makes the guard cheap, and that cost
-scales with `candidate_count`, not source length.
+At the shipped **default** `candidate_count` (10, `defaults.toml`): 10 × 0.886 ≈ **8.9
+CPU-s** — below the ADR's ≈13, not a match to it; 0.886 CPU-s/Candidate is also a floor,
+not a full per-Candidate cost, since it excludes `open_video()` (untimed here, one per
+clip) while the real pipeline calls `scene_cuts` — and therefore `open_video` — once per
+surviving Candidate, not once per Analysis. The ADR's own number is reached only at
+`candidate_count ≈ 15` (13 / 0.886), an available option, not the default. Either way,
+the per-source-minute alternative ADR 0003 rejects would cost ~10 CPU-s × 8 min ≈ 80
+CPU-s for just the RU fixture alone — ~6× the ADR's own ≈13 and ~9× the default's ≈8.9
+— confirms windowing (±2s around surviving boundaries only, not a full-source scan) is
+what makes the guard cheap, and that cost scales with `candidate_count`, not source
+length.
 
 ## Method notes
 

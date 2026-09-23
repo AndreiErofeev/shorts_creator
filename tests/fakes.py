@@ -168,6 +168,12 @@ class FakeMedia:
         default_factory=lambda: [SceneCutWindow(cuts=[], cpu_seconds=0.0)]
     )
     scene_cut_calls: list[dict[str, Any]] = field(default_factory=list)
+    # Review r3 BLOCKER: scriptable adapter failure -- every `scene_cuts()` call raises
+    # instead of returning, exactly the shape a real network blip on the signed URL or
+    # an opencv/PySceneDetect error would take, so a test can drive the fault-isolation
+    # path (jobs/handlers.py's try/except around the port call) without needing a real
+    # broken adapter.
+    scene_cuts_raises: bool = False
 
     def probe(self, key: str) -> ProbeResult:
         return ProbeResult(duration_seconds=self.probed_duration_seconds)
@@ -196,6 +202,8 @@ class FakeMedia:
         return AudioChunk(data=f"{start_seconds}".encode(), duration_seconds=duration_seconds)
 
     def scene_cuts(self, key: str, *, windows: list[tuple[float, float]]) -> list[SceneCutWindow]:
+        if self.scene_cuts_raises:
+            raise RuntimeError("scene detection adapter failed")
         results = []
         for window in windows:
             self.scene_cut_calls.append({"key": key, "window": window})

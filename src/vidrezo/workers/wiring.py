@@ -100,6 +100,7 @@ def build_ports(config: Config) -> Ports:
             scene_adaptive_threshold=config.setting(
                 "segmentation", "scene_snap_adaptive_threshold"
             ),
+            scene_min_scene_len=config.setting("segmentation", "scene_snap_min_scene_len"),
         ),
         source_fetch=YtDlpSourceFetch(blob_store=blob_store),
         transcription=build_transcription(config),

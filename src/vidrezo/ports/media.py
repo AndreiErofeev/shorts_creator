@@ -76,6 +76,10 @@ class FfmpegMedia:
     blob_store: BlobStore
     url_expires_in: int = 3600
     scene_adaptive_threshold: float = 3.0
+    # review r2 nit: AdaptiveDetector's own constructor default (0.7.1) was previously
+    # accepted implicitly -- CLAUDE.md's tunables rule wants it stated, like
+    # scene_adaptive_threshold's own default already is.
+    scene_min_scene_len: int = 15
 
     def probe(self, key: str) -> ProbeResult:
         url = self.blob_store.signed_download_url(key, expires_in=self.url_expires_in)
@@ -158,7 +162,12 @@ class FfmpegMedia:
             window_start = max(0.0, start_seconds)
             window_duration = max(0.0, end_seconds - window_start)
             manager = SceneManager()
-            manager.add_detector(AdaptiveDetector(adaptive_threshold=self.scene_adaptive_threshold))
+            manager.add_detector(
+                AdaptiveDetector(
+                    adaptive_threshold=self.scene_adaptive_threshold,
+                    min_scene_len=self.scene_min_scene_len,
+                )
+            )
             cpu_before = time.process_time()
             if window_duration > 0:
                 video.seek(window_start)

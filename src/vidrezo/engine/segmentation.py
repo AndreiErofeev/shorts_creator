@@ -342,17 +342,24 @@ def apply_pre_rank_guards(
     lo_seconds: float,
     hi_seconds: float,
     duration_clamp_retries: int,
+    source_duration_seconds: float | None = None,
 ) -> list[GuardedCandidate]:
     """D6 order, first half: word snap -> duration clamp (dropping what still doesn't
     fit) -> overlap dedupe, across every chunk's Candidates together (D6: "dedupe over
     ALL chunks' Candidates") -- this must run, and drop what it drops, before
     `rank_globally` truncates, or the returned-count/shortfall accounting silently lies
-    (KAN-95 brief S2)."""
+    (KAN-95 brief S2). `source_duration_seconds` (review r3 nit) bounds the word-snap
+    pad from above so it can never push a boundary past the Source Video's own probed
+    length."""
     guarded: list[GuardedCandidate] = []
     for matched in candidates:
         words = words_by_chunk[matched.chunk_index]
         start, end, word_moves = candidate_domain.snap_to_word(
-            matched.start_seconds, matched.end_seconds, words, pad_seconds=pad_seconds
+            matched.start_seconds,
+            matched.end_seconds,
+            words,
+            pad_seconds=pad_seconds,
+            source_duration_seconds=source_duration_seconds,
         )
         clamped = candidate_domain.clamp_duration(
             start,

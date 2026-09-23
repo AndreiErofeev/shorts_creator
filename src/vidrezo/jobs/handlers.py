@@ -264,6 +264,10 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     title_max_len = context.config.setting("segmentation", "title_max_len")
     reason_max_len = context.config.setting("segmentation", "reason_max_len")
     pad_seconds = context.config.setting("segmentation", "word_snap_pad_seconds")
+    # review r2 nit: a dedicated tunable, not word_snap_pad_seconds reused a second
+    # time for a conceptually different guard -- retuning guard 1's own pad no longer
+    # silently changes guard 4's too.
+    pause_pad_seconds = context.config.setting("segmentation", "pause_snap_pad_seconds")
     duration_clamp_retries = context.config.setting("segmentation", "duration_clamp_retries")
     pause_min_gap_seconds = context.config.setting("segmentation", "pause_snap_min_gap_seconds")
     pause_max_shift_seconds = context.config.setting("segmentation", "pause_snap_max_shift_seconds")
@@ -275,7 +279,15 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     all_candidates: list[segmentation_engine.MatchedCandidate] = []
     words_by_chunk: dict[int, list[Word]] = {}
     for chunk in chunks:
-        words = [Word(text=w["text"], start=w["start"], end=w["end"]) for w in chunk.words]
+        # review r3 nit: sorted once, here -- the single point a chunk's words enter
+        # both line-building and the whole guard chain -- so every domain helper that
+        # scans `words` in list order (`_word_containing` chief among them) can assume
+        # chronological order without each one re-defending against a vendor response
+        # that (implausibly, but not by contract) comes back out of order.
+        words = sorted(
+            (Word(text=w["text"], start=w["start"], end=w["end"]) for w in chunk.words),
+            key=lambda w: w.start,
+        )
         words_by_chunk[chunk.chunk_index] = words
         lines = segmentation_engine.build_lines(words, words_per_line=words_per_line)
         # D11 (repair cycle 2): a malformed/unparseable response for this chunk is
@@ -340,6 +352,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
         lo_seconds=lo_seconds,
         hi_seconds=hi_seconds,
         duration_clamp_retries=duration_clamp_retries,
+        source_duration_seconds=source_video.duration_seconds,
     )
     ranked = segmentation_engine.rank_globally(
         guarded_candidates, candidate_count=analysis.candidate_count
@@ -388,6 +401,14 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
                     title_max_len=title_max_len,
                     reason_max_len=reason_max_len,
                 )
+                # review r1 MAJOR: `verdict` only encodes the critic's own extend-only
+                # decision -- it has no way to know whether apply_boundary_nudge then
+                # rejected that proposal for colliding with another Candidate or
+                # breaking the duration window. Derive the persisted critic_verdict
+                # from what was actually accepted (the guard_moves entries this exact
+                # call appends), not from `verdict` alone, so it can never claim an
+                # extension that never actually landed.
+                pre_critic_move_count = len(current.guard_moves)
                 current = segmentation_engine.apply_boundary_nudge(
                     current,
                     "critic",
@@ -398,7 +419,12 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
                     hi_seconds=hi_seconds,
                     other_spans=other_spans,
                 )
+                critic_moves = current.guard_moves[pre_critic_move_count:]
                 critic_verdict = verdict.as_provenance()
+                if any(move.get("reverted") for move in critic_moves):
+                    critic_verdict["reverted"] = True
+                    critic_verdict["start_extended"] = False
+                    critic_verdict["end_extended"] = False
             except Exception as error:
                 critic_verdict = {"error": True, "reason": str(error)[:200]}
 
@@ -408,7 +434,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             words,
             min_gap_seconds=pause_min_gap_seconds,
             max_shift_seconds=pause_max_shift_seconds,
-            pad_seconds=pad_seconds,
+            pad_seconds=pause_pad_seconds,
         )
         current = segmentation_engine.apply_boundary_nudge(
             current,
@@ -432,26 +458,46 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             max(0.0, current.end_seconds - scene_window_seconds),
             current.end_seconds + scene_window_seconds,
         )
-        scene_start, scene_end = context.ports.media.scene_cuts(
-            source_video.blob_key, windows=[start_window, end_window]
-        )
-        scene_new_start = candidate_domain.snap_to_scene(current.start_seconds, scene_start.cuts)
-        scene_new_end = candidate_domain.snap_to_scene(current.end_seconds, scene_end.cuts)
-        current = segmentation_engine.apply_boundary_nudge(
-            current,
-            "scene_snap",
-            scene_new_start,
-            scene_new_end,
-            words=words,
-            lo_seconds=lo_seconds,
-            hi_seconds=hi_seconds,
-            other_spans=other_spans,
-            always_record=True,  # D7: CPU cost is recorded whether or not it moved.
-            extra_by_boundary={
-                "start": {"cpu_s": round(scene_start.cpu_seconds, 4)},
-                "end": {"cpu_s": round(scene_end.cpu_seconds, 4)},
-            },
-        )
+        # review r3 BLOCKER: scene-snap is the same kind of additive, optional
+        # refinement as the critic (ADR 0003 -- a pure nudge that can never drop a
+        # Candidate on its own) -- a transient adapter failure (network blip on the
+        # signed URL, opencv/PySceneDetect erroring on a window) must not fail the
+        # whole Analysis after word-snap/duration-clamp/dedupe/pause-snap already
+        # produced a usable Candidate (spec-mvp.md :233). Keep the Candidate at its
+        # pre-scene-snap boundaries and record the failure in guard_moves, same shape
+        # as the critic's own error record, and continue -- never re-raise.
+        try:
+            scene_start, scene_end = context.ports.media.scene_cuts(
+                source_video.blob_key, windows=[start_window, end_window]
+            )
+        except Exception as error:
+            current = dataclasses.replace(
+                current,
+                guard_moves=[
+                    *current.guard_moves,
+                    {"guard": "scene_change", "error": True, "reason": str(error)[:200]},
+                ],
+            )
+        else:
+            scene_new_start = candidate_domain.snap_to_scene(
+                current.start_seconds, scene_start.cuts
+            )
+            scene_new_end = candidate_domain.snap_to_scene(current.end_seconds, scene_end.cuts)
+            current = segmentation_engine.apply_boundary_nudge(
+                current,
+                "scene_snap",
+                scene_new_start,
+                scene_new_end,
+                words=words,
+                lo_seconds=lo_seconds,
+                hi_seconds=hi_seconds,
+                other_spans=other_spans,
+                always_record=True,  # D7: CPU cost is recorded whether or not it moved.
+                extra_by_boundary={
+                    "start": {"cpu_s": round(scene_start.cpu_seconds, 4)},
+                    "end": {"cpu_s": round(scene_end.cpu_seconds, 4)},
+                },
+            )
 
         current_spans[index] = (current.start_seconds, current.end_seconds)
         persisted.append((current, critic_verdict))
