@@ -11,6 +11,12 @@ dependencies = [
     "boto3>=1.35",
     "yt-dlp>=2025.9",
     "httpx>=0.27",
+    # D7/KAN-95: PySceneDetect for the scene-change-snap guard. scenedetect 0.7.1 has no
+    # "headless" extra -- it hard-depends on GUI opencv-python -- so opencv-python-headless
+    # is pinned explicitly below and swapped in via [tool.uv.override-dependencies], since
+    # a Fargate worker image has no display server for the GUI build's libGL requirement.
+    "scenedetect>=0.7.1",
+    "opencv-python-headless>=4.10",
 ]
 
 [dependency-groups]
@@ -19,6 +25,9 @@ dev = [
     "testcontainers[postgres]>=4.8",
     "ruff>=0.7",
 ]
+
+[tool.uv]
+override-dependencies = ["opencv-python; sys_platform == 'never'"]
 
 [build-system]
 requires = ["hatchling"]

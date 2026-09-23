@@ -8,15 +8,23 @@ I/O of its own (mirrors engine/analysis.py).
 D2 scope fence: `start`/`end` here are the raw quote-to-word-timestamp match, with no
 0.15s pad, no duration clamp, no overlap dedupe, no pause/scene-change snap -- the guard
 chain (KAN-95) owns those, on top of these raw values.
+
+KAN-95: `apply_pre_rank_guards`/`dedupe_candidates`/`apply_boundary_nudge` sequence the
+pure guard functions in `domain/candidate.py` against real words/config -- still no I/O
+of their own; `jobs/handlers.py` is the only caller that also holds a port (Media, for
+scene-change snap).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
+from vidrezo.domain import candidate as candidate_domain
 from vidrezo.domain.candidate import CriticVerdict, apply_critic_extension
 from vidrezo.ports.segmentation import (
     CritiqueResult,
@@ -245,12 +253,13 @@ def segment_chunk(
     )
 
 
-def rank_globally(
-    candidates: Sequence[MatchedCandidate], *, candidate_count: int
-) -> list[MatchedCandidate]:
+def rank_globally(candidates: Sequence[Any], *, candidate_count: int) -> list[Any]:
     """spec-mvp.md: "Chunks rank globally" -- the LLM only ranks within its own chunk's
     window, so the cross-chunk order is score, highest first, truncated to what was
-    requested (D4/AC3: fewer than requested is returned as-is, never padded)."""
+    requested (D4/AC3: fewer than requested is returned as-is, never padded). Generic
+    over anything with a `.score` (`MatchedCandidate` pre-KAN-95, `GuardedCandidate`
+    since -- KAN-95's dedupe must run, and truncate, before the critic/pause/scene pass,
+    so this is called on the guarded set now, never on raw matches)."""
     return sorted(candidates, key=lambda c: c.score, reverse=True)[:candidate_count]
 
 
@@ -298,4 +307,137 @@ def critique_candidate(
         original_end=candidate.end_seconds,
         proposed_start=matched.start_seconds,
         proposed_end=matched.end_seconds,
+    )
+
+
+# --- Guard chain orchestration (KAN-95) -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GuardedCandidate:
+    """A `MatchedCandidate` plus the guard chain's own state: the boundaries guards have
+    moved to so far, and the accumulated `guard_moves` provenance (jsonb shape,
+    AC6) -- `candidate` itself (title/quotes/score/line indices/match ratios) never
+    changes; only `start_seconds`/`end_seconds` do, guard by guard."""
+
+    candidate: MatchedCandidate
+    start_seconds: float
+    end_seconds: float
+    guard_moves: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def score(self) -> int:
+        return self.candidate.score
+
+    @property
+    def chunk_index(self) -> int:
+        return self.candidate.chunk_index
+
+
+def apply_pre_rank_guards(
+    candidates: Sequence[MatchedCandidate],
+    *,
+    words_by_chunk: dict[int, Sequence[Word]],
+    pad_seconds: float,
+    lo_seconds: float,
+    hi_seconds: float,
+    duration_clamp_retries: int,
+) -> list[GuardedCandidate]:
+    """D6 order, first half: word snap -> duration clamp (dropping what still doesn't
+    fit) -> overlap dedupe, across every chunk's Candidates together (D6: "dedupe over
+    ALL chunks' Candidates") -- this must run, and drop what it drops, before
+    `rank_globally` truncates, or the returned-count/shortfall accounting silently lies
+    (KAN-95 brief S2)."""
+    guarded: list[GuardedCandidate] = []
+    for matched in candidates:
+        words = words_by_chunk[matched.chunk_index]
+        start, end, word_moves = candidate_domain.snap_to_word(
+            matched.start_seconds, matched.end_seconds, words, pad_seconds=pad_seconds
+        )
+        clamped = candidate_domain.clamp_duration(
+            start,
+            end,
+            words,
+            lo_seconds=lo_seconds,
+            hi_seconds=hi_seconds,
+            retries=duration_clamp_retries,
+        )
+        if clamped is None:
+            continue  # spec-mvp.md :233 -- a guard drop is a normal success-path outcome
+        final_start, final_end, clamp_moves = clamped
+        moves = [m.as_provenance() for m in (*word_moves, *clamp_moves)]
+        guarded.append(
+            GuardedCandidate(
+                candidate=matched,
+                start_seconds=final_start,
+                end_seconds=final_end,
+                guard_moves=moves,
+            )
+        )
+    return dedupe_candidates(guarded)
+
+
+def dedupe_candidates(guarded: Sequence[GuardedCandidate]) -> list[GuardedCandidate]:
+    """D4: any non-zero interval overlap loses to the higher score (ties: earlier
+    start); this is also the seam-dedupe mechanism (spec-mvp.md :229) since a chunk seam
+    duplicate is just another overlapping pair once chunk_index stops mattering to the
+    comparison."""
+    intervals = [
+        candidate_domain.Interval(id=i, start=g.start_seconds, end=g.end_seconds, score=g.score)
+        for i, g in enumerate(guarded)
+    ]
+    keep_ids = set(candidate_domain.dedupe_overlaps(intervals))
+    return [g for i, g in enumerate(guarded) if i in keep_ids]
+
+
+def apply_boundary_nudge(
+    guarded: GuardedCandidate,
+    guard_name: str,
+    proposed_start: float,
+    proposed_end: float,
+    *,
+    words: Sequence[Word],
+    lo_seconds: float,
+    hi_seconds: float,
+    pad_seconds: float,
+    finalized: Sequence[tuple[float, float]],
+    always_record: bool = False,
+    extra: dict[str, Any] | None = None,
+) -> GuardedCandidate:
+    """D6, second half: a post-truncation nudge (critic/pause/scene) is re-word-snapped
+    (AC1 must hold for every persisted Candidate, not just after guard 1), then checked
+    against the duration window and against every already-finalized (higher-score, this
+    Analysis) Candidate's span -- break either invariant and the whole nudge is
+    reverted, recorded as reverted in `guard_moves` (D6), not silently dropped from the
+    record. `always_record`/`extra` exist for scene-snap only: CPU cost is measured
+    whether or not the boundary actually moved (KAN-95 brief S3), so that guard writes a
+    provenance entry every time, carrying `cpu_s`."""
+    resnap_start, resnap_end, resnap_moves = candidate_domain.snap_to_word(
+        proposed_start, proposed_end, words, pad_seconds=pad_seconds
+    )
+    duration_ok = lo_seconds <= (resnap_end - resnap_start) <= hi_seconds
+    overlap_ok = not any(
+        resnap_start < f_end and f_start < resnap_end for f_start, f_end in finalized
+    )
+    accept = duration_ok and overlap_ok
+
+    new_moves = list(guarded.guard_moves)
+    for boundary, before, after in (
+        ("start", guarded.start_seconds, proposed_start),
+        ("end", guarded.end_seconds, proposed_end),
+    ):
+        if before == after and not always_record:
+            continue
+        move = candidate_domain.GuardMove(
+            guard_name, boundary, before, after, reverted=not accept, extra=extra or {}
+        )
+        new_moves.append(move.as_provenance())
+    if accept:
+        new_moves.extend(m.as_provenance() for m in resnap_moves)
+
+    return dataclasses.replace(
+        guarded,
+        start_seconds=resnap_start if accept else guarded.start_seconds,
+        end_seconds=resnap_end if accept else guarded.end_seconds,
+        guard_moves=new_moves,
     )
