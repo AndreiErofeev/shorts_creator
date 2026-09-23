@@ -1936,6 +1936,18 @@ class TestWordSnapDomainFunction:
 
         assert start == 0.0
 
+    def test_a_zero_length_word_is_never_treated_as_containing_a_boundary(self):
+        """Probe (e): a zero-duration word (`start == end`, a real ASR artifact) can
+        never satisfy the strict `word.start < t < word.end` containment check --
+        landing a boundary exactly on one is a safe no-op, never a crash or a snap to
+        a degenerate [t, t) span."""
+        words = [Word("glitch", 5.0, 5.0), Word("a", 5.0, 6.0)]
+
+        start, end, moves = candidate_domain.snap_to_word(5.0, 5.0, words, pad_seconds=0.0)
+
+        assert (start, end) == (5.0, 5.0)
+        assert moves == []
+
 
 class TestEnforceWordSafetyDomainFunction:
     """D6, every guard after word snap: re-checks word safety with no padding added --
@@ -2021,6 +2033,32 @@ class TestDurationClampDomainFunction:
         )
 
         assert result is None
+
+    def test_a_candidate_at_the_very_start_of_the_source_cannot_retry_before_zero(self):
+        """Probe (e): no words at all before t=0 (there never can be) -- the retry's
+        own `_nearest_word_start_at_or_before` finds nothing to move the start into,
+        same as `_nearest_word_end_at_or_after` finding nothing past the last word;
+        the Candidate drops cleanly, no negative timestamp is ever produced."""
+        words = [Word("q0", 0.0, 1.0), Word("q1", 1.0, 2.0)]
+
+        result = candidate_domain.clamp_duration(
+            0.0, 2.0, words, lo_seconds=30, hi_seconds=60, retries=1
+        )
+
+        assert result is None
+
+    def test_zero_retries_configured_drops_immediately_without_moving_the_start(self):
+        """`duration_clamp_retries=0` is a legal config value (`range(0+1)` == one
+        attempt, the end-move only) -- the start-move retry branch must never run."""
+        words = [Word("q0", 100.0, 101.0), Word("q1", 101.0, 102.0)] + [
+            Word(f"p{i}", i * 10.0, i * 10.0 + 1.0) for i in range(10)
+        ]
+
+        result = candidate_domain.clamp_duration(
+            100.0, 102.0, words, lo_seconds=30, hi_seconds=60, retries=0
+        )
+
+        assert result is None  # the end alone (nothing past 102.0) can't reach 30s
 
 
 class TestOverlapDedupeDomainFunction:
@@ -2545,3 +2583,303 @@ class TestNoSpeakerOrDiarizationLogicAnywhere:
         rows = _candidates(clean_database, analysis_id)
         guard_names = {m["guard"] for row in rows for m in row.guard_moves}
         assert guard_names <= {"word_snap", "duration_clamp", "pause_snap", "scene_snap"}
+
+
+def _guarded(
+    *, title: str, score: int, start: float, end: float
+) -> "segmentation_engine.GuardedCandidate":
+    return segmentation_engine.GuardedCandidate(
+        candidate=segmentation_engine.MatchedCandidate(
+            chunk_index=0,
+            start_line_idx=0,
+            end_line_idx=0,
+            title=title,
+            reason="r",
+            score=score,
+            start_quote=title,
+            end_quote=title,
+            start_seconds=start,
+            end_seconds=end,
+            match_start_ratio=1.0,
+            match_end_ratio=1.0,
+            snap="quote/quote",
+        ),
+        start_seconds=start,
+        end_seconds=end,
+        guard_moves=[],
+    )
+
+
+class TestApplyBoundaryNudgeAgainstNotYetFinalizedCandidates:
+    """Probe (d)/D6: "a post-truncation nudge that would break the window/overlap is
+    reverted and recorded, nothing dropped after truncation" -- read literally, this
+    means AC3 ("no two Candidates overlap") must hold for every *persisted* Candidate,
+    not only for whichever one's own nudge happened to be the one that moved. The real
+    pipeline (jobs/handlers.py) processes Candidates strictly higher-score-first,
+    checking each nudge only against `finalized` (the higher-score Candidates already
+    locked in) -- so a *lower*-score Candidate's own boundary is only ever re-checked
+    when IT nudges. If a higher-score Candidate's own accepted nudge extends into a
+    lower-score Candidate's untouched territory, and the lower one's own nudge proposes
+    no change (no pause gap/scene cut found), `apply_boundary_nudge` still computes
+    `overlap_ok=False` for it -- but nothing in the pipeline ever moves the lower
+    Candidate back out of the way, since "revert" only ever means "keep this
+    Candidate's own boundary exactly where it already was", and where it already was is
+    the newly-overlapping position."""
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "DEFECT: apply_boundary_nudge (engine/segmentation.py) only reverts a "
+            "nudge that itself introduces an overlap with an already-finalized "
+            "higher-score Candidate. It never re-validates a Candidate whose boundary "
+            "was never touched but now overlaps because a HIGHER-score Candidate's own "
+            "earlier, accepted nudge (critic/pause/scene) extended into its space. "
+            "Since the real pipeline processes strictly higher-score-first, this is "
+            "the only order it ever runs in -- a persisted pair of Candidates can "
+            "silently overlap in violation of AC3."
+        ),
+    )
+    def test_a_higher_score_candidates_accepted_nudge_does_not_leave_a_lower_score_one_overlapping(
+        self,
+    ):
+        finalized: list[tuple[float, float]] = []
+
+        # A (score 90) is processed first (nothing finalized yet): its own scene-snap
+        # nudge extends the end from 19 to 22 -- accepted, since there's nothing to
+        # collide with.
+        a = _guarded(title="a", score=90, start=10.0, end=19.0)
+        a = segmentation_engine.apply_boundary_nudge(
+            a,
+            "scene_snap",
+            10.0,
+            22.0,
+            words=[],
+            lo_seconds=5.0,
+            hi_seconds=100.0,
+            finalized=finalized,
+            always_record=True,
+            extra_by_boundary={"start": {"cpu_s": 0.0}, "end": {"cpu_s": 0.0}},
+        )
+        assert a.end_seconds == 22.0
+        finalized.append((a.start_seconds, a.end_seconds))
+
+        # B (score 80) starts at [21, 30] -- did NOT overlap A's original [10, 19], but
+        # does now overlap A's nudged [10, 22]. B's own scene-snap finds no cut, so it
+        # proposes its own unchanged boundaries right back.
+        b = _guarded(title="b", score=80, start=21.0, end=30.0)
+        b = segmentation_engine.apply_boundary_nudge(
+            b,
+            "scene_snap",
+            21.0,
+            30.0,
+            words=[],
+            lo_seconds=5.0,
+            hi_seconds=100.0,
+            finalized=finalized,
+            always_record=True,
+            extra_by_boundary={"start": {"cpu_s": 0.0}, "end": {"cpu_s": 0.0}},
+        )
+
+        # D6/AC3: both Candidates are exactly what the real pipeline would persist
+        # (jobs/handlers.py appends `(current.start_seconds, current.end_seconds)` to
+        # `finalized`/`persisted` right after this call, unconditionally). They must
+        # not overlap.
+        assert not (b.start_seconds < a.end_seconds and a.start_seconds < b.end_seconds)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "DEFECT: same as above, in the pause_snap/critic shape "
+            "(always_record=False, the real default for both). A no-op proposal on "
+            "the lower-score Candidate (no pause gap/critic extension found) records "
+            "nothing at all in guard_moves -- not even a reverted entry -- despite "
+            "apply_boundary_nudge internally computing overlap_ok=False for it. The "
+            "overlap with the higher-score Candidate is not just unresolved; it is "
+            "completely untraceable in provenance too."
+        ),
+    )
+    def test_pause_snap_shaped_no_op_still_gets_the_overlap_recorded_or_resolved(self):
+        finalized: list[tuple[float, float]] = [(10.0, 22.0)]  # A, already finalized
+        b = _guarded(title="b", score=80, start=21.0, end=30.0)
+
+        b = segmentation_engine.apply_boundary_nudge(
+            b,
+            "pause_snap",
+            21.0,  # B's own pause-snap found no gap: proposes its own start back
+            30.0,  # ...and its own end back
+            words=[],
+            lo_seconds=5.0,
+            hi_seconds=100.0,
+            finalized=finalized,
+            # always_record defaults to False, exactly like the real pause_snap/critic
+            # calls in jobs/handlers.py.
+        )
+
+        # Either the overlap is resolved (boundary moved out of the way) or it is at
+        # least recorded as reverted -- today, neither happens.
+        overlap_resolved = not (b.start_seconds < 22.0 and 10.0 < b.end_seconds)
+        overlap_recorded = any(m.get("reverted") for m in b.guard_moves)
+        assert overlap_resolved or overlap_recorded
+
+
+class TestDedupeAndClampRunBeforeTopNKeepShortfallHonest:
+    """Probe (b)/KAN-95 brief S2: dedupe and duration-clamp must drop what they drop
+    BEFORE `rank_globally` truncates to `candidate_count`, or `returned_count`/the
+    shortfall note lie -- a naive rank-then-dedupe order can let a since-deduped
+    duplicate occupy a top-N slot a genuinely distinct, lower-scored Candidate should
+    have gotten, silently shrinking the honest result by one. 6 raw proposals,
+    requested count 5 (the smallest `candidate_count_options` value): two of them
+    ("a" score 100, "b" score 99) are the exact same real moment (identical line +
+    quotes) and must collapse to one before ranking ever runs."""
+
+    def test_a_dedupe_drop_never_costs_a_genuinely_distinct_lower_scored_candidate_its_slot(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        transcription,
+    ):
+        words, quotes = _spaced_candidate_words(5)
+        transcription.words = words
+
+        def _candidate(
+            title: str, score: int, line_idx: int, start_quote: str, end_quote: str
+        ) -> RawCandidate:
+            return RawCandidate(
+                start_idx=line_idx,
+                end_idx=line_idx,
+                title=title,
+                start_quote=start_quote,
+                end_quote=end_quote,
+                reason="r",
+                score=score,
+            )
+
+        segmentation.responses = [
+            SegmentationResult(
+                candidates=[
+                    _candidate("a", 100, *quotes[0]),
+                    _candidate("b", 99, *quotes[0]),  # same real moment as "a"
+                    _candidate("c", 80, *quotes[1]),
+                    _candidate("d", 70, *quotes[2]),
+                    _candidate("e", 60, *quotes[3]),
+                    _candidate("f", 50, *quotes[4]),
+                ]
+            )
+        ]
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=5)
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        body = client.get(
+            f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates"
+        ).json()
+        # Wrong order (rank, then dedupe within the top-5): naive top-5 by raw score is
+        # a(100)/b(99)/c(80)/d(70)/e(60); "b" then loses the overlap check to "a",
+        # leaving only 4 rows -- a shortfall that never needed to happen, since "f"
+        # (50) was right there to take the honest 5th slot. Guards-before-rank
+        # (correct) gives a/c/d/e/f: 5 of 5 requested, no shortfall, "b" correctly
+        # absent.
+        assert (body["requested_count"], body["returned_count"]) == (5, 5)
+        assert body["note"] is None
+        assert {c["title"] for c in body["candidates"]} == {"a", "c", "d", "e", "f"}
+
+
+class TestGuardInvariantsHoldAcrossFixturesAndPresets:
+    """Probe (f): a property-style sweep -- every persisted Candidate, on both real
+    transcripts (RU: real hyphen-split words; EN: a clean baseline) and every
+    clip-length preset (short 15-60, standard 30-180, long 60-300), must satisfy AC1
+    (no boundary inside a word), AC2 (duration inside the requested window) and AC3
+    (no two persisted Candidates overlap) -- not just the one fixture/window
+    combination the other real-transcript tests each happen to pick."""
+
+    @pytest.mark.parametrize("fixture_name", ["ru", "en"])
+    @pytest.mark.parametrize(
+        "preset,lo,hi", [("short", 15, 60), ("standard", 30, 180), ("long", 60, 300)]
+    )
+    def test_every_persisted_candidate_satisfies_every_guard_invariant(
+        self,
+        fixture_name,
+        preset,
+        lo,
+        hi,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        transcription,
+        clean_database,
+    ):
+        words = load_transcript(fixture_name)
+        transcription.words = words
+        segmentation.responses = [SegmentationResult(candidates=load_candidates(fixture_name))]
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+        confirmed = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm",
+            json={"preset": preset, "lo_seconds": lo, "hi_seconds": hi, "candidate_count": 5},
+        )
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert rows  # every (fixture, preset) combination proposes at least one survivor
+        for row in rows:
+            # AC2
+            assert lo <= row.end_seconds - row.start_seconds <= hi
+            # AC1
+            assert not any(w.start < row.start_seconds < w.end for w in words)
+            assert not any(w.start < row.end_seconds < w.end for w in words)
+        # AC3, every pair
+        for a in rows:
+            for b in rows:
+                if a.id != b.id:
+                    assert not (a.start_seconds < b.end_seconds and b.start_seconds < a.end_seconds)
+
+
+class TestNoSpeakerOrDiarizationIdentifierAnywhereInSrc:
+    """Probe (h): a repo-wide check, not scoped to `domain/candidate.py` alone --
+    `TestNoSpeakerOrDiarizationLogicAnywhere` above only enumerates that one module's
+    public functions. AST-based (not a substring grep) so it can't misfire on the
+    explanatory prose already in `defaults.toml`/this module's own comments/docstrings
+    that correctly *mention* "speaker"/"diarization" to explain why the guard is
+    absent -- only actual Python identifiers (names, function/class defs, attribute
+    access, arguments) count."""
+
+    def test_no_python_identifier_under_src_vidrezo_names_speaker_or_diarization(self):
+        import ast
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1] / "src" / "vidrezo"
+        offenders: list[str] = []
+        for path in sorted(root.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                name = (
+                    getattr(node, "id", None)
+                    or getattr(node, "name", None)
+                    or getattr(node, "attr", None)
+                    or getattr(node, "arg", None)
+                )
+                if name and ("speaker" in name.lower() or "diariz" in name.lower()):
+                    offenders.append(f"{path.relative_to(root)}:{node.lineno}:{name}")
+        assert offenders == []
