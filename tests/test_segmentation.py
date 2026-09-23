@@ -1,21 +1,30 @@
 import copy
 import dataclasses
 import json
+import shutil
+import subprocess
 from uuid import UUID
 
 import httpx
 import pytest
 
-from tests.fakes import FakeSegmentation, _fixture_raw_candidate
+from tests.fakes import (
+    FakeSegmentation,
+    _fixture_raw_candidate,
+    load_candidates,
+    load_transcript,
+)
 from tests.test_transcription import _ready_source_video
 from tests.test_transcription import analyze as _analyze
 from vidrezo.api import store as api_store
 from vidrezo.config import Config
+from vidrezo.domain import candidate as candidate_domain
 from vidrezo.domain.analysis import ANALYSIS_REFERENCE_TYPE
 from vidrezo.domain.candidate import apply_critic_extension, tier_for
 from vidrezo.domain.jobs import JobKind
 from vidrezo.engine import segmentation as segmentation_engine
 from vidrezo.jobs.runner import JobRunner
+from vidrezo.ports.media import FfmpegMedia, SceneCutWindow
 from vidrezo.ports.segmentation import (
     CritiqueResult,
     MalformedSegmentationResponse,
@@ -28,6 +37,14 @@ from vidrezo.ports.segmentation import (
 )
 from vidrezo.ports.transcription import Word
 from vidrezo.workers.wiring import build_segmentation
+
+FFMPEG_AVAILABLE = shutil.which("ffmpeg") is not None
+try:
+    import scenedetect  # noqa: F401
+
+    SCENEDETECT_AVAILABLE = True
+except ImportError:
+    SCENEDETECT_AVAILABLE = False
 
 FIFTY_FIVE_MINUTES = 55 * 60
 # D13 fix 4: the engine module no longer hardcodes this -- it's
@@ -58,6 +75,12 @@ def _candidates(pool, analysis_id: UUID) -> list[api_store.CandidateRow]:
 def _with_segmentation_server(config: Config, **overrides) -> Config:
     server = copy.deepcopy(config.server)
     server["segmentation"].update(overrides)
+    return Config(public=config.public, server=server)
+
+
+def _with_transcription_server(config: Config, **overrides) -> Config:
+    server = copy.deepcopy(config.server)
+    server["transcription"].update(overrides)
     return Config(public=config.public, server=server)
 
 
@@ -1879,3 +1902,620 @@ class TestCriticMixedExtendAndRejectEndToEnd:
             "start_rejected": False,
             "end_rejected": True,
         }
+
+
+# --- Guard chain (KAN-95) ---------------------------------------------------------------
+
+
+class TestWordSnapDomainFunction:
+    """D6 guard 1: 0.15s pad either side; a pad that lands inside a neighbouring word
+    extends further to that word's own edge rather than clipping into it."""
+
+    def test_pad_that_lands_inside_a_neighbouring_word_extends_to_its_edge(self):
+        words = [Word("a", 0.0, 1.0), Word("b", 1.2, 2.0)]
+
+        start, end, moves = candidate_domain.snap_to_word(1.1, 1.15, words, pad_seconds=0.15)
+
+        assert start == 0.0  # 1.1-0.15=0.95 lands inside "a" -> "a".start
+        assert end == 2.0  # 1.15+0.15=1.3 lands inside "b" -> "b".end
+        assert {m.boundary for m in moves} == {"start", "end"}
+        assert all(m.guard == "word_snap" for m in moves)
+
+    def test_pad_with_room_just_adds_the_pad(self):
+        words = [Word("a", 5.0, 6.0)]
+
+        start, end, _moves = candidate_domain.snap_to_word(5.0, 6.0, words, pad_seconds=0.15)
+
+        assert start == 4.85
+        assert end == 6.15
+
+    def test_start_pad_never_goes_negative(self):
+        words = [Word("a", 0.0, 1.0)]
+
+        start, _end, _moves = candidate_domain.snap_to_word(0.05, 1.0, words, pad_seconds=0.15)
+
+        assert start == 0.0
+
+
+class TestEnforceWordSafetyDomainFunction:
+    """D6, every guard after word snap: re-checks word safety with no padding added --
+    padding must never accumulate across guards that merely re-verify a boundary they
+    didn't move (the bug this function's split from `snap_to_word` fixes)."""
+
+    def test_a_boundary_that_lands_inside_a_word_is_pushed_to_its_edge_with_no_pad_added(self):
+        words = [Word("a", 10.0, 11.0)]
+
+        start, end, moves = candidate_domain.enforce_word_safety(10.5, 20.0, words)
+
+        assert start == 10.0  # pushed to the word's own start, not padded further
+        assert end == 20.0  # untouched -- outside any word
+        assert [m.boundary for m in moves] == ["start"]
+
+    def test_a_safe_boundary_is_never_modified(self):
+        words = [Word("a", 10.0, 11.0)]
+
+        result = candidate_domain.enforce_word_safety(5.0, 20.0, words)
+
+        assert result == (5.0, 20.0, [])
+
+
+class TestDurationClampDomainFunction:
+    """D6 guard 2 / D3: too short -> extend the end outward; too long -> pull the end
+    inward; the one retry moves the start the other way; still outside -> drop
+    (`None`, a normal success-path outcome per spec-mvp.md :233)."""
+
+    def test_too_short_extends_the_end_to_the_next_word_end_reaching_lo(self):
+        words = [Word(f"w{i}", i * 5.0, i * 5.0 + 1.0) for i in range(10)]
+
+        result = candidate_domain.clamp_duration(
+            0.0, 2.0, words, lo_seconds=20, hi_seconds=60, retries=1
+        )
+
+        assert result is not None
+        start, end, moves = result
+        assert start == 0.0
+        assert 20 <= end - start <= 60
+        assert moves[0].guard == "duration_clamp"
+        assert moves[0].boundary == "end"
+
+    def test_too_long_pulls_the_end_in_to_the_last_word_end_within_hi(self):
+        words = [Word(f"w{i}", i * 5.0, i * 5.0 + 1.0) for i in range(30)]
+
+        result = candidate_domain.clamp_duration(
+            0.0, 140.0, words, lo_seconds=10, hi_seconds=60, retries=1
+        )
+
+        assert result is not None
+        start, end, moves = result
+        assert 10 <= end - start <= 60
+        assert moves[0].guard == "duration_clamp"
+        assert moves[0].boundary == "end"
+
+    def test_the_retry_moves_the_start_when_the_end_alone_cannot_reach_lo(self):
+        # Plenty of words *before* start=100 (0, 10, ..., 90) but none after 102 --
+        # attempt 0 (move the end) finds nothing to extend to; the retry (move the
+        # start) reaches back into the earlier words instead.
+        words = [Word(f"p{i}", i * 10.0, i * 10.0 + 1.0) for i in range(10)] + [
+            Word("q0", 100.0, 101.0),
+            Word("q1", 101.0, 102.0),
+        ]
+
+        result = candidate_domain.clamp_duration(
+            100.0, 102.0, words, lo_seconds=30, hi_seconds=90, retries=1
+        )
+
+        assert result is not None
+        start, end, moves = result
+        assert start == 70.0  # nearest word start <= (102-30)=72
+        assert end == 102.0
+        assert moves[0].guard == "duration_clamp"
+        assert moves[0].boundary == "start"
+
+    def test_still_outside_after_the_one_retry_drops_the_candidate(self):
+        # No words at all outside the quote's own span -- neither the end nor the
+        # (retried) start has anywhere real to extend to.
+        words = [Word("q0", 100.0, 101.0), Word("q1", 101.0, 102.0)]
+
+        result = candidate_domain.clamp_duration(
+            100.0, 102.0, words, lo_seconds=30, hi_seconds=60, retries=1
+        )
+
+        assert result is None
+
+
+class TestOverlapDedupeDomainFunction:
+    """D6 guard 3 / D4: any non-zero interval overlap loses to the higher score, ties
+    broken by the earlier start; every pair is compared, not just adjacent ones."""
+
+    def test_overlapping_intervals_the_higher_score_wins(self):
+        intervals = [
+            candidate_domain.Interval(id=0, start=0, end=10, score=50),
+            candidate_domain.Interval(id=1, start=5, end=15, score=90),
+        ]
+
+        assert candidate_domain.dedupe_overlaps(intervals) == [1]
+
+    def test_non_overlapping_intervals_both_survive(self):
+        intervals = [
+            candidate_domain.Interval(id=0, start=0, end=10, score=50),
+            candidate_domain.Interval(id=1, start=10, end=20, score=90),
+        ]
+
+        assert set(candidate_domain.dedupe_overlaps(intervals)) == {0, 1}
+
+    def test_ties_break_on_the_earlier_start(self):
+        intervals = [
+            candidate_domain.Interval(id=0, start=5, end=15, score=50),
+            candidate_domain.Interval(id=1, start=0, end=10, score=50),
+        ]
+
+        assert candidate_domain.dedupe_overlaps(intervals) == [1]
+
+    def test_every_pair_is_compared_not_just_adjacent(self):
+        # All three mutually overlap; the highest score (id=2) wins even though it
+        # isn't the first or the last in start order.
+        intervals = [
+            candidate_domain.Interval(id=0, start=0, end=10, score=60),
+            candidate_domain.Interval(id=1, start=3, end=13, score=70),
+            candidate_domain.Interval(id=2, start=6, end=16, score=80),
+        ]
+
+        assert candidate_domain.dedupe_overlaps(intervals) == [2]
+
+
+class TestPauseSnapDomainFunction:
+    """D6 guard 4 / D5: a boundary snaps to the nearest inter-word gap >=
+    `min_gap_seconds` within `max_shift_seconds`; a start lands at the gap's end minus
+    pad, an end at the gap's start plus pad."""
+
+    def test_a_boundary_snaps_to_the_nearest_qualifying_gap(self):
+        words = [
+            Word("a", 0.0, 1.0),
+            Word("b", 1.0, 2.0),
+            Word("c", 2.5, 3.5),
+            Word("d", 3.5, 4.5),
+            Word("e", 10.0, 11.0),
+        ]
+
+        start, end, moves = candidate_domain.snap_to_pause(
+            2.3, 2.55, words, min_gap_seconds=0.3, max_shift_seconds=1.0, pad_seconds=0.05
+        )
+
+        assert start == 2.45  # gap (2.0, 2.5): max(2.0, 2.5-0.05)
+        assert end == 2.05  # gap (2.0, 2.5): min(2.5, 2.0+0.05)
+        assert {m.guard for m in moves} == {"pause_snap"}
+
+    def test_a_gap_smaller_than_the_minimum_is_ignored(self):
+        words = [Word("a", 0.0, 1.0), Word("b", 1.1, 2.0)]  # 0.1s gap < 0.3s minimum
+
+        start, end, moves = candidate_domain.snap_to_pause(
+            0.5, 1.5, words, min_gap_seconds=0.3, max_shift_seconds=5.0, pad_seconds=0.1
+        )
+
+        assert (start, end, moves) == (0.5, 1.5, [])
+
+    def test_a_qualifying_gap_beyond_the_max_shift_is_ignored(self):
+        # A 49.5s gap -- real and well over the 0.3s minimum -- but the boundary sits
+        # deep inside it, far from either edge the guard would snap to.
+        words = [Word("a", 0.0, 0.5), Word("b", 50.0, 51.0)]
+
+        start, end, moves = candidate_domain.snap_to_pause(
+            25.0, 25.0, words, min_gap_seconds=0.3, max_shift_seconds=2.0, pad_seconds=0.1
+        )
+
+        assert (start, end, moves) == (25.0, 25.0, [])
+
+
+class TestSceneSnapDomainFunction:
+    """D6 guard 5 / D7: the nearest detected cut within the window wins; no cuts
+    leaves the boundary unchanged."""
+
+    def test_the_nearest_cut_wins(self):
+        assert candidate_domain.snap_to_scene(10.0, [8.5, 11.9]) == 8.5
+
+    def test_no_cuts_leaves_the_boundary_unchanged(self):
+        assert candidate_domain.snap_to_scene(10.0, []) == 10.0
+
+
+class TestSummarizeGuardMovesDomainFunction:
+    """Persisted `snap` column (orchestrator decision): a compact guard-move summary,
+    not the KAN-94 match-provenance string -- zero-delta measurement entries (scene
+    snap's own CPU-cost record) don't count as a "move"."""
+
+    def test_only_nonzero_delta_moves_are_summarized_per_boundary(self):
+        moves = [
+            {"guard": "word_snap", "boundary": "end", "delta_s": 0.15},
+            {"guard": "duration_clamp", "boundary": "end", "delta_s": 29.45},
+            {"guard": "scene_snap", "boundary": "start", "delta_s": 0.0},
+            {"guard": "scene_snap", "boundary": "end", "delta_s": 0.0},
+        ]
+
+        assert segmentation_engine.summarize_guard_moves(moves) == "none/word_snap+duration_clamp"
+
+    def test_a_reverted_move_is_suffixed(self):
+        moves = [{"guard": "pause_snap", "boundary": "start", "delta_s": 1.0, "reverted": True}]
+
+        assert segmentation_engine.summarize_guard_moves(moves) == "pause_snap~/none"
+
+    def test_no_moves_is_none_slash_none(self):
+        assert segmentation_engine.summarize_guard_moves([]) == "none/none"
+
+
+class TestNoCandidateBoundaryFallsInsideAWordRealTranscript:
+    """AC1, on real data: the RU fixture's ASR hyphen-splits Russian compound words
+    across separate tokens (31 of 3031 words start with a bare "-"), the exact defect
+    the index+quote schema and this AC exist to survive."""
+
+    def test_no_persisted_boundary_lands_inside_a_word(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        transcription,
+        clean_database,
+    ):
+        words = load_transcript("ru")
+        transcription.words = words
+        segmentation.responses = [SegmentationResult(candidates=load_candidates("ru"))]
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=10)
+        assert confirmed.status_code == 201
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) >= 1
+        for row in rows:
+            assert not any(w.start < row.start_seconds < w.end for w in words)
+            assert not any(w.start < row.end_seconds < w.end for w in words)
+
+
+class TestDurationClampFitsEveryCandidateInsideTheWindowRealTranscript:
+    """AC2, on real data: window [30, 180] is the RU fixture's own generator-run
+    window; 4 of its 6 real candidates come back under the 30s floor (ADR 0003's own
+    cited "4 of 6 clips below the duration floor" for DeepSeek-no-critic on RU), so
+    every surviving Candidate needs the clamp, and at least one needs the retry (D3)."""
+
+    def test_every_persisted_candidate_is_inside_the_window_and_the_retry_fires(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        transcription,
+        clean_database,
+    ):
+        words = load_transcript("ru")
+        transcription.words = words
+        segmentation.responses = [SegmentationResult(candidates=load_candidates("ru"))]
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=10)
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) >= 1
+        for row in rows:
+            assert 30 <= row.end_seconds - row.start_seconds <= 180
+        assert any(
+            any(
+                m["guard"] == "duration_clamp" and m["boundary"] == "start" for m in row.guard_moves
+            )
+            for row in rows
+        )
+
+
+class TestOverlapDedupeCollapsesSeamDuplicatesRealTranscript:
+    """AC3/D4, the chunked (seam) scenario: a small forced chunk threshold makes the
+    RU transcript span >= 2 heavily-overlapping chunks (spec-mvp.md :229 -- overlap is
+    what a Candidate longer than the seam needs to be found whole in either chunk it
+    straddles); the fake generator proposes the same two real RU moments from every
+    chunk it's asked about, so the same absolute clip is genuinely re-proposed across
+    the seam -- exactly what the overlap guard, not a separate seam step, must
+    collapse (there is no separate seam-dedupe mechanism, D6/spec-mvp.md :229)."""
+
+    def test_the_same_real_moment_proposed_from_two_chunks_survives_once(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        ports,
+        config,
+        clean_database,
+    ):
+        words = load_transcript("ru")
+        ru_candidates = load_candidates("ru")
+        ports.transcription.words = words
+        # FakeSegmentation repeats its last response for every call beyond the list --
+        # every chunk sees, and proposes, the exact same two real quotes.
+        ports.segmentation.responses = [
+            SegmentationResult(candidates=[ru_candidates[0], ru_candidates[5]])
+        ]
+        # threshold ~1400s, overlap 1380s (step 20s): the RU transcript's own ~1412s
+        # span then splits into exactly 2 chunks, 20s apart -- well inside either
+        # real candidate's own (guard-clamped, >=30s) duration, so each real moment's
+        # two per-chunk copies genuinely overlap in absolute time.
+        cap = round(1400 * 8000 / 0.95)
+        custom_config = _with_transcription_server(
+            config, vendor_byte_cap_bytes=cap, chunk_overlap_seconds=1380
+        )
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=1412.1
+        )
+        confirmed = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm",
+            json={
+                "preset": "standard",
+                "lo_seconds": 30,
+                "hi_seconds": 180,
+                "candidate_count": 10,
+            },
+        )
+        assert confirmed.status_code == 201
+        analysis_id = UUID(confirmed.json()["analysis_id"])
+
+        _drain_with(clean_database, ports, custom_config)()
+
+        with clean_database.connection() as conn:
+            chunks = api_store.transcript_chunks(conn, analysis_id=analysis_id)
+        assert len(chunks) >= 2  # the transcript really did span >=2 chunks
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) == 2  # one survivor per real, non-overlapping moment
+        # No two persisted Candidates overlap (AC3), even though every chunk proposed
+        # the same two moments.
+        for a in rows:
+            for b in rows:
+                if a.id != b.id:
+                    assert not (a.start_seconds < b.end_seconds and b.start_seconds < a.end_seconds)
+
+
+class TestPauseSnapUsesOnlyWordGapsNoAudioPass:
+    """AC4/D5: pause snap is free from the gaps between ASR word timestamps -- no
+    `silencedetect` pass, no new dependency (ADR 0003). Structural: the domain
+    function's own signature takes only words/floats, and the segmentation phase adds
+    no `Media.extract_audio_chunk` call beyond what transcription already paid for."""
+
+    def test_snap_to_pause_takes_no_port_or_io_argument(self):
+        import inspect
+
+        params = set(inspect.signature(candidate_domain.snap_to_pause).parameters)
+
+        assert params == {
+            "start",
+            "end",
+            "words",
+            "min_gap_seconds",
+            "max_shift_seconds",
+            "pad_seconds",
+        }
+
+    def test_the_segmentation_phase_adds_no_new_audio_extraction_call(self, analyze, drain, media):
+        _source_video_id, _analysis_id = analyze()
+
+        drain()
+
+        # One extract_audio_chunk call for the single (unchunked) transcript chunk --
+        # the guard chain that runs afterward, pause snap included, adds none.
+        assert len(media.extracted) == 1
+
+
+class TestSceneSnapRunsOnlyOnTheConfiguredWindow:
+    """AC5: scene-change snap runs on +-`scene_snap_window_seconds` around each
+    surviving boundary only -- never a full-source scan."""
+
+    def test_the_media_port_is_called_with_exactly_the_configured_window_per_boundary(
+        self, analyze, drain, media, config, clean_database
+    ):
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        window = config.setting("segmentation", "scene_snap_window_seconds")
+        assert len(media.scene_cut_calls) == 2  # exactly one window per boundary
+        assert media.scene_cut_calls[0]["window"] == (
+            max(0.0, row.start_seconds - window),
+            row.start_seconds + window,
+        )
+        assert media.scene_cut_calls[1]["window"] == (
+            max(0.0, row.end_seconds - window),
+            row.end_seconds + window,
+        )
+
+
+class TestSceneSnapCpuMeasuredNotAssumed:
+    """AC5/AC6/D7: CPU cost is measured, not assumed -- every persisted Candidate
+    carries a scene_snap `guard_moves` entry for both boundaries, with a real
+    `cpu_s`, whether or not a cut was found; a cut that is found moves the boundary."""
+
+    def test_every_candidate_carries_a_scene_snap_cpu_entry_for_both_boundaries(
+        self, analyze, drain, clean_database
+    ):
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        scene_moves = [m for m in row.guard_moves if m["guard"] == "scene_snap"]
+        assert {m["boundary"] for m in scene_moves} == {"start", "end"}
+        assert all(isinstance(m.get("cpu_s"), int | float) for m in scene_moves)
+
+    def test_a_detected_cut_within_the_window_moves_the_boundary(
+        self, analyze, drain, clean_database, media
+    ):
+        # The default fixture's guarded end lands at 31.0s (window [29, 33]) -- script
+        # a cut at 30.2s in that window only.
+        media.scene_cut_windows = [
+            SceneCutWindow(cuts=[], cpu_seconds=0.05),
+            SceneCutWindow(cuts=[30.2], cpu_seconds=0.07),
+        ]
+
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        assert row.end_seconds == 30.2
+        [end_move] = [
+            m for m in row.guard_moves if m["guard"] == "scene_snap" and m["boundary"] == "end"
+        ]
+        assert end_move["delta_s"] == pytest.approx(-0.8)
+        assert not end_move.get("reverted")
+
+
+class TestSceneChangeRealAdapterMeasuredNotAssumed:
+    """D7: "measured, not assumed" -- the real PySceneDetect AdaptiveDetector, run
+    through `FfmpegMedia.scene_cuts`, against a tiny ffmpeg-generated synthetic video
+    with a hard colour change at a known time. Skipped when ffmpeg/scenedetect aren't
+    installed (both are here: ffmpeg at /opt/homebrew/bin, scenedetect via
+    pyproject.toml)."""
+
+    @pytest.mark.skipif(
+        not (FFMPEG_AVAILABLE and SCENEDETECT_AVAILABLE),
+        reason="ffmpeg and/or scenedetect not available",
+    )
+    def test_a_hard_cut_is_found_within_tolerance_and_cpu_is_measured(self, tmp_path):
+        video_path = tmp_path / "cut.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=4:r=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:d=4:r=10",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0",
+                str(video_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+        class _LocalPathBlobStore:
+            def signed_download_url(self, key: str, *, expires_in: int) -> str:
+                return key  # a plain filesystem path works the same as a signed URL
+
+        media = FfmpegMedia(blob_store=_LocalPathBlobStore())
+
+        [window] = media.scene_cuts(str(video_path), windows=[(2.0, 6.0)])
+
+        assert window.cuts  # the hard cut at t=4.0s was found
+        assert abs(window.cuts[0] - 4.0) < 0.5  # within tolerance
+        assert window.cpu_seconds > 0  # a real measurement, not a placeholder
+
+
+class TestGuardMovesProvenanceShape:
+    """AC6: every guard_moves entry names the guard, the boundary it moved, and the
+    delta -- the shape spec-mvp.md/ADR 0003/the ticket describe."""
+
+    def test_every_entry_has_guard_boundary_and_delta_s(self, analyze, drain, clean_database):
+        _source_video_id, analysis_id = analyze()
+
+        drain()
+
+        [row] = _candidates(clean_database, analysis_id)
+        assert row.guard_moves  # this fixture always needs word_snap + duration_clamp
+        for move in row.guard_moves:
+            assert move["guard"] in {
+                "word_snap",
+                "duration_clamp",
+                "pause_snap",
+                "scene_snap",
+                "critic",
+            }
+            assert move["boundary"] in {"start", "end"}
+            assert isinstance(move.get("delta_s"), int | float)
+
+
+class TestNoSpeakerOrDiarizationLogicAnywhere:
+    """AC7: exactly five guards ship -- word snap, duration clamp, overlap dedupe,
+    pause snap, scene-change snap. Speaker-turn snap does not ship (spec-mvp.md :225;
+    ADR 0003: no diarization, only Deepgram returns speaker labels)."""
+
+    def test_domain_candidate_defines_exactly_the_five_guard_functions(self):
+        # Positive enumeration, not a comment/docstring string search (this module's
+        # own comments and docstrings correctly *mention* "speaker-turn" to explain
+        # why it's absent -- a substring search would misfire on that prose). Asserts
+        # the module's actual public callables are exactly KAN-94's two
+        # (tier_for/apply_critic_extension) plus the five KAN-95 guards -- no 6th,
+        # stubbed or otherwise.
+        import inspect
+
+        module = candidate_domain
+        public_callables = {
+            name
+            for name, obj in vars(module).items()
+            if inspect.isfunction(obj)
+            and not name.startswith("_")
+            and obj.__module__ == module.__name__
+        }
+        kan94_functions = {"tier_for", "apply_critic_extension"}
+        guard_functions = {
+            "snap_to_word",
+            "enforce_word_safety",
+            "clamp_duration",
+            "dedupe_overlaps",
+            "snap_to_pause",
+            "snap_to_scene",
+        }
+        assert public_callables - kan94_functions == guard_functions
+        assert not any("speaker" in name.lower() for name in public_callables)
+
+    def test_only_the_five_guard_names_ever_appear_in_persisted_provenance(
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        transcription,
+        clean_database,
+    ):
+        words = load_transcript("ru")
+        transcription.words = words
+        segmentation.responses = [SegmentationResult(candidates=load_candidates("ru"))]
+        account_id = sign_in_as("creator@example.com")
+        grant_credits(account_id, 500)
+        source_video_id = _ready_source_video(
+            client, blob_store, media, drain, duration_seconds=600
+        )
+        confirmed = _confirm_with_count(client, source_video_id, candidate_count=10)
+        analysis_id = confirmed.json()["analysis_id"]
+
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        guard_names = {m["guard"] for row in rows for m in row.guard_moves}
+        assert guard_names <= {"word_snap", "duration_clamp", "pause_snap", "scene_snap"}
