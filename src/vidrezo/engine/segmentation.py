@@ -27,8 +27,6 @@ from vidrezo.ports.segmentation import (
 )
 from vidrezo.ports.transcription import Word
 
-QUOTE_MATCH_THRESHOLD = 0.70
-
 
 @dataclass(frozen=True)
 class Line:
@@ -83,12 +81,13 @@ def _norm(word: str) -> str:
 
 
 def _find_quote(
-    words: Sequence[Word], quote: str, lo: int, hi: int, *, from_end: bool
+    words: Sequence[Word], quote: str, lo: int, hi: int, *, from_end: bool, threshold: float
 ) -> tuple[float | None, float]:
     """Character-level fuzzy match over variable-length word spans (ported from the
     KAN-13 prototype's `find_quote`): robust to ASR tokenization that splits hyphenated
     words across two tokens. Returns (timestamp, ratio); timestamp is None below
-    `QUOTE_MATCH_THRESHOLD`, so the caller falls back to the line boundary."""
+    `threshold` (`server.segmentation.quote_match_threshold`), so the caller falls back
+    to the line boundary."""
     target = "".join(_norm(w) for w in quote.split())
     if not target:
         return None, 0.0
@@ -102,7 +101,7 @@ def _find_quote(
             ratio = difflib.SequenceMatcher(None, candidate, target).ratio()
             if ratio > best_ratio:
                 best_ratio, best_index, best_span = ratio, index, span
-    if best_ratio < QUOTE_MATCH_THRESHOLD or best_index is None:
+    if best_ratio < threshold or best_index is None:
         return None, best_ratio
     matched = words[best_index + best_span - 1] if from_end else words[best_index]
     return (matched.end if from_end else matched.start), best_ratio
@@ -120,14 +119,23 @@ def _match_window(lines: Sequence[Line], start_line_idx: int, end_line_idx: int)
 
 
 def _match_candidate(
-    raw: RawCandidate, *, lines: Sequence[Line], flat_words: Sequence[Word], chunk_index: int
+    raw: RawCandidate,
+    *,
+    lines: Sequence[Line],
+    flat_words: Sequence[Word],
+    chunk_index: int,
+    quote_match_threshold: float,
 ) -> MatchedCandidate:
     start_line_idx = max(0, min(raw.start_idx, len(lines) - 1))
     end_line_idx = max(start_line_idx, min(raw.end_idx, len(lines) - 1))
     lo, hi = _match_window(lines, start_line_idx, end_line_idx)
 
-    quoted_start, start_ratio = _find_quote(flat_words, raw.start_quote, lo, hi, from_end=False)
-    quoted_end, end_ratio = _find_quote(flat_words, raw.end_quote, lo, hi, from_end=True)
+    quoted_start, start_ratio = _find_quote(
+        flat_words, raw.start_quote, lo, hi, from_end=False, threshold=quote_match_threshold
+    )
+    quoted_end, end_ratio = _find_quote(
+        flat_words, raw.end_quote, lo, hi, from_end=True, threshold=quote_match_threshold
+    )
 
     start_seconds = quoted_start if quoted_start is not None else lines[start_line_idx].start
     end_seconds = quoted_end if quoted_end is not None else lines[end_line_idx].end
@@ -154,6 +162,35 @@ def _match_candidate(
     )
 
 
+def match_candidates(
+    raw_candidates: Sequence[RawCandidate],
+    *,
+    lines: Sequence[Line],
+    flat_words: Sequence[Word],
+    chunk_index: int,
+    quote_match_threshold: float,
+) -> list[MatchedCandidate]:
+    """Pure matching, no port call: fuzzy-matches every raw proposal's quotes back to
+    word timestamps. Split out from `segment_chunk` (D13 fix 1) so the handler's
+    per-chunk malformed-response retry can wrap only the port call, not this -- a future
+    bug in here must fail loudly like any other engine bug, not get silently reclassified
+    as "the vendor sent bad data". A raw proposal that resolves to a non-positive
+    duration (a malformed quote pair) is dropped here rather than crashing the whole
+    Analysis -- the same "still succeeds" ethos spec-mvp.md gives guard-dropped
+    Candidates, one step earlier."""
+    matched = [
+        _match_candidate(
+            raw,
+            lines=lines,
+            flat_words=flat_words,
+            chunk_index=chunk_index,
+            quote_match_threshold=quote_match_threshold,
+        )
+        for raw in raw_candidates
+    ]
+    return [candidate for candidate in matched if candidate.end_seconds > candidate.start_seconds]
+
+
 def segment_chunk(
     *,
     segmentation: Segmentation,
@@ -164,11 +201,12 @@ def segment_chunk(
     candidate_count: int,
     words_per_line: int,
     chunk_index: int,
+    quote_match_threshold: float,
 ) -> list[MatchedCandidate]:
-    """One Segmentation call for this chunk's transcript. A raw proposal that resolves to
-    a non-positive duration (a malformed quote pair) is dropped here rather than crashing
-    the whole Analysis -- the same "still succeeds" ethos spec-mvp.md gives guard-dropped
-    Candidates, one step earlier."""
+    """One Segmentation call for this chunk's transcript, then `match_candidates`.
+    Engine-level convenience (and test seam) that combines both steps; the handler
+    itself calls the port and `match_candidates` separately so it can classify a
+    malformed-response retry without also catching matching bugs (D13 fix 1)."""
     lines = build_lines(words, words_per_line=words_per_line)
     if not lines:
         return []
@@ -179,11 +217,13 @@ def segment_chunk(
         hi_seconds=hi_seconds,
         candidate_count=candidate_count,
     )
-    matched = [
-        _match_candidate(raw, lines=lines, flat_words=words, chunk_index=chunk_index)
-        for raw in result.candidates
-    ]
-    return [candidate for candidate in matched if candidate.end_seconds > candidate.start_seconds]
+    return match_candidates(
+        result.candidates,
+        lines=lines,
+        flat_words=words,
+        chunk_index=chunk_index,
+        quote_match_threshold=quote_match_threshold,
+    )
 
 
 def rank_globally(
@@ -202,6 +242,7 @@ def critique_candidate(
     candidate: MatchedCandidate,
     language: str,
     words_per_line: int,
+    quote_match_threshold: float,
 ) -> CriticVerdict:
     """D3: one call per Candidate. The critic sees the same line window the generator's
     own quote match used (its clip, plus one line of margin either side to have somewhere
@@ -227,6 +268,7 @@ def critique_candidate(
         lines=lines,
         flat_words=words,
         chunk_index=candidate.chunk_index,
+        quote_match_threshold=quote_match_threshold,
     )
     return apply_critic_extension(
         original_start=candidate.start_seconds,

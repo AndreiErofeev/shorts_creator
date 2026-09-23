@@ -23,6 +23,9 @@ CREATE TABLE candidate (
     analysis_id        uuid NOT NULL REFERENCES analysis (id) ON DELETE CASCADE,
     chunk_index        integer NOT NULL CHECK (chunk_index >= 0),
     rank               integer NOT NULL CHECK (rank > 0),
+    -- Chunk-local: each chunk's own build_lines() numbers its lines from 0, so these
+    -- are only meaningful together with chunk_index above -- do not compare
+    -- start_line_idx/end_line_idx across candidates from different chunks directly.
     start_line_idx     integer NOT NULL CHECK (start_line_idx >= 0),
     end_line_idx       integer NOT NULL CHECK (end_line_idx >= start_line_idx),
     title              text NOT NULL,

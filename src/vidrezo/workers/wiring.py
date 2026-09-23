@@ -46,7 +46,7 @@ def build_segmentation(config: Config) -> OpenRouterSegmentation:
     import httpx
 
     model = config.setting("segmentation", "active_model")
-    generator_tokens, critic_tokens = reasoning_tokens_for(
+    generator_tokens, critic_tokens, generator_max_tokens, critic_max_tokens = reasoning_tokens_for(
         table=config.setting("segmentation", "reasoning_tokens"), model=model
     )
     api_key_env = config.setting("segmentation", "api_key_env")
@@ -54,6 +54,11 @@ def build_segmentation(config: Config) -> OpenRouterSegmentation:
         model=model,
         generator_reasoning_tokens=generator_tokens,
         critic_reasoning_tokens=critic_tokens,
+        generator_max_tokens=generator_max_tokens,
+        critic_max_tokens=critic_max_tokens,
+        temperature=config.setting("segmentation", "temperature"),
+        title_max_len=config.setting("segmentation", "title_max_len"),
+        reason_max_len=config.setting("segmentation", "reason_max_len"),
         api_key_env=api_key_env,
         # .get: every worker builds every port; only the Analysis worker needs this key.
         api_key=os.environ.get(api_key_env, ""),

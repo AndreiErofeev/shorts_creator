@@ -80,6 +80,10 @@ max_resume_attempts = 3     # how many times the browser retries a dropped part 
 # duplicated here.
 candidate_count_options = [5, 10, 15, 20, 30, 50]
 default_candidate_count = 10
+# D13 fix 5 (review-repair 1): candidates-list.tsx stops polling and shows
+# copy.candidates_poll_failed after this many consecutive failed poll attempts,
+# instead of retrying silently forever.
+candidates_max_poll_attempts = 20
 
 [public.analysis.presets.short]
 lo_seconds = 15
@@ -122,6 +126,7 @@ confirm_failed = "We could not reach Vidrezo just then. Try again."
 candidates_shortfall_template = "Found {returned} of {requested} requested candidates."
 candidates_title = "Candidates"
 candidates_empty = "No candidates yet."
+candidates_poll_failed = "We could not check for candidates just now. Try reloading this page."
 
 [public.copy.analysis.preset_labels]
 short = "Short"
@@ -344,6 +349,16 @@ words_per_line = 12
 # unparseable content is re-asked this many times before that chunk gives up and
 # contributes zero Candidates -- the phase still succeeds (spec-mvp.md :233).
 malformed_retries = 1
+# D13 fix 4 (review-repair 1): a quote fuzzy-match ratio (engine/segmentation.py) below
+# this falls back to the line boundary instead of the quote.
+quote_match_threshold = 0.70
+# D13 fix 4: OpenRouter request temperature, both generator and critic calls.
+temperature = 0.2
+# D13 fix 4: truncate at the parse boundary -- ports/segmentation.py -- so an
+# adversarial or just verbose transcript cannot drive an unbounded title/reason into
+# storage and every future GET candidates response.
+title_max_len = 200
+reason_max_len = 500
 
 # AC2: tier is derived at read time from these, never the score itself.
 [server.segmentation.tier_thresholds]
@@ -352,10 +367,16 @@ strong_min = 60
 
 # ADR 0003: "reasoning tokens are pinned explicitly per model" -- a model absent here is
 # a config/startup error (workers/wiring.py's build_segmentation), never a silent,
-# vendor-default, unbounded call.
+# vendor-default, unbounded call. generator_max_tokens/critic_max_tokens (D13 fix 4) are
+# the top-level completion-token cap sitting alongside the reasoning cap -- reasoning
+# tokens count against the same completion budget on most providers, so an unpinned
+# max_tokens risks a response that spends its whole budget on reasoning and comes back
+# with empty content, billed anyway.
 [server.segmentation.reasoning_tokens."deepseek/deepseek-v4-flash"]
 generator = 8000
 critic = 2000
+generator_max_tokens = 12000
+critic_max_tokens = 4000
 
 [server.mail.magic_link]
 subject = "Your Vidrezo sign-in link"

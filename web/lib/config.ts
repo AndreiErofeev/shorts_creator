@@ -61,6 +61,10 @@ export type AnalysisCopy = {
   // client-side; kept here only so /config's completeness tests can pin it exists.
   candidates_shortfall_template: string;
   tier_labels: Record<string, string>;
+  // D13 fix 5 (review-repair 1): shown once polling gives up after
+  // analysis.candidates_max_poll_attempts consecutive failures, instead of the poll
+  // loop retrying silently forever with nothing rendered.
+  candidates_poll_failed: string;
 };
 
 export type SourceVideoLanguageCopy = {
@@ -102,6 +106,9 @@ export type AppConfig = {
     candidate_count_options: number[];
     default_candidate_count: number;
     presets: Record<string, AnalysisPreset>;
+    // D13 fix 5: candidates-list.tsx's poll cap (consecutive failures), not a total
+    // attempt count — a run of successes resets it.
+    candidates_max_poll_attempts: number;
   };
 };
 

@@ -16,6 +16,7 @@ from vidrezo.jobs.handlers import JobContext, _segment_analysis
 from vidrezo.jobs.runner import JobRunner
 from vidrezo.ports.segmentation import (
     CritiqueResult,
+    MalformedSegmentationResponse,
     MissingReasoningTokens,
     OpenRouterSegmentation,
     RawCandidate,
@@ -27,6 +28,10 @@ from vidrezo.ports.transcription import Word
 from vidrezo.workers.wiring import build_segmentation
 
 FIFTY_FIVE_MINUTES = 55 * 60
+# D13 fix 4: the engine module no longer hardcodes this -- it's
+# server.segmentation.quote_match_threshold now -- but every engine-level test below
+# passes the same value explicitly, so this stands in for it in assertions.
+QUOTE_MATCH_THRESHOLD = 0.70
 
 # Re-exposed under its own name: a plain `from tests.test_transcription import analyze`
 # collides with every test below that also takes `analyze` as a parameter (ruff F811).
@@ -348,6 +353,7 @@ class TestCriticOffByDefaultAndExtendOnly:
             candidate=original,
             language="en",
             words_per_line=2,
+            quote_match_threshold=0.70,
         )
 
         assert verdict.end_rejected is True
@@ -390,6 +396,11 @@ class TestReasoningTokensPinnedPerModel:
             model="deepseek/deepseek-v4-flash",
             generator_reasoning_tokens=8000,
             critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
             api_key_env="VIDREZO_OPENROUTER_API_KEY",
             api_key="k",
             client=_recording_client("https://openrouter.ai", body, seen),
@@ -428,6 +439,11 @@ class TestReasoningTokensPinnedPerModel:
             model="deepseek/deepseek-v4-flash",
             generator_reasoning_tokens=8000,
             critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
             api_key_env="VIDREZO_OPENROUTER_API_KEY",
             api_key="k",
             client=_recording_client("https://openrouter.ai", body, seen),
@@ -450,6 +466,11 @@ class TestReasoningTokensPinnedPerModel:
             model="deepseek/deepseek-v4-flash",
             generator_reasoning_tokens=8000,
             critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
             api_key_env="VIDREZO_OPENROUTER_API_KEY",
             api_key="",
             client=_recording_client("https://openrouter.ai", {}, seen),
@@ -643,6 +664,7 @@ class TestQuoteMatchFallsBackToTheLineBoundary:
             candidate_count=5,
             words_per_line=12,
             chunk_index=0,
+            quote_match_threshold=0.70,
         )
 
         assert matched.snap == "line/quote"
@@ -680,6 +702,7 @@ class TestDegenerateCandidatesAreDroppedNotCrashed:
             candidate_count=5,
             words_per_line=12,
             chunk_index=0,
+            quote_match_threshold=0.70,
         )
 
         assert matched == []  # dropped, not persisted, and nothing raised
@@ -798,12 +821,17 @@ class TestMalformedGeneratorResponseRaisesRatherThanSilentlyProducingNothing:
             model="deepseek/deepseek-v4-flash",
             generator_reasoning_tokens=8000,
             critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
             api_key_env="VIDREZO_OPENROUTER_API_KEY",
             api_key="k",
             client=_content_client("https://openrouter.ai", "not json at all"),
         )
 
-        with pytest.raises(json.JSONDecodeError):
+        with pytest.raises(MalformedSegmentationResponse):
             adapter.segment(
                 lines=[TranscriptLine(0, 0.0, 1.0, "a")],
                 language="ru",
@@ -818,12 +846,17 @@ class TestMalformedGeneratorResponseRaisesRatherThanSilentlyProducingNothing:
             model="deepseek/deepseek-v4-flash",
             generator_reasoning_tokens=8000,
             critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
             api_key_env="VIDREZO_OPENROUTER_API_KEY",
             api_key="k",
             client=_content_client("https://openrouter.ai", content),
         )
 
-        with pytest.raises(KeyError):
+        with pytest.raises(MalformedSegmentationResponse):
             adapter.segment(
                 lines=[TranscriptLine(0, 0.0, 1.0, "a")],
                 language="ru",
@@ -831,6 +864,175 @@ class TestMalformedGeneratorResponseRaisesRatherThanSilentlyProducingNothing:
                 hi_seconds=60,
                 candidate_count=1,
             )
+
+
+class TestEmptyChoicesIsClassifiedAsMalformed:
+    """D13 fix 1 (review-repair 1): OpenRouter can return HTTP 200 with an empty or
+    missing `choices` list (a real, documented behaviour on a content-moderation or
+    provider-routing failure) -- this must classify as MalformedSegmentationResponse,
+    the same as any other content-shape failure, not leak an unclassified IndexError
+    that would fail the whole Job attempt and discard every other chunk's Candidates
+    (spec-mvp.md :233)."""
+
+    def test_an_empty_choices_list_raises_malformed_not_index_error(self):
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"choices": []})
+
+        adapter = OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=httpx.Client(
+                base_url="https://openrouter.ai", transport=httpx.MockTransport(handler)
+            ),
+        )
+
+        with pytest.raises(MalformedSegmentationResponse):
+            adapter.segment(
+                lines=[TranscriptLine(0, 0.0, 1.0, "a")],
+                language="ru",
+                lo_seconds=15,
+                hi_seconds=60,
+                candidate_count=1,
+            )
+
+    def test_a_missing_choices_key_also_raises_malformed(self):
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={})
+
+        adapter = OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=httpx.Client(
+                base_url="https://openrouter.ai", transport=httpx.MockTransport(handler)
+            ),
+        )
+
+        with pytest.raises(MalformedSegmentationResponse):
+            adapter.critique(
+                lines=[TranscriptLine(0, 0.0, 1.0, "a")], start_idx=0, end_idx=0, language="ru"
+            )
+
+
+class TestScoreIsClampedAtTheParseBoundary:
+    """D13 fix 2 (review-repair 1): a score outside 0-100 from the model (LLMs
+    routinely drift outside an asked numeric range) is clamped at the same parse
+    boundary that already validates types, so the DB's `candidate_score_check`
+    constraint can never fail the whole insert loop over one bad candidate
+    (spec-mvp.md :233 -- the phase still succeeds)."""
+
+    def _adapter(self, score: int) -> OpenRouterSegmentation:
+        content = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "start_idx": 0,
+                        "end_idx": 0,
+                        "title": "t",
+                        "start_quote": "a b",
+                        "end_quote": "c d",
+                        "reason": "r",
+                        "score": score,
+                    }
+                ]
+            }
+        )
+        return OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=_content_client("https://openrouter.ai", content),
+        )
+
+    def test_a_score_above_100_is_clamped_to_100(self):
+        result = self._adapter(150).segment(
+            lines=[TranscriptLine(0, 0.0, 1.0, "a b c d")],
+            language="en",
+            lo_seconds=15,
+            hi_seconds=60,
+            candidate_count=1,
+        )
+        assert result.candidates[0].score == 100
+
+    def test_a_negative_score_is_clamped_to_0(self):
+        result = self._adapter(-5).segment(
+            lines=[TranscriptLine(0, 0.0, 1.0, "a b c d")],
+            language="en",
+            lo_seconds=15,
+            hi_seconds=60,
+            candidate_count=1,
+        )
+        assert result.candidates[0].score == 0
+
+
+class TestTitleAndReasonAreTruncatedAtTheParseBoundary:
+    """D13 fix 4 (review-repair 1): title/reason are truncated at the parse boundary to
+    server.segmentation.title_max_len/reason_max_len -- an adversarial or just verbose
+    transcript (the transcript flows straight into the prompt) cannot drive an
+    unbounded string into storage and every future GET candidates response."""
+
+    def test_an_overlong_title_and_reason_are_truncated(self):
+        content = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "start_idx": 0,
+                        "end_idx": 0,
+                        "title": "t" * 300,
+                        "start_quote": "a b",
+                        "end_quote": "c d",
+                        "reason": "r" * 700,
+                        "score": 50,
+                    }
+                ]
+            }
+        )
+        adapter = OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=_content_client("https://openrouter.ai", content),
+        )
+
+        result = adapter.segment(
+            lines=[TranscriptLine(0, 0.0, 1.0, "a b c d")],
+            language="en",
+            lo_seconds=15,
+            hi_seconds=60,
+            candidate_count=1,
+        )
+
+        assert len(result.candidates[0].title) == 200
+        assert len(result.candidates[0].reason) == 500
 
 
 class TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure:
@@ -1041,11 +1243,12 @@ class TestRussianHyphenSplitQuoteMatching:
             candidate_count=5,
             words_per_line=12,
             chunk_index=0,
+            quote_match_threshold=0.70,
         )
 
         assert matched.snap == "quote/quote"  # matched the quote, not a line fallback
-        assert matched.match_start_ratio >= segmentation_engine.QUOTE_MATCH_THRESHOLD
-        assert matched.match_end_ratio >= segmentation_engine.QUOTE_MATCH_THRESHOLD
+        assert matched.match_start_ratio >= QUOTE_MATCH_THRESHOLD
+        assert matched.match_end_ratio >= QUOTE_MATCH_THRESHOLD
         assert matched.start_seconds == 0.0  # "в" -- the true first word of the quote
         assert matched.end_seconds == 2.0  # "живут" -- the true last word of the quote
 

@@ -39,6 +39,7 @@ export function AnalyzeScreen({ sourceVideoId, config }: { sourceVideoId: string
           analysisId={analysisId}
           copy={config.copy.analysis}
           pollIntervalMs={config.source_video.poll_interval_ms}
+          maxPollAttempts={config.analysis.candidates_max_poll_attempts}
         />
       )}
     </>

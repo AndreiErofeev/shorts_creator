@@ -14,6 +14,7 @@ from vidrezo.ports.media import AudioChunk, ProbeResult
 from vidrezo.ports.queue import QueueMessage
 from vidrezo.ports.segmentation import (
     CritiqueResult,
+    MalformedSegmentationResponse,
     RawCandidate,
     SegmentationResult,
     TranscriptLine,
@@ -300,9 +301,10 @@ class FakeSegmentation:
     `critique_responses` does the same for `critique()` -- left empty, `critique()`
     echoes back the boundary it was given (no extension proposed). `fail_on_calls`
     (1-based, counted across `segment()` calls only) raises a transport-style error
-    instead of returning; `malformed_on_calls` is the same idea but raises a `KeyError`
-    (D11: what `OpenRouterSegmentation` itself raises on a response missing a schema
-    key), so a test can drive the malformed-retry path instead of the raise-and-fail
+    instead of returning; `malformed_on_calls` is the same idea but raises
+    `MalformedSegmentationResponse` (D13: what `OpenRouterSegmentation` itself raises,
+    at the adapter boundary, on a response that doesn't parse to the schema), so a test
+    can drive the malformed-retry path instead of the raise-and-fail
     one. `critique_fail_on_calls` is `fail_on_calls`'s counterpart for `critique()`
     calls. `calls`/`critique_calls` record every invocation's arguments for assertion."""
 
@@ -337,7 +339,7 @@ class FakeSegmentation:
         if len(self.calls) in self.fail_on_calls:
             raise RuntimeError("segmentation vendor returned 503")
         if len(self.calls) in self.malformed_on_calls:
-            raise KeyError("title")
+            raise MalformedSegmentationResponse("missing key: 'title'")
         index = min(len(self.calls) - 1, len(self.responses) - 1)
         return self.responses[index]
 

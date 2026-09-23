@@ -32,21 +32,30 @@ export function CandidatesList({
   analysisId,
   copy,
   pollIntervalMs,
+  maxPollAttempts,
 }: {
   sourceVideoId: string;
   analysisId: string;
   copy: AnalysisCopy;
   pollIntervalMs: number;
+  maxPollAttempts: number;
 }) {
   const [data, setData] = useState<CandidatesResponse | null>(null);
   const [settled, setSettled] = useState(false);
+  const [pollFailed, setPollFailed] = useState(false);
 
   useEffect(() => {
     if (settled) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
+    // D13 fix 5: a run of consecutive failures across either fetch (network error, or
+    // a non-OK response) -- a single success on the candidates fetch resets it. Once
+    // it reaches maxPollAttempts, the loop stops and shows copy.candidates_poll_failed
+    // instead of retrying silently forever with nothing rendered.
+    let consecutiveFailures = 0;
 
     async function poll() {
+      let failed = false;
       try {
         const response = await fetch(
           `/api/source-videos/${sourceVideoId}/analysis/${analysisId}/candidates`
@@ -55,24 +64,40 @@ export function CandidatesList({
           const body = (await response.json()) as CandidatesResponse;
           if (cancelled) return;
           setData(body);
+          consecutiveFailures = 0;
           if (body.candidates.length > 0) {
             setSettled(true);
             return;
           }
+        } else {
+          failed = true;
         }
-        const sourceVideoResponse = await fetch(`/api/source-videos/${sourceVideoId}`);
-        if (sourceVideoResponse.ok) {
-          const read = (await sourceVideoResponse.json()) as { stage: string };
-          if (cancelled) return;
-          if (read.stage === "ready") {
-            setSettled(true);
-            return;
+        if (!failed) {
+          const sourceVideoResponse = await fetch(`/api/source-videos/${sourceVideoId}`);
+          if (sourceVideoResponse.ok) {
+            const read = (await sourceVideoResponse.json()) as { stage: string };
+            if (cancelled) return;
+            if (read.stage === "ready") {
+              setSettled(true);
+              return;
+            }
+          } else {
+            failed = true;
           }
         }
       } catch {
-        // A dropped poll is retried on the next tick.
+        failed = true;
       }
-      if (!cancelled) timer = setTimeout(poll, pollIntervalMs);
+      if (cancelled) return;
+      if (failed) {
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= maxPollAttempts) {
+          setPollFailed(true);
+          setSettled(true);
+          return;
+        }
+      }
+      timer = setTimeout(poll, pollIntervalMs);
     }
 
     poll();
@@ -80,7 +105,16 @@ export function CandidatesList({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [sourceVideoId, analysisId, settled, pollIntervalMs]);
+  }, [sourceVideoId, analysisId, settled, pollIntervalMs, maxPollAttempts]);
+
+  if (pollFailed) {
+    return (
+      <div className="mt-8 flex flex-col gap-3">
+        <h2 className="text-lg font-semibold">{copy.candidates_title}</h2>
+        <p className="text-sm text-red-600">{copy.candidates_poll_failed}</p>
+      </div>
+    );
+  }
 
   if (data === null) return null;
 

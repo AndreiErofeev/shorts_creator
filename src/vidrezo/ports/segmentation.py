@@ -80,21 +80,36 @@ class MissingReasoningTokens(RuntimeError):
         super().__init__(f"no pinned reasoning-token budget configured for model {model!r}")
 
 
-# D11 (repair cycle 2, KAN-94): what `OpenRouterSegmentation.segment()`/`critique()`
-# raise when a vendor response parses as JSON-with-the-wrong-shape or not-JSON-at-all
-# -- a malformed *content* problem, distinct from a transport/vendor failure (a
-# non-2xx status, a connection error). The engine/handler layer classifies on this
-# tuple to decide "re-ask the chunk" (malformed) vs. "raise and fail the Job attempt"
-# (everything else) -- see jobs/handlers.py `_segment_analysis`.
-MALFORMED_RESPONSE_ERRORS = (json.JSONDecodeError, KeyError, TypeError, ValueError)
+class MalformedSegmentationResponse(Exception):
+    """D13 (review-repair 1): raised by `OpenRouterSegmentation.segment()`/`critique()`,
+    and only by them, when the vendor's response doesn't parse into the expected content
+    shape -- not valid JSON, a candidate missing/wrong-typed schema keys, or an HTTP 200
+    with no usable `choices` (OpenRouter can return a 2xx with an empty/missing
+    `choices` list on a content-moderation or provider-routing failure -- an `IndexError`
+    that the old broad stdlib-exception tuple this replaces did not cover). Converted at
+    this adapter boundary, not caught anywhere near engine/matching code, so the
+    handler's per-chunk re-ask (`jobs/handlers.py::_segment_analysis`) classifies by
+    exception identity, not by reused stdlib exception types anything could raise.
+    Distinct from a transport/HTTP-status error (a non-2xx response, a connection
+    error), which still propagates unclassified and fails the whole Job attempt."""
 
 
-def reasoning_tokens_for(*, table: dict[str, dict[str, int]], model: str) -> tuple[int, int]:
-    """(generator_tokens, critic_tokens) for `model`, or `MissingReasoningTokens`."""
+def reasoning_tokens_for(
+    *, table: dict[str, dict[str, int]], model: str
+) -> tuple[int, int, int, int]:
+    """(generator_reasoning_tokens, critic_reasoning_tokens, generator_max_tokens,
+    critic_max_tokens) for `model`, or `MissingReasoningTokens`. The output-token caps
+    sit in the same per-model table entry as the reasoning caps (D13 fix 4: "a top-level
+    max_tokens output cap per model alongside the reasoning cap")."""
     if model not in table:
         raise MissingReasoningTokens(model)
     entry = table[model]
-    return int(entry["generator"]), int(entry["critic"])
+    return (
+        int(entry["generator"]),
+        int(entry["critic"]),
+        int(entry["generator_max_tokens"]),
+        int(entry["critic_max_tokens"]),
+    )
 
 
 SCHEMA = {
@@ -179,36 +194,69 @@ def _render_lines(lines: list[TranscriptLine]) -> str:
     )
 
 
-def _parse_segmentation_content(content: str) -> SegmentationResult:
-    parsed = json.loads(content)
-    return SegmentationResult(
-        candidates=[
-            RawCandidate(
-                start_idx=int(item["start_idx"]),
-                end_idx=int(item["end_idx"]),
-                title=str(item["title"]),
-                start_quote=str(item["start_quote"]),
-                end_quote=str(item["end_quote"]),
-                reason=str(item["reason"]),
-                score=int(item["score"]),
-            )
-            # AC8: `needs_context` is never read off `item` here -- dropped at this parse
-            # boundary, so it cannot reach a RawCandidate, storage, or a response.
-            for item in parsed["candidates"]
-        ]
-    )
+# D13 fix 1: what a shape failure anywhere in these two parse functions gets converted
+# to at this boundary, so nothing downstream ever sees a raw stdlib exception type that
+# unrelated engine code could also happen to raise.
+_CONTENT_SHAPE_ERRORS = (json.JSONDecodeError, KeyError, TypeError, ValueError)
+
+
+def _parse_segmentation_content(
+    content: str, *, title_max_len: int, reason_max_len: int
+) -> SegmentationResult:
+    try:
+        parsed = json.loads(content)
+        return SegmentationResult(
+            candidates=[
+                RawCandidate(
+                    start_idx=int(item["start_idx"]),
+                    end_idx=int(item["end_idx"]),
+                    title=str(item["title"])[:title_max_len],
+                    start_quote=str(item["start_quote"]),
+                    end_quote=str(item["end_quote"]),
+                    reason=str(item["reason"])[:reason_max_len],
+                    # D13 fix 2: clamp at the parse boundary so a model that drifts
+                    # outside 0-100 can never trip the DB's `candidate_score_check` and
+                    # abort the whole insert (spec-mvp.md :233 -- a Candidate this shape
+                    # problem touches still succeeds, it just isn't scored honestly).
+                    score=max(0, min(100, int(item["score"]))),
+                )
+                # AC8: `needs_context` is never read off `item` here -- dropped at this
+                # parse boundary, so it cannot reach a RawCandidate, storage, or a
+                # response.
+                for item in parsed["candidates"]
+            ]
+        )
+    except _CONTENT_SHAPE_ERRORS as error:
+        raise MalformedSegmentationResponse(str(error)) from error
 
 
 def _parse_critique_content(
     content: str, *, fallback_start: int, fallback_end: int
 ) -> CritiqueResult:
-    parsed = json.loads(content)
-    return CritiqueResult(
-        start_idx=int(parsed.get("start_idx", fallback_start)),
-        end_idx=int(parsed.get("end_idx", fallback_end)),
-        start_quote=str(parsed.get("start_quote", "")),
-        end_quote=str(parsed.get("end_quote", "")),
-    )
+    try:
+        parsed = json.loads(content)
+        return CritiqueResult(
+            start_idx=int(parsed.get("start_idx", fallback_start)),
+            end_idx=int(parsed.get("end_idx", fallback_end)),
+            start_quote=str(parsed.get("start_quote", "")),
+            end_quote=str(parsed.get("end_quote", "")),
+        )
+    except _CONTENT_SHAPE_ERRORS as error:
+        raise MalformedSegmentationResponse(str(error)) from error
+
+
+def _extract_content(body: dict) -> str:
+    """The one place `choices[0].message.content` is dug out of a raw OpenRouter
+    response body -- an HTTP 200 with an empty/missing `choices` list (a real,
+    documented OpenRouter behaviour on content-moderation or provider-routing failures,
+    not hypothetical) raises `IndexError`/`KeyError` here, which the old
+    `MALFORMED_RESPONSE_ERRORS` stdlib tuple this replaces did not cover -- it is
+    converted to `MalformedSegmentationResponse` at this same boundary as every other
+    content-shape failure."""
+    try:
+        return body["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as error:
+        raise MalformedSegmentationResponse(f"no usable choice in response: {error}") from error
 
 
 @dataclass(frozen=True)
@@ -223,6 +271,14 @@ class OpenRouterSegmentation:
     model: str
     generator_reasoning_tokens: int
     critic_reasoning_tokens: int
+    # D13 fix 4: the top-level completion-token cap, alongside the reasoning cap, so a
+    # response that spends its whole budget on reasoning comes back `finish_reason:
+    # "length"` with a bounded bill instead of an unbounded one.
+    generator_max_tokens: int
+    critic_max_tokens: int
+    temperature: float
+    title_max_len: int
+    reason_max_len: int
     api_key_env: str
     api_key: str
     client: httpx.Client
@@ -244,8 +300,14 @@ class OpenRouterSegmentation:
             schema=json.dumps(SCHEMA, ensure_ascii=False, indent=1),
             transcript=_render_lines(lines),
         )
-        content = self._call(prompt, reasoning_tokens=self.generator_reasoning_tokens)
-        return _parse_segmentation_content(content)
+        content = self._call(
+            prompt,
+            reasoning_tokens=self.generator_reasoning_tokens,
+            max_tokens=self.generator_max_tokens,
+        )
+        return _parse_segmentation_content(
+            content, title_max_len=self.title_max_len, reason_max_len=self.reason_max_len
+        )
 
     def critique(
         self, *, lines: list[TranscriptLine], start_idx: int, end_idx: int, language: str
@@ -256,17 +318,20 @@ class OpenRouterSegmentation:
             end_idx=end_idx,
             transcript=_render_lines(lines),
         )
-        content = self._call(prompt, reasoning_tokens=self.critic_reasoning_tokens)
+        content = self._call(
+            prompt, reasoning_tokens=self.critic_reasoning_tokens, max_tokens=self.critic_max_tokens
+        )
         return _parse_critique_content(content, fallback_start=start_idx, fallback_end=end_idx)
 
-    def _call(self, prompt: str, *, reasoning_tokens: int) -> str:
+    def _call(self, prompt: str, *, reasoning_tokens: int, max_tokens: int) -> str:
         if not self.api_key:
             raise RuntimeError(f"{self.api_key_env} is not set")
         response = self.client.post(
             "/api/v1/chat/completions",
             json={
                 "model": self.model,
-                "temperature": 0.2,
+                "temperature": self.temperature,
+                "max_tokens": max_tokens,
                 "response_format": {"type": "json_object"},
                 # ADR 0003: reasoning tokens pinned explicitly per model, never left to
                 # the vendor's own default.
@@ -276,5 +341,4 @@ class OpenRouterSegmentation:
             headers={"Authorization": f"Bearer {self.api_key}"},
         )
         response.raise_for_status()
-        body = response.json()
-        return body["choices"][0]["message"]["content"]
+        return _extract_content(response.json())
