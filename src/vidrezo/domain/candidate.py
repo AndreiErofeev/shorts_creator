@@ -123,25 +123,55 @@ def _word_containing(t: float, words: Sequence[Word]) -> Word | None:
     return None
 
 
+def _safe_start(t: float, words: Sequence[Word]) -> float:
+    word = _word_containing(t, words)
+    return word.start if word is not None else t
+
+
+def _safe_end(t: float, words: Sequence[Word]) -> float:
+    word = _word_containing(t, words)
+    return word.end if word is not None else t
+
+
 def snap_to_word(
     start: float, end: float, words: Sequence[Word], *, pad_seconds: float
 ) -> tuple[float, float, list[GuardMove]]:
-    """D6 guard 1: pad each boundary outward by `pad_seconds` (breathing room before/
-    after the clip's own words), then re-snap -- if the pad itself pushed the boundary
-    into a neighbouring word, extend further to that word's own edge rather than
-    clipping into it. AC1: nothing crosses a word boundary, on the padded value or the
-    unpadded one."""
+    """D6 guard 1 (once, on the raw match): pad each boundary outward by `pad_seconds`
+    (breathing room before/after the clip's own words), then re-snap -- if the pad
+    itself pushed the boundary into a neighbouring word, extend further to that word's
+    own edge rather than clipping into it. AC1: nothing crosses a word boundary, on the
+    padded value or the unpadded one. See `enforce_word_safety` for the no-pad
+    variant every later guard re-checks with -- padding must never accumulate across
+    guards that merely re-verify a boundary they didn't move."""
     moves: list[GuardMove] = []
 
-    padded_start = max(0.0, start - pad_seconds)
-    word = _word_containing(padded_start, words)
-    new_start = word.start if word is not None else padded_start
+    new_start = _safe_start(max(0.0, start - pad_seconds), words)
     if new_start != start:
         moves.append(GuardMove("word_snap", "start", start, new_start))
 
-    padded_end = end + pad_seconds
-    word = _word_containing(padded_end, words)
-    new_end = word.end if word is not None else padded_end
+    new_end = _safe_end(end + pad_seconds, words)
+    if new_end != end:
+        moves.append(GuardMove("word_snap", "end", end, new_end))
+
+    return new_start, new_end, moves
+
+
+def enforce_word_safety(
+    start: float, end: float, words: Sequence[Word]
+) -> tuple[float, float, list[GuardMove]]:
+    """D6, every guard after word snap: a later nudge (duration clamp/critic/pause/
+    scene) that happens to land back inside a word is pushed out to that word's own
+    edge -- same direction convention as `snap_to_word` (start -> word.start, end ->
+    word.end) -- but with no padding added, since the boundary already carries its
+    pad from guard 1 and re-padding on every later guard would grow it without bound.
+    A boundary that isn't inside a word passes through unchanged."""
+    moves: list[GuardMove] = []
+
+    new_start = _safe_start(start, words)
+    if new_start != start:
+        moves.append(GuardMove("word_snap", "start", start, new_start))
+
+    new_end = _safe_end(end, words)
     if new_end != end:
         moves.append(GuardMove("word_snap", "end", end, new_end))
 

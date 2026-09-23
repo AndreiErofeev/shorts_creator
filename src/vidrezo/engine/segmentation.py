@@ -399,21 +399,22 @@ def apply_boundary_nudge(
     words: Sequence[Word],
     lo_seconds: float,
     hi_seconds: float,
-    pad_seconds: float,
     finalized: Sequence[tuple[float, float]],
     always_record: bool = False,
     extra: dict[str, Any] | None = None,
 ) -> GuardedCandidate:
-    """D6, second half: a post-truncation nudge (critic/pause/scene) is re-word-snapped
-    (AC1 must hold for every persisted Candidate, not just after guard 1), then checked
-    against the duration window and against every already-finalized (higher-score, this
+    """D6, second half: a post-truncation nudge (critic/pause/scene) is re-checked for
+    word safety (`enforce_word_safety` -- AC1 must hold for every persisted Candidate,
+    not just after guard 1; no padding added here, or it would accumulate across every
+    later guard that re-checks a boundary it didn't itself move), then checked against
+    the duration window and against every already-finalized (higher-score, this
     Analysis) Candidate's span -- break either invariant and the whole nudge is
     reverted, recorded as reverted in `guard_moves` (D6), not silently dropped from the
     record. `always_record`/`extra` exist for scene-snap only: CPU cost is measured
     whether or not the boundary actually moved (KAN-95 brief S3), so that guard writes a
     provenance entry every time, carrying `cpu_s`."""
-    resnap_start, resnap_end, resnap_moves = candidate_domain.snap_to_word(
-        proposed_start, proposed_end, words, pad_seconds=pad_seconds
+    resnap_start, resnap_end, resnap_moves = candidate_domain.enforce_word_safety(
+        proposed_start, proposed_end, words
     )
     duration_ok = lo_seconds <= (resnap_end - resnap_start) <= hi_seconds
     overlap_ok = not any(
@@ -441,3 +442,22 @@ def apply_boundary_nudge(
         end_seconds=resnap_end if accept else guarded.end_seconds,
         guard_moves=new_moves,
     )
+
+
+def summarize_guard_moves(guard_moves: Sequence[dict[str, Any]]) -> str:
+    """Persisted `snap` column, KAN-95: a compact "<start>/<end>" summary of which
+    guards actually moved each boundary (a reverted attempt is suffixed `~`) --
+    replaces the pre-guard-chain "quote/quote" match-provenance string that column
+    held in KAN-94 (match_start_ratio/match_end_ratio, not this column, are where that
+    provenance still lives). A guard that ran but recorded a zero-delta measurement
+    entry (scene-snap, always recorded for its CPU cost) is not "moved", so it is
+    left out here."""
+    by_boundary: dict[str, list[str]] = {"start": [], "end": []}
+    for move in guard_moves:
+        if move.get("delta_s", 0) == 0:
+            continue
+        tag = move["guard"] + ("~" if move.get("reverted") else "")
+        bucket = by_boundary[move["boundary"]]
+        if tag not in bucket:
+            bucket.append(tag)
+    return f"{'+'.join(by_boundary['start']) or 'none'}/{'+'.join(by_boundary['end']) or 'none'}"

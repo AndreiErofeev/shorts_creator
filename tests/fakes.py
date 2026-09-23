@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import io
 import itertools
+import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, BinaryIO
 
 from vidrezo.ports.blob_store import NoSuchUpload
 from vidrezo.ports.mailer import Mail
-from vidrezo.ports.media import AudioChunk, ProbeResult
+from vidrezo.ports.media import AudioChunk, ProbeResult, SceneCutWindow
 from vidrezo.ports.queue import QueueMessage
 from vidrezo.ports.segmentation import (
     CritiqueResult,
@@ -158,6 +160,14 @@ class FakeBlobStore:
 class FakeMedia:
     probed_duration_seconds: float = 60.0
     extracted: list[dict[str, Any]] = field(default_factory=list)
+    # KAN-95: scriptable scene-cut results, keyed by call index across every
+    # `scene_cuts()` call this fake receives (0-based; the last entry repeats for calls
+    # beyond the list) -- same shape as FakeSegmentation's `responses`. Defaults to no
+    # cuts found anywhere, so scene-snap is a silent no-op unless a test scripts it.
+    scene_cut_windows: list[SceneCutWindow] = field(
+        default_factory=lambda: [SceneCutWindow(cuts=[], cpu_seconds=0.0)]
+    )
+    scene_cut_calls: list[dict[str, Any]] = field(default_factory=list)
 
     def probe(self, key: str) -> ProbeResult:
         return ProbeResult(duration_seconds=self.probed_duration_seconds)
@@ -184,6 +194,14 @@ class FakeMedia:
         # The chunk's own start travels in the bytes so FakeTranscription can tell chunks
         # apart without a side channel.
         return AudioChunk(data=f"{start_seconds}".encode(), duration_seconds=duration_seconds)
+
+    def scene_cuts(self, key: str, *, windows: list[tuple[float, float]]) -> list[SceneCutWindow]:
+        results = []
+        for window in windows:
+            self.scene_cut_calls.append({"key": key, "window": window})
+            index = min(len(self.scene_cut_calls) - 1, len(self.scene_cut_windows) - 1)
+            results.append(self.scene_cut_windows[index])
+        return results
 
 
 # --- Import (KAN-91) -------------------------------------------------------------------
@@ -233,11 +251,26 @@ class FakeSourceFetch:
 
 
 def _fixture_words() -> list[Word]:
+    """KAN-94's original four words (0.0-1.4s) are still exactly what the default
+    fixture candidate's quotes match -- KAN-95 appends trailing filler words so the
+    duration-clamp guard (D3) has real word data to extend into, the same way a real
+    transcript chunk always does. Nothing about which words the quote match itself
+    finds changes."""
     return [
         Word(text="Привет", start=0.0, end=0.42),
         Word(text="и", start=0.42, end=0.5),
         Word(text="добро", start=0.5, end=0.81),
         Word(text="пожаловать", start=0.81, end=1.4),
+        Word(text="сегодня", start=5.0, end=5.5),
+        Word(text="мы", start=5.5, end=5.7),
+        Word(text="поговорим", start=5.7, end=6.3),
+        Word(text="о", start=10.0, end=10.1),
+        Word(text="важном", start=10.1, end=10.6),
+        Word(text="деле", start=15.0, end=15.4),
+        Word(text="и", start=20.0, end=20.1),
+        Word(text="закончим", start=20.1, end=20.7),
+        Word(text="здесь", start=30.5, end=31.0),
+        Word(text="ладно", start=31.0, end=31.4),
     ]
 
 
@@ -357,3 +390,41 @@ class FakeSegmentation:
             )
         index = min(len(self.critique_calls) - 1, len(self.critique_responses) - 1)
         return self.critique_responses[index]
+
+
+# --- Guard-chain fixtures (KAN-95) ------------------------------------------------------
+
+_ENGINE_FIXTURES_DIR = Path(__file__).parent / "fixtures" / "engine"
+
+
+def load_transcript(name: str) -> list[Word]:
+    """Real RU/EN word-timestamped transcripts from the KAN-13 prototype run
+    (prototypes/engine-candidates/out/), copied verbatim into tests/fixtures/engine --
+    spec-mvp.md :292: "Fixtures are real." Word text carries a leading space in the
+    prototype's own schema (`"w": " word"`); stripped here so it matches this repo's
+    `Word` shape (tests/fakes.py's own hand-built fixtures never had one)."""
+    data = json.loads((_ENGINE_FIXTURES_DIR / name / "transcript.json").read_text())
+    return [
+        Word(text=w["w"].strip(), start=w["s"], end=w["e"])
+        for segment in data["segments"]
+        for w in segment["words"]
+    ]
+
+
+def load_candidates(name: str) -> list[RawCandidate]:
+    """The generator's own candidate set from the same KAN-13 run -- only the fields
+    `RawCandidate` takes; `in_window`/`match`/`snap`/etc. are the prototype's own
+    reporting, never guard input (engine/segmentation.py :8-10's D2 scope fence)."""
+    data = json.loads((_ENGINE_FIXTURES_DIR / name / "candidates.json").read_text())
+    return [
+        RawCandidate(
+            start_idx=c["start_idx"],
+            end_idx=c["end_idx"],
+            title=c["title"],
+            start_quote=c["start_quote"],
+            end_quote=c["end_quote"],
+            reason=c["reason"],
+            score=c["score"],
+        )
+        for c in data["candidates"]
+    ]

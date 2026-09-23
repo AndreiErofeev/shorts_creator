@@ -100,6 +100,39 @@ def _retry_via_new_job_attempt(pool, ports, *, analysis_id: UUID, source_video_i
     ports.queue.enqueue({"job_id": str(job_id), "kind": str(JobKind.ANALYSIS)})
 
 
+def _spaced_candidate_words(
+    count: int,
+    *,
+    words_per_segment: int = 12,
+    word_span_seconds: float = 3.0,
+    gap_seconds: float = 150.0,
+) -> tuple[list[Word], list[tuple[int, str, str]]]:
+    """KAN-95: `count` well-separated ~35s word segments, one `words_per_line=12` line
+    each by construction, far enough apart that the guard chain's duration clamp/
+    overlap dedupe never collides two tests' worth of genuinely distinct Candidates --
+    unlike the shared 4-word default fixture, each segment alone already satisfies
+    `clip_lo_seconds` (30s) with no clamp needed, so tests built on this stay focused on
+    the behaviour they name (ranking, shortfall reporting, ...), not guard math. Returns
+    the flat word list and, per segment, (line_index, start_quote, end_quote) -- the
+    line index doubles as both `start_idx` and `end_idx` since one segment is exactly
+    one line."""
+    words: list[Word] = []
+    quotes: list[tuple[int, str, str]] = []
+    for segment in range(count):
+        base = segment * (words_per_segment * word_span_seconds + gap_seconds)
+        segment_words = [
+            Word(
+                text=f"seg{segment}tok{i}",
+                start=base + i * word_span_seconds,
+                end=base + i * word_span_seconds + word_span_seconds * 0.8,
+            )
+            for i in range(words_per_segment)
+        ]
+        words.extend(segment_words)
+        quotes.append((segment, segment_words[0].text, segment_words[-1].text))
+    return words, quotes
+
+
 class TestCandidatePersistsFullProvenance:
     """AC1: both verbatim quotes, transcript line range, title, reason, score and full
     provenance (model, prompt version, critic verdict, guard_moves)."""
@@ -119,16 +152,33 @@ class TestCandidatePersistsFullProvenance:
         assert row.start_quote == fixture.start_quote
         assert row.end_quote == fixture.end_quote
         assert (row.start_line_idx, row.end_line_idx) == (0, 0)
-        assert row.start_seconds == 0.0
-        assert row.end_seconds == 1.4
+        # match_start_ratio/match_end_ratio/start_quote/end_quote above are still the
+        # raw quote-to-word-timestamp match (D2, untouched by guards). start_seconds/
+        # end_seconds are what the guard chain (KAN-95) actually persists: the raw
+        # match (0.0, 1.4) is far short of clip_lo_seconds=30, so word snap pads the
+        # end by 0.15s and duration clamp then extends it out to the fixture's own
+        # trailing words until the window is satisfied.
         assert row.match_start_ratio == 1.0
         assert row.match_end_ratio == 1.0
-        assert row.snap == "quote/quote"
+        assert row.start_seconds == 0.0
+        assert row.end_seconds == 31.0
+        assert 30 <= row.end_seconds - row.start_seconds <= 180  # AC2, inside the window
+        # KAN-95: `snap` is now a compact guard-move summary ("<start>/<end>"), not the
+        # KAN-94 match-provenance string -- nothing moved the start, word_snap then
+        # duration_clamp moved the end.
+        assert row.snap == "none/word_snap+duration_clamp"
         assert row.state == "proposed"
         assert row.model == config.setting("segmentation", "active_model")
         assert row.prompt_version == config.setting("segmentation", "prompt_version")
         assert row.critic_verdict is None  # critic off by default (AC4)
-        assert row.guard_moves == []  # KAN-95's own column, empty in this slice (D2)
+        # AC6: every guard that moved a boundary (or, for scene-snap, ran at all --
+        # its CPU cost is recorded even at zero delta) is on the record.
+        guards_seen = [(m["guard"], m["boundary"], m["delta_s"]) for m in row.guard_moves]
+        assert ("word_snap", "end", 0.15) in guards_seen
+        assert ("duration_clamp", "end", 29.45) in guards_seen
+        assert ("scene_snap", "start", 0.0) in guards_seen
+        assert ("scene_snap", "end", 0.0) in guards_seen
+        assert all("cpu_s" in m for m in row.guard_moves if m["guard"] == "scene_snap")
 
     def test_the_analysis_row_records_what_segmentation_actually_ran(
         self, analyze, drain, clean_database, config
@@ -280,21 +330,34 @@ class TestFewerThanRequestedIsStatedNeverPadded:
         ].format(returned=1, requested=5)
 
     def test_no_shortfall_note_when_enough_are_returned(
-        self, client, sign_in_as, grant_credits, blob_store, media, drain, segmentation
+        self,
+        client,
+        sign_in_as,
+        grant_credits,
+        blob_store,
+        media,
+        drain,
+        segmentation,
+        transcription,
     ):
+        # KAN-95: 5 genuinely distinct, non-overlapping candidates -- 5 copies of the
+        # same quote (the pre-guard-chain shape of this test) are now the same guard-
+        # dropped-to-one Candidate the overlap-dedupe guard (D4) is supposed to enforce.
+        words, quotes = _spaced_candidate_words(5)
+        transcription.words = words
         segmentation.responses = [
             SegmentationResult(
                 candidates=[
                     RawCandidate(
-                        start_idx=0,
-                        end_idx=0,
-                        title=f"t{i}",
-                        start_quote="Привет и",
-                        end_quote="добро пожаловать",
+                        start_idx=line_idx,
+                        end_idx=line_idx,
+                        title=f"t{line_idx}",
+                        start_quote=start_quote,
+                        end_quote=end_quote,
                         reason="r",
                         score=50,
                     )
-                    for i in range(5)
+                    for line_idx, start_quote, end_quote in quotes
                 ]
             )
         ]
@@ -351,6 +414,11 @@ class TestCriticOffByDefaultAndExtendOnly:
         self, analyze, clean_database, ports, config, segmentation
     ):
         # Two lines (words_per_line=4) so the critic has somewhere to extend into.
+        # KAN-95: trailing filler words beyond the quoted text give the duration-clamp
+        # guard (D3) real runway to reach clip_lo_seconds (30s, the raw quoted span is
+        # only 2s) -- the guard chain now runs ahead of the critic pass this test is
+        # actually about, so the boundaries it hands the critic are the guard-adjusted
+        # ones, not the raw quote match.
         words = [
             Word(text="Первое", start=0.0, end=0.5),
             Word(text="слово", start=0.5, end=1.0),
@@ -360,7 +428,7 @@ class TestCriticOffByDefaultAndExtendOnly:
             Word(text="слово", start=2.5, end=3.0),
             Word(text="тоже", start=3.0, end=3.5),
             Word(text="тест", start=3.5, end=4.0),
-        ]
+        ] + [Word(text=f"filler{i}", start=5.0 + i * 2, end=5.0 + i * 2 + 1.0) for i in range(20)]
         ports.transcription.words = words
         segmentation.responses = [
             SegmentationResult(
@@ -389,14 +457,20 @@ class TestCriticOffByDefaultAndExtendOnly:
 
         assert len(segmentation.critique_calls) == 1
         [row] = _candidates(clean_database, analysis_id)
-        assert row.start_seconds == 0.0  # extended earlier
-        assert row.end_seconds == 4.0  # unchanged
+        assert row.start_seconds == 0.0  # critic's widen, kept
+        # KAN-95: the critic sees the guard-adjusted boundaries as "original" (D6) --
+        # duration clamp already extended the end from the 4.0s raw match out past
+        # 30s before the critic ever ran, so its own (now-narrower-by-comparison) end
+        # proposal is rejected, not "unchanged".
+        assert 30 <= row.end_seconds - row.start_seconds <= 180
         assert row.critic_verdict == {
             "start_extended": True,
             "end_extended": False,
             "start_rejected": False,
-            "end_rejected": False,
+            "end_rejected": True,
         }
+        guard_names = {m["guard"] for m in row.guard_moves}
+        assert {"word_snap", "duration_clamp", "critic"} <= guard_names
 
     def test_a_narrowing_proposal_is_rejected_and_the_original_boundary_kept(self):
         """Engine-level: `critique_candidate` must not trust the LLM's proposal
@@ -610,22 +684,42 @@ class TestChunkedSourcesRankGlobally:
         media,
         drain,
         segmentation,
+        transcription,
         clean_database,
     ):
-        def _candidate(score: int) -> RawCandidate:
+        # KAN-95: 3 genuinely distinct, non-overlapping quotes per chunk -- reusing one
+        # quote for all 3 scores (the pre-guard-chain shape of this test) made them
+        # mutual duplicates the overlap-dedupe guard (D4) now correctly collapses to
+        # one before this test's own ranking assertion ever runs.
+        words, quotes = _spaced_candidate_words(3)
+        transcription.words = words
+
+        def _candidate(score: int, line_idx: int, start_quote: str, end_quote: str) -> RawCandidate:
             return RawCandidate(
-                start_idx=0,
-                end_idx=0,
+                start_idx=line_idx,
+                end_idx=line_idx,
                 title=f"c{score}",
-                start_quote="Привет и",
-                end_quote="добро пожаловать",
+                start_quote=start_quote,
+                end_quote=end_quote,
                 reason="r",
                 score=score,
             )
 
         segmentation.responses = [
-            SegmentationResult(candidates=[_candidate(95), _candidate(85), _candidate(10)]),
-            SegmentationResult(candidates=[_candidate(90), _candidate(80), _candidate(5)]),
+            SegmentationResult(
+                candidates=[
+                    _candidate(95, *quotes[0]),
+                    _candidate(85, *quotes[1]),
+                    _candidate(10, *quotes[2]),
+                ]
+            ),
+            SegmentationResult(
+                candidates=[
+                    _candidate(90, *quotes[0]),
+                    _candidate(80, *quotes[1]),
+                    _candidate(5, *quotes[2]),
+                ]
+            ),
         ]
         account_id = sign_in_as("creator@example.com")
         grant_credits(account_id, 500)
@@ -1459,24 +1553,29 @@ class TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure:
     def test_a_critic_error_on_one_candidate_does_not_discard_a_candidate_whose_critique_succeeded(
         self, analyze, clean_database, ports, config, segmentation
     ):
+        # KAN-95: two genuinely distinct, non-overlapping candidates -- sharing one
+        # quote (the pre-guard-chain shape of this test) made them mutual duplicates
+        # the overlap-dedupe guard (D4) now collapses to one before critique ever runs.
+        words, quotes = _spaced_candidate_words(2)
+        ports.transcription.words = words
         segmentation.responses = [
             SegmentationResult(
                 candidates=[
                     RawCandidate(
-                        start_idx=0,
-                        end_idx=0,
+                        start_idx=quotes[0][0],
+                        end_idx=quotes[0][0],
                         title="t1",
-                        start_quote="Привет и",
-                        end_quote="добро пожаловать",
+                        start_quote=quotes[0][1],
+                        end_quote=quotes[0][2],
                         reason="r",
                         score=90,
                     ),
                     RawCandidate(
-                        start_idx=0,
-                        end_idx=0,
+                        start_idx=quotes[1][0],
+                        end_idx=quotes[1][0],
                         title="t2",
-                        start_quote="Привет и",
-                        end_quote="добро пожаловать",
+                        start_quote=quotes[1][1],
+                        end_quote=quotes[1][2],
                         reason="r",
                         score=80,
                     ),
@@ -1492,16 +1591,16 @@ class TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure:
         _drain_with(clean_database, ports, custom_config)()
 
         rows = _candidates(clean_database, analysis_id)
-        assert len(rows) == 2  # both survive; "t2" keeps its generator boundaries
+        assert len(rows) == 2  # both survive; "t2" keeps its guard-adjusted boundaries
         by_title = {row.title: row for row in rows}
         assert by_title["t1"].critic_verdict["start_extended"] is False
         assert by_title["t2"].critic_verdict == {
             "error": True,
             "reason": "segmentation vendor returned malformed critique JSON",
         }
-        # The generator's own match is untouched by the failed critique.
-        assert by_title["t2"].start_seconds == 0.0
-        assert by_title["t2"].end_seconds == 1.4
+        # The generator's own (guard-adjusted, since the critique itself errored)
+        # match is untouched by the failed critique -- no "critic" guard_moves entry.
+        assert not any(m["guard"] == "critic" for m in by_title["t2"].guard_moves)
 
     def test_one_chunks_malformed_response_does_not_discard_another_chunks_candidates(
         self,
@@ -1726,6 +1825,10 @@ class TestCriticMixedExtendAndRejectEndToEnd:
     def test_a_widen_on_one_side_and_a_narrow_on_the_other_are_decided_independently(
         self, analyze, clean_database, ports, config, segmentation
     ):
+        # KAN-95: trailing filler beyond the quoted text gives the duration-clamp
+        # guard (D3) real runway to reach clip_lo_seconds (30s) -- the raw quoted span
+        # is only 2s, so without it the Candidate would be dropped before the critic
+        # (this test's actual subject) ever ran.
         words = [
             Word(text="Первое", start=0.0, end=0.5),
             Word(text="слово", start=0.5, end=1.0),
@@ -1735,7 +1838,7 @@ class TestCriticMixedExtendAndRejectEndToEnd:
             Word(text="слово", start=2.5, end=3.0),
             Word(text="тоже", start=3.0, end=3.5),
             Word(text="тест", start=3.5, end=4.0),
-        ]
+        ] + [Word(text=f"filler{i}", start=5.0 + i * 2, end=5.0 + i * 2 + 1.0) for i in range(20)]
         ports.transcription.words = words
         segmentation.responses = [
             SegmentationResult(
@@ -1766,7 +1869,10 @@ class TestCriticMixedExtendAndRejectEndToEnd:
 
         [row] = _candidates(clean_database, analysis_id)
         assert row.start_seconds == 0.0  # extended earlier -- kept
-        assert row.end_seconds == 4.0  # narrowing to "Второе слово" rejected -- original kept
+        # KAN-95: the critic's narrower end proposal ("Второе слово") is rejected
+        # against the guard-adjusted (already duration-clamped) end, not the 4.0s raw
+        # match -- either way it's a narrowing, so end_rejected still holds.
+        assert 30 <= row.end_seconds - row.start_seconds <= 180
         assert row.critic_verdict == {
             "start_extended": True,
             "end_extended": False,

@@ -360,6 +360,26 @@ temperature = 0.2
 title_max_len = 200
 reason_max_len = 500
 
+# KAN-95: the guard chain (domain/candidate.py, engine/segmentation.py), in build
+# order -- word snap, duration clamp, overlap dedupe, pause snap, scene-change snap.
+# Speaker-turn snap does not ship (spec-mvp.md :225 -- no diarization available).
+# 0.15s breathing room either side of a Candidate's matched words (D6 guard 1).
+word_snap_pad_seconds = 0.15
+# D3: one retry, moving the other boundary, before a still-out-of-window Candidate is
+# dropped (a normal success-path outcome, spec-mvp.md :233).
+duration_clamp_retries = 1
+# D5: a boundary snaps to the nearest inter-word gap at least this wide...
+pause_snap_min_gap_seconds = 0.3
+# ...within this many seconds of the boundary's current position; a farther gap is
+# left alone rather than relocating the clip.
+pause_snap_max_shift_seconds = 2.0
+# D7: PySceneDetect's AdaptiveDetector runs only on [boundary - N, boundary + N] --
+# never a full-source scan (ADR 0003: ~13 CPU-s/Analysis, not ~10 CPU-s/source minute).
+scene_snap_window_seconds = 2.0
+# AdaptiveDetector's own constructor default (scenedetect 0.7.1) -- exposed here so it
+# can be retuned without a redeploy, per CLAUDE.md.
+scene_snap_adaptive_threshold = 3.0
+
 # AC2: tier is derived at read time from these, never the score itself.
 [server.segmentation.tier_thresholds]
 best_min = 80
