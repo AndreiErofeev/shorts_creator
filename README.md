@@ -68,7 +68,10 @@ env var (`VIDREZO_DEEPINFRA_API_KEY` by default, `VIDREZO_GROQ_API_KEY` for Groq
 (`server.segmentation.active_model`, DeepSeek V4 Flash by default) and needs
 `VIDREZO_OPENROUTER_API_KEY` (KAN-94; ADR 0003 — model and critic on/off are config
 switches, not vendor swaps, so this is the one key that section needs regardless of which
-model is active). All three currently run any Job kind their shared `JobRunner` dispatches;
+model is active). Every Candidate then runs through the guard chain (KAN-95: word snap,
+duration clamp, overlap dedupe, pause snap, scene-change snap) before it's persisted —
+scene-change snap is PySceneDetect (a `uv sync`-installed Python dependency, no extra env
+var), also needing `ffmpeg` on the path to decode the source. All three currently run any Job kind their shared `JobRunner` dispatches;
 task-type isolation is a deploy-time split, not a code split. Nothing deploys until the
 infrastructure slice, so the SQS adapter and the real yt-dlp call path are unexercised outside
 a real AWS account.

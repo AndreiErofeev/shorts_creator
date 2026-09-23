@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -9,6 +10,7 @@ from psycopg import Connection
 
 from vidrezo.api import store as api_store
 from vidrezo.config import Config
+from vidrezo.domain import candidate as candidate_domain
 from vidrezo.domain.jobs import JobKind
 from vidrezo.domain.magic_link import expiry
 from vidrezo.domain.source_video import part_count
@@ -225,16 +227,27 @@ def handle_analysis(context: JobContext) -> None:
 
 def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> None:
     """Segmentation phase: one Segmentation call per transcript chunk (all of them
-    already cached/committed by the loop above), Candidates ranked globally across
-    chunks (spec-mvp.md: "Chunks rank globally"), an optional critic pass per Candidate
-    (D3, off by default), then persisted in one transaction. Idempotent the same way the
-    transcript cache is: guarded on `analysis.model` (D13 fix 3) -- a marker
-    `record_segmentation_params` writes unconditionally, including on a zero-Candidate
-    outcome, in the same transaction as the Candidate inserts below, so a transport
-    failure mid-phase leaves no marker (a retry re-segments) but a completed phase, even
-    one that persisted zero Candidates, is never re-run and never re-pays the vendor.
-    The old guard (`candidates_for_analysis(...)`) was fooled by exactly that
-    zero-Candidate case, since an empty list is falsy.
+    already cached/committed by the loop above), the guard chain (KAN-95, D6 order),
+    Candidates ranked globally across chunks (spec-mvp.md: "Chunks rank globally"), an
+    optional critic pass per Candidate (D3, off by default), then persisted in one
+    transaction. Idempotent the same way the transcript cache is: guarded on
+    `analysis.model` (D13 fix 3) -- a marker `record_segmentation_params` writes
+    unconditionally, including on a zero-Candidate outcome, in the same transaction as
+    the Candidate inserts below, so a transport failure mid-phase leaves no marker (a
+    retry re-segments) but a completed phase, even one that persisted zero Candidates,
+    is never re-run and never re-pays the vendor. The old guard
+    (`candidates_for_analysis(...)`) was fooled by exactly that zero-Candidate case,
+    since an empty list is falsy.
+
+    KAN-95/D6 order: match (per chunk, below) -> word snap -> duration clamp -> overlap
+    dedupe over every chunk's Candidates together -> global top-N (`rank_globally`, so
+    the shortfall count stays honest) -> critic (re-word-snapped if it moved a
+    boundary) -> pause snap -> scene-change snap. Any post-truncation nudge
+    (critic/pause/scene) that would break the duration window or reintroduce an
+    overlap against any OTHER Candidate's current span -- already finalized
+    (higher-score) or not yet processed (lower-score, D9 repair) -- is reverted,
+    recorded as reverted in `guard_moves`, never dropped (D6/D9) -- only guard 1/2/3,
+    pre-truncation, can drop a Candidate outright.
     """
     conn = context.conn
     if analysis.model is not None:
@@ -250,12 +263,31 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     quote_match_threshold = context.config.setting("segmentation", "quote_match_threshold")
     title_max_len = context.config.setting("segmentation", "title_max_len")
     reason_max_len = context.config.setting("segmentation", "reason_max_len")
+    pad_seconds = context.config.setting("segmentation", "word_snap_pad_seconds")
+    # review r2 nit: a dedicated tunable, not word_snap_pad_seconds reused a second
+    # time for a conceptually different guard -- retuning guard 1's own pad no longer
+    # silently changes guard 4's too.
+    pause_pad_seconds = context.config.setting("segmentation", "pause_snap_pad_seconds")
+    duration_clamp_retries = context.config.setting("segmentation", "duration_clamp_retries")
+    pause_min_gap_seconds = context.config.setting("segmentation", "pause_snap_min_gap_seconds")
+    pause_max_shift_seconds = context.config.setting("segmentation", "pause_snap_max_shift_seconds")
+    scene_window_seconds = context.config.setting("segmentation", "scene_snap_window_seconds")
+    lo_seconds = analysis.clip_lo_seconds
+    hi_seconds = analysis.clip_hi_seconds
 
     malformed_retries = context.config.setting("segmentation", "malformed_retries")
     all_candidates: list[segmentation_engine.MatchedCandidate] = []
     words_by_chunk: dict[int, list[Word]] = {}
     for chunk in chunks:
-        words = [Word(text=w["text"], start=w["start"], end=w["end"]) for w in chunk.words]
+        # review r3 nit: sorted once, here -- the single point a chunk's words enter
+        # both line-building and the whole guard chain -- so every domain helper that
+        # scans `words` in list order (`_word_containing` chief among them) can assume
+        # chronological order without each one re-defending against a vendor response
+        # that (implausibly, but not by contract) comes back out of order.
+        words = sorted(
+            (Word(text=w["text"], start=w["start"], end=w["end"]) for w in chunk.words),
+            key=lambda w: w.start,
+        )
         words_by_chunk[chunk.chunk_index] = words
         lines = segmentation_engine.build_lines(words, words_per_line=words_per_line)
         # D11 (repair cycle 2): a malformed/unparseable response for this chunk is
@@ -308,16 +340,40 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             break
         all_candidates.extend(matched)
 
-    # AC3/D4: fewer than requested is returned as-is, never padded -- ranked/truncated
-    # here is exactly what gets persisted, nothing backfills the shortfall.
+    # KAN-95/D6: word snap -> duration clamp (dropping what still doesn't fit) ->
+    # overlap dedupe (also the seam-dedupe mechanism, spec-mvp.md :229), across every
+    # chunk's Candidates together, before global top-N truncates -- AC3's shortfall
+    # count must reflect what guards actually dropped, not what truncation happened to
+    # keep.
+    guarded_candidates = segmentation_engine.apply_pre_rank_guards(
+        all_candidates,
+        words_by_chunk=words_by_chunk,
+        pad_seconds=pad_seconds,
+        lo_seconds=lo_seconds,
+        hi_seconds=hi_seconds,
+        duration_clamp_retries=duration_clamp_retries,
+        source_duration_seconds=source_video.duration_seconds,
+    )
     ranked = segmentation_engine.rank_globally(
-        all_candidates, candidate_count=analysis.candidate_count
+        guarded_candidates, candidate_count=analysis.candidate_count
     )
 
     now = context.ports.clock.now()
-    for rank, candidate in enumerate(ranked, start=1):
-        start_seconds, end_seconds = candidate.start_seconds, candidate.end_seconds
+    # D9 repair: `current_spans[i]` is Candidate `ranked[i]`'s own CURRENT span --
+    # its pre-nudge guarded span until it's this Candidate's turn, its fully-nudged
+    # final span afterward. Every guard call below checks its nudge against every
+    # OTHER index's current span (D9: "finalized or not yet processed"), not only the
+    # higher-score ones already locked in -- so a higher-score Candidate's own nudge
+    # that would land on a lower-score Candidate's still-untouched span is rejected up
+    # front, instead of leaving the lower Candidate to discover the collision later
+    # with nothing of its own left to revert.
+    current_spans: list[tuple[float, float]] = [(c.start_seconds, c.end_seconds) for c in ranked]
+    persisted: list[tuple[segmentation_engine.GuardedCandidate, dict[str, Any] | None]] = []
+    for index, candidate in enumerate(ranked):
+        words = words_by_chunk[candidate.chunk_index]
+        current = candidate
         critic_verdict = None
+        other_spans = [span for i, span in enumerate(current_spans) if i != index]
         if critic_enabled:
             context.heartbeat()
             # D11: a critic error keeps the Candidate with its generator boundaries
@@ -327,43 +383,149 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             # failure -- of any kind -- can never cost a Candidate that already stood
             # on its own.
             try:
+                # The critic sees the guard-adjusted boundaries as "original", not the
+                # raw match -- it may only extend further from where the Candidate
+                # already stands after word snap/duration clamp.
+                as_matched = dataclasses.replace(
+                    current.candidate,
+                    start_seconds=current.start_seconds,
+                    end_seconds=current.end_seconds,
+                )
                 verdict = segmentation_engine.critique_candidate(
                     segmentation=context.ports.segmentation,
-                    words=words_by_chunk[candidate.chunk_index],
-                    candidate=candidate,
+                    words=words,
+                    candidate=as_matched,
                     language=language,
                     words_per_line=words_per_line,
                     quote_match_threshold=quote_match_threshold,
                     title_max_len=title_max_len,
                     reason_max_len=reason_max_len,
                 )
-                start_seconds, end_seconds = verdict.start_seconds, verdict.end_seconds
+                # review r1 MAJOR: `verdict` only encodes the critic's own extend-only
+                # decision -- it has no way to know whether apply_boundary_nudge then
+                # rejected that proposal for colliding with another Candidate or
+                # breaking the duration window. Derive the persisted critic_verdict
+                # from what was actually accepted (the guard_moves entries this exact
+                # call appends), not from `verdict` alone, so it can never claim an
+                # extension that never actually landed.
+                pre_critic_move_count = len(current.guard_moves)
+                current = segmentation_engine.apply_boundary_nudge(
+                    current,
+                    "critic",
+                    verdict.start_seconds,
+                    verdict.end_seconds,
+                    words=words,
+                    lo_seconds=lo_seconds,
+                    hi_seconds=hi_seconds,
+                    other_spans=other_spans,
+                )
+                critic_moves = current.guard_moves[pre_critic_move_count:]
                 critic_verdict = verdict.as_provenance()
+                if any(move.get("reverted") for move in critic_moves):
+                    critic_verdict["reverted"] = True
+                    critic_verdict["start_extended"] = False
+                    critic_verdict["end_extended"] = False
             except Exception as error:
                 critic_verdict = {"error": True, "reason": str(error)[:200]}
 
+        pause_start, pause_end, _ = candidate_domain.snap_to_pause(
+            current.start_seconds,
+            current.end_seconds,
+            words,
+            min_gap_seconds=pause_min_gap_seconds,
+            max_shift_seconds=pause_max_shift_seconds,
+            pad_seconds=pause_pad_seconds,
+        )
+        current = segmentation_engine.apply_boundary_nudge(
+            current,
+            "pause_snap",
+            pause_start,
+            pause_end,
+            words=words,
+            lo_seconds=lo_seconds,
+            hi_seconds=hi_seconds,
+            other_spans=other_spans,
+        )
+
+        # D7: opened once per Candidate boundary pair (start window, end window), not
+        # once per Analysis -- KAN-95 brief S3's own measured recommendation at this
+        # window size.
+        start_window = (
+            max(0.0, current.start_seconds - scene_window_seconds),
+            current.start_seconds + scene_window_seconds,
+        )
+        end_window = (
+            max(0.0, current.end_seconds - scene_window_seconds),
+            current.end_seconds + scene_window_seconds,
+        )
+        # review r3 BLOCKER: scene-snap is the same kind of additive, optional
+        # refinement as the critic (ADR 0003 -- a pure nudge that can never drop a
+        # Candidate on its own) -- a transient adapter failure (network blip on the
+        # signed URL, opencv/PySceneDetect erroring on a window) must not fail the
+        # whole Analysis after word-snap/duration-clamp/dedupe/pause-snap already
+        # produced a usable Candidate (spec-mvp.md :233). Keep the Candidate at its
+        # pre-scene-snap boundaries and record the failure in guard_moves, same shape
+        # as the critic's own error record, and continue -- never re-raise.
+        try:
+            scene_start, scene_end = context.ports.media.scene_cuts(
+                source_video.blob_key, windows=[start_window, end_window]
+            )
+        except Exception as error:
+            current = dataclasses.replace(
+                current,
+                guard_moves=[
+                    *current.guard_moves,
+                    {"guard": "scene_snap", "error": True, "reason": str(error)[:200]},
+                ],
+            )
+        else:
+            scene_new_start = candidate_domain.snap_to_scene(
+                current.start_seconds, scene_start.cuts
+            )
+            scene_new_end = candidate_domain.snap_to_scene(current.end_seconds, scene_end.cuts)
+            current = segmentation_engine.apply_boundary_nudge(
+                current,
+                "scene_snap",
+                scene_new_start,
+                scene_new_end,
+                words=words,
+                lo_seconds=lo_seconds,
+                hi_seconds=hi_seconds,
+                other_spans=other_spans,
+                always_record=True,  # D7: CPU cost is recorded whether or not it moved.
+                extra_by_boundary={
+                    "start": {"cpu_s": round(scene_start.cpu_seconds, 4)},
+                    "end": {"cpu_s": round(scene_end.cpu_seconds, 4)},
+                },
+            )
+
+        current_spans[index] = (current.start_seconds, current.end_seconds)
+        persisted.append((current, critic_verdict))
+
+    for rank, (current, critic_verdict) in enumerate(persisted, start=1):
+        matched = current.candidate
         api_store.insert_candidate(
             conn,
             candidate_id=uuid4(),
             analysis_id=analysis.id,
-            chunk_index=candidate.chunk_index,
+            chunk_index=matched.chunk_index,
             rank=rank,
-            start_line_idx=candidate.start_line_idx,
-            end_line_idx=candidate.end_line_idx,
-            title=candidate.title,
-            reason=candidate.reason,
-            score=candidate.score,
-            start_quote=candidate.start_quote,
-            end_quote=candidate.end_quote,
-            start_seconds=start_seconds,
-            end_seconds=end_seconds,
-            match_start_ratio=candidate.match_start_ratio,
-            match_end_ratio=candidate.match_end_ratio,
-            snap=candidate.snap,
+            start_line_idx=matched.start_line_idx,
+            end_line_idx=matched.end_line_idx,
+            title=matched.title,
+            reason=matched.reason,
+            score=matched.score,
+            start_quote=matched.start_quote,
+            end_quote=matched.end_quote,
+            start_seconds=current.start_seconds,
+            end_seconds=current.end_seconds,
+            match_start_ratio=matched.match_start_ratio,
+            match_end_ratio=matched.match_end_ratio,
+            snap=segmentation_engine.summarize_guard_moves(current.guard_moves),
             model=model,
             prompt_version=prompt_version,
             critic_verdict=critic_verdict,
-            guard_moves=[],
+            guard_moves=current.guard_moves,
             now=now,
         )
 

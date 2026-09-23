@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from vidrezo.ports.blob_store import BlobStore, NoSuchUpload, S3BlobStore, UploadPart
 from vidrezo.ports.clock import Clock, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer, SmtpMailer
-from vidrezo.ports.media import AudioChunk, FfmpegMedia, Media, ProbeResult
+from vidrezo.ports.media import AudioChunk, FfmpegMedia, Media, ProbeResult, SceneCutWindow
 from vidrezo.ports.queue import JobQueue, QueueMessage, SqsJobQueue
 from vidrezo.ports.segmentation import (
     CritiqueResult,
@@ -58,6 +58,7 @@ __all__ = [
     "QueueMessage",
     "RawCandidate",
     "S3BlobStore",
+    "SceneCutWindow",
     "Segmentation",
     "SegmentationResult",
     "SmtpMailer",
