@@ -340,6 +340,10 @@ request_timeout_seconds = 600
 # Whisper gives words, not sentences (KAN-93) -- lines for the prompt/quote-match window
 # are fixed-size word batches, this many words each.
 words_per_line = 12
+# D11 (repair cycle 2): a chunk's Segmentation call that returns malformed/
+# unparseable content is re-asked this many times before that chunk gives up and
+# contributes zero Candidates -- the phase still succeeds (spec-mvp.md :233).
+malformed_retries = 1
 
 # AC2: tier is derived at read time from these, never the score itself.
 [server.segmentation.tier_thresholds]

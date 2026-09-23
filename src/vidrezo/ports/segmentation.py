@@ -80,6 +80,15 @@ class MissingReasoningTokens(RuntimeError):
         super().__init__(f"no pinned reasoning-token budget configured for model {model!r}")
 
 
+# D11 (repair cycle 2, KAN-94): what `OpenRouterSegmentation.segment()`/`critique()`
+# raise when a vendor response parses as JSON-with-the-wrong-shape or not-JSON-at-all
+# -- a malformed *content* problem, distinct from a transport/vendor failure (a
+# non-2xx status, a connection error). The engine/handler layer classifies on this
+# tuple to decide "re-ask the chunk" (malformed) vs. "raise and fail the Job attempt"
+# (everything else) -- see jobs/handlers.py `_segment_analysis`.
+MALFORMED_RESPONSE_ERRORS = (json.JSONDecodeError, KeyError, TypeError, ValueError)
+
+
 def reasoning_tokens_for(*, table: dict[str, dict[str, int]], model: str) -> tuple[int, int]:
     """(generator_tokens, critic_tokens) for `model`, or `MissingReasoningTokens`."""
     if model not in table:

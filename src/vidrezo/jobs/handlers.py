@@ -17,6 +17,7 @@ from vidrezo.engine import mail
 from vidrezo.engine import segmentation as segmentation_engine
 from vidrezo.engine import source_video as source_video_engine
 from vidrezo.ports import Ports, SourceFetchRefused, Word
+from vidrezo.ports.segmentation import MALFORMED_RESPONSE_ERRORS
 
 
 @dataclass(frozen=True)
@@ -243,27 +244,43 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     model = context.config.setting("segmentation", "active_model")
     prompt_version = context.config.setting("segmentation", "prompt_version")
 
+    malformed_retries = context.config.setting("segmentation", "malformed_retries")
     all_candidates: list[segmentation_engine.MatchedCandidate] = []
     words_by_chunk: dict[int, list[Word]] = {}
     for chunk in chunks:
-        # Same reasoning as the transcription loop above: one Segmentation call per
-        # chunk can outlast server.jobs.visibility_seconds (900s default) on its own,
-        # so this phase re-extends visibility per chunk too (repair cycle 1).
-        context.heartbeat()
         words = [Word(text=w["text"], start=w["start"], end=w["end"]) for w in chunk.words]
         words_by_chunk[chunk.chunk_index] = words
-        all_candidates.extend(
-            segmentation_engine.segment_chunk(
-                segmentation=context.ports.segmentation,
-                words=words,
-                language=language,
-                lo_seconds=analysis.clip_lo_seconds,
-                hi_seconds=analysis.clip_hi_seconds,
-                candidate_count=analysis.candidate_count,
-                words_per_line=words_per_line,
-                chunk_index=chunk.chunk_index,
-            )
-        )
+        # D11 (repair cycle 2): a malformed/unparseable response for this chunk is
+        # re-asked up to malformed_retries times; still malformed, this chunk
+        # contributes zero Candidates and the phase continues (spec-mvp.md :233 --
+        # an Analysis fails only when it ends with zero usable Candidates overall). A
+        # transport/vendor error (anything else) is not caught here -- it propagates,
+        # failing this whole Job attempt; nothing has been persisted yet (insertion
+        # only happens below, after every chunk and the global ranking are done), so
+        # the retry redoes the phase from scratch with no duplicates.
+        matched: list[segmentation_engine.MatchedCandidate] = []
+        for attempt in range(malformed_retries + 1):
+            # Same reasoning as the transcription loop above: one Segmentation call
+            # can outlast server.jobs.visibility_seconds (900s default) on its own,
+            # so this phase re-extends visibility per call, retries included.
+            context.heartbeat()
+            try:
+                matched = segmentation_engine.segment_chunk(
+                    segmentation=context.ports.segmentation,
+                    words=words,
+                    language=language,
+                    lo_seconds=analysis.clip_lo_seconds,
+                    hi_seconds=analysis.clip_hi_seconds,
+                    candidate_count=analysis.candidate_count,
+                    words_per_line=words_per_line,
+                    chunk_index=chunk.chunk_index,
+                )
+                break
+            except MALFORMED_RESPONSE_ERRORS:
+                matched = []
+                if attempt == malformed_retries:
+                    break
+        all_candidates.extend(matched)
 
     # AC3/D4: fewer than requested is returned as-is, never padded -- ranked/truncated
     # here is exactly what gets persisted, nothing backfills the shortfall.
@@ -277,15 +294,24 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
         critic_verdict = None
         if critic_enabled:
             context.heartbeat()
-            verdict = segmentation_engine.critique_candidate(
-                segmentation=context.ports.segmentation,
-                words=words_by_chunk[candidate.chunk_index],
-                candidate=candidate,
-                language=language,
-                words_per_line=words_per_line,
-            )
-            start_seconds, end_seconds = verdict.start_seconds, verdict.end_seconds
-            critic_verdict = verdict.as_provenance()
+            # D11: a critic error keeps the Candidate with its generator boundaries
+            # unchanged, not discarded -- unlike the generator above, this is not
+            # narrowed to malformed-content errors, since ADR 0003 treats the critic
+            # as purely additive (off by default; extend-only when on), so its own
+            # failure -- of any kind -- can never cost a Candidate that already stood
+            # on its own.
+            try:
+                verdict = segmentation_engine.critique_candidate(
+                    segmentation=context.ports.segmentation,
+                    words=words_by_chunk[candidate.chunk_index],
+                    candidate=candidate,
+                    language=language,
+                    words_per_line=words_per_line,
+                )
+                start_seconds, end_seconds = verdict.start_seconds, verdict.end_seconds
+                critic_verdict = verdict.as_provenance()
+            except Exception as error:
+                critic_verdict = {"error": True, "reason": str(error)[:200]}
 
         api_store.insert_candidate(
             conn,

@@ -834,24 +834,13 @@ class TestMalformedGeneratorResponseRaisesRatherThanSilentlyProducingNothing:
 
 
 class TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure:
-    """spec-mvp.md :233 -- "An Analysis fails ... only when it ends with zero usable
-    Candidates. A critic error, Candidates dropped by guards, or a retried malformed
-    response all still succeed." `_segment_analysis` (jobs/handlers.py) computes every
-    chunk's Candidates and runs every critic call on one open connection, committed once
-    at the very end -- so any single failure anywhere in the phase currently rolls back
-    every Candidate already produced for the whole Analysis, including ones that needed
-    neither a retry nor a critic call at all. Both scenarios below reproduce that."""
+    """D11 (repair cycle 2): spec-mvp.md :233 -- "An Analysis fails ... only when it
+    ends with zero usable Candidates. A critic error, Candidates dropped by guards, or a
+    retried malformed response all still succeed." `_segment_analysis` (jobs/handlers.py)
+    now catches a critic error per Candidate (keeping the Candidate, recording the error
+    in provenance) and retries a chunk's malformed generator response before giving that
+    chunk up -- neither one discards a Candidate that never needed either."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT: a critic error on one Candidate rolls back every Candidate already"
-            " computed for this Analysis (the whole phase is one all-or-nothing"
-            " transaction in _segment_analysis) -- the Job ends 'failed' with zero"
-            " Candidates persisted, even though one Candidate's own critic call never"
-            " ran into trouble. spec-mvp.md :233: 'A critic error ... still succeed[s].'"
-        ),
-    )
     def test_a_critic_error_on_one_candidate_does_not_discard_a_candidate_whose_critique_succeeded(
         self, analyze, clean_database, ports, config, segmentation
     ):
@@ -888,20 +877,18 @@ class TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure:
         _drain_with(clean_database, ports, custom_config)()
 
         rows = _candidates(clean_database, analysis_id)
-        assert len(rows) >= 1  # "t1" should have survived "t2"'s critic failure
+        assert len(rows) == 2  # both survive; "t2" keeps its generator boundaries
+        by_title = {row.title: row for row in rows}
+        assert by_title["t1"].critic_verdict["start_extended"] is False
+        assert by_title["t2"].critic_verdict == {
+            "error": True,
+            "reason": "segmentation vendor returned malformed critique JSON",
+        }
+        # The generator's own match is untouched by the failed critique.
+        assert by_title["t2"].start_seconds == 0.0
+        assert by_title["t2"].end_seconds == 1.4
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT: one transcript chunk's Segmentation call failing discards every"
-            " Candidate already produced by every other chunk in the same Analysis (the"
-            " whole phase collects all chunks before persisting anything) -- the Job"
-            " ends 'failed' with zero Candidates, even though another chunk's proposals"
-            " were usable. spec-mvp.md :233: an Analysis fails only when it ends with"
-            " zero usable Candidates, not when one chunk's call among several failed."
-        ),
-    )
-    def test_one_chunks_generator_failure_does_not_discard_another_chunks_candidates(
+    def test_one_chunks_malformed_response_does_not_discard_another_chunks_candidates(
         self,
         client,
         sign_in_as,
@@ -927,7 +914,10 @@ class TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure:
             SegmentationResult(candidates=[_candidate(90)]),
             SegmentationResult(candidates=[_candidate(80)]),
         ]
-        segmentation.fail_on_calls = {2}  # the second chunk's Segmentation call fails
+        # D11: a malformed response (not a transport error) for the second chunk -- it
+        # is re-asked (server.segmentation.malformed_retries, default 1) and, still
+        # malformed here, that chunk alone contributes zero Candidates.
+        segmentation.malformed_on_calls = {2, 3}
         account_id = sign_in_as("creator@example.com")
         grant_credits(account_id, 500)
         source_video_id = _ready_source_video(
@@ -940,7 +930,37 @@ class TestSegmentationPhaseIsNotAllOrNothingOnPartialFailure:
         drain()
 
         rows = _candidates(clean_database, analysis_id)
-        assert len(rows) == 1  # the first chunk's Candidate should have survived
+        assert len(rows) == 1  # the first chunk's Candidate survived
+        assert len(segmentation.calls) == 3  # chunk 1 (1 call) + chunk 2 (2, retried)
+
+
+class TestATransportErrorFailsTheWholeAttemptWithNothingPersisted:
+    """D11: unlike a malformed response, a transport/vendor error still raises and fails
+    the whole Job attempt -- nothing is persisted (insertion only starts after every
+    chunk and the global ranking finish), and the retry succeeds without duplicates."""
+
+    def test_a_vendor_error_persists_nothing_and_the_retry_has_no_duplicates(
+        self, analyze, client, drain, clean_database, segmentation
+    ):
+        segmentation.fail_on_calls = {1}
+        source_video_id, analysis_id = analyze()
+
+        drain()
+
+        assert _candidates(clean_database, analysis_id) == []
+        with clean_database.connection() as conn:
+            [(status,)] = conn.execute(
+                "SELECT status FROM job WHERE kind = 'analysis' ORDER BY attempt DESC LIMIT 1"
+            ).fetchall()
+        assert status == "failed"
+
+        segmentation.fail_on_calls = set()
+        confirmed_again = _confirm_with_count(client, source_video_id, candidate_count=10)
+        assert confirmed_again.status_code == 201
+        drain()
+
+        rows = _candidates(clean_database, analysis_id)
+        assert len(rows) == 1  # exactly one, no duplicate from the failed first attempt
 
 
 class TestSegmentationPhaseIsIdempotentOnRerun:

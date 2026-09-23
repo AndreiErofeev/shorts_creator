@@ -299,15 +299,19 @@ class FakeSegmentation:
     entry repeats for calls beyond the list, same shape as FakeTranscription's `words`).
     `critique_responses` does the same for `critique()` -- left empty, `critique()`
     echoes back the boundary it was given (no extension proposed). `fail_on_calls`
-    (1-based, counted across `segment()` calls only) raises instead of returning;
-    `critique_fail_on_calls` is the same idea, counted across `critique()` calls only.
-    `calls`/`critique_calls` record every invocation's arguments for assertion."""
+    (1-based, counted across `segment()` calls only) raises a transport-style error
+    instead of returning; `malformed_on_calls` is the same idea but raises a `KeyError`
+    (D11: what `OpenRouterSegmentation` itself raises on a response missing a schema
+    key), so a test can drive the malformed-retry path instead of the raise-and-fail
+    one. `critique_fail_on_calls` is `fail_on_calls`'s counterpart for `critique()`
+    calls. `calls`/`critique_calls` record every invocation's arguments for assertion."""
 
     responses: list[SegmentationResult] = field(
         default_factory=lambda: [SegmentationResult(candidates=[_fixture_raw_candidate()])]
     )
     critique_responses: list[CritiqueResult] = field(default_factory=list)
     fail_on_calls: set[int] = field(default_factory=set)
+    malformed_on_calls: set[int] = field(default_factory=set)
     critique_fail_on_calls: set[int] = field(default_factory=set)
     calls: list[dict[str, Any]] = field(default_factory=list)
     critique_calls: list[dict[str, Any]] = field(default_factory=list)
@@ -332,6 +336,8 @@ class FakeSegmentation:
         )
         if len(self.calls) in self.fail_on_calls:
             raise RuntimeError("segmentation vendor returned 503")
+        if len(self.calls) in self.malformed_on_calls:
+            raise KeyError("title")
         index = min(len(self.calls) - 1, len(self.responses) - 1)
         return self.responses[index]
 
