@@ -43,8 +43,10 @@ def zero_candidate_streak(outcomes: Sequence[tuple[str, str | None]]) -> int:
 
 
 def quote_credits(*, source_seconds: float) -> int:
-    """ADR 0001 / AC1: one Credit per started source minute — ceil(source minutes)."""
-    return math.ceil(source_seconds / 60)
+    """ADR 0001 / AC1: one Credit per started source minute — ceil(source minutes).
+    KAN-121: quantised to milliseconds first, so float noise a few ULPs past a minute
+    (frames / 29.97) is not a started minute; 60.5 s still costs 2."""
+    return math.ceil(round(source_seconds, 3) / 60)
 
 
 def clamp_seconds(value: int, *, absolute_lo: int, absolute_hi: int) -> int:

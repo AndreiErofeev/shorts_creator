@@ -64,6 +64,30 @@ class TestQuoteNeverCharges:
         assert response.status_code == 200
         assert response.json()["credits"] == math.ceil(125 / 60)
 
+    @pytest.mark.parametrize(
+        ("duration_seconds", "credits"),
+        [
+            (60.0, 1),
+            (60.000000000001, 1),  # KAN-121: float noise above a minute is not a started minute
+            (3600.0000000004, 60),
+            (60.5, 2),  # a genuinely-just-over duration still rounds up
+            (60.001, 2),
+        ],
+    )
+    def test_quote_ignores_float_noise_but_keeps_the_real_minute_boundary(
+        self, client, sign_in_as, blob_store, media, drain, duration_seconds, credits
+    ):
+        sign_in_as("creator@example.com")
+        source_video_id = _make_ready_source_video(
+            client, blob_store, media, drain, duration_seconds=duration_seconds
+        )
+
+        response = client.post(
+            f"/source-videos/{source_video_id}/analysis/quote", json=_quote_body()
+        )
+
+        assert response.json()["credits"] == credits
+
     def test_quoting_any_number_of_times_with_any_parameters_writes_zero_ledger_entries(
         self, client, sign_in_as, blob_store, media, drain, clean_database
     ):
