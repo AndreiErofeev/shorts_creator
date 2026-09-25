@@ -123,7 +123,11 @@ export function UploadForm({
         method: "POST",
       });
       if (!completeResponse.ok) {
-        setError(copy.upload_failed);
+        // 409 is KAN-112's attempt-cap refusal, server-rendered like the create path's; other
+        // statuses carry reason codes, not copy.
+        const body =
+          completeResponse.status === 409 ? await completeResponse.json().catch(() => null) : null;
+        setError(typeof body?.detail === "string" ? body.detail : copy.upload_failed);
         setStage("error");
         return;
       }

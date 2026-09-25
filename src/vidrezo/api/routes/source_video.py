@@ -19,7 +19,13 @@ from vidrezo.domain.import_url import (
 )
 from vidrezo.domain.import_usage import exceeds_monthly_cap, month_bounds
 from vidrezo.domain.jobs import JobKind
-from vidrezo.domain.source_video import LatestJob, exceeds_byte_limit, part_count, stage_for
+from vidrezo.domain.source_video import (
+    LatestJob,
+    exceeds_byte_limit,
+    import_attempts_exhausted,
+    part_count,
+    stage_for,
+)
 from vidrezo.ports import NoSuchUpload, Ports
 
 router = APIRouter(prefix="/source-videos")
@@ -318,6 +324,7 @@ def complete_source_video_upload(
     source_video_id: UUID,
     pool: ConnectionPool = Depends(get_pool),
     ports: Ports = Depends(get_ports),
+    config: Config = Depends(get_config),
     account: tuple[UUID, str] = Depends(get_current_account),
 ) -> dict[str, str]:
     account_id, _email = account
@@ -331,18 +338,27 @@ def complete_source_video_upload(
             "blob_key": row.blob_key,
             "upload_id": row.upload_id,
         }
-        job_id = store.insert_job(
-            conn,
-            kind=JobKind.IMPORT,
-            payload=payload,
-            reference_type="source_video",
-            reference_id=row.id,
-            # One import per Source Video: a duplicate complete (browser retry, or the
-            # eventual SQS-driven caller) collides on this key instead of minting a second
-            # Job that would race the first one against real S3 (D1 / KAN-89).
-            idempotency_key=str(row.id),
-            now=now,
-        )
+        try:
+            job_id = store.insert_job(
+                conn,
+                kind=JobKind.IMPORT,
+                payload=payload,
+                reference_type="source_video",
+                reference_id=row.id,
+                # One import per Source Video: a duplicate complete (browser retry, or the
+                # eventual SQS-driven caller) collides on this key instead of minting a
+                # second Job that would race the first one against real S3 (D1 / KAN-89).
+                idempotency_key=str(row.id),
+                # KAN-112: enforced where the attempt number is computed, so no race
+                # between a check here and the insert can mint one past the cap.
+                max_attempt=config.setting("source_video", "max_import_attempts"),
+                now=now,
+            )
+        except store.AttemptCapReached:
+            raise HTTPException(
+                status_code=409,
+                detail=config.public["copy"]["source_video"]["import_attempts_exhausted"],
+            ) from None
 
     ports.queue.enqueue({"job_id": str(job_id), "kind": str(JobKind.IMPORT), **payload})
     return {"status": "accepted"}
@@ -362,6 +378,14 @@ def read_source_video(
         latest_analysis_job = store.latest_analysis_job_for_source_video(
             conn, source_video_id=row.id
         )
+        latest_import = store.latest_import_for(conn, source_video_id=row.id)
+
+    message = row.receive_failed_reason
+    if message is None and import_attempts_exhausted(
+        latest_import=latest_import,
+        max_attempts=config.setting("source_video", "max_import_attempts"),
+    ):
+        message = config.public["copy"]["source_video"]["import_attempts_exhausted"]
 
     stage = stage_for(
         latest_job=LatestJob(status=latest_job.status) if latest_job else None,
@@ -376,7 +400,7 @@ def read_source_video(
         "stage": stage,
         "stage_label": config.public["stages"][stage],
         "duration_seconds": row.duration_seconds,
-        "message": row.receive_failed_reason,
+        "message": message,
         "language": row.language,
     }
 
