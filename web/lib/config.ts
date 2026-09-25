@@ -119,6 +119,38 @@ export type CaptionStyleTokens = {
   words_per_line: number;
 };
 
+// KAN-99: the admin Jobs panel. Templates carry {attempt}/{credits}/{cost}/{hours}.
+export type AdminCopy = {
+  jobs_title: string;
+  jobs_lead: string;
+  not_signed_in: string;
+  not_admin: string;
+  request_failed: string;
+  empty: string;
+  column_kind: string;
+  column_status: string;
+  column_attempt: string;
+  column_account: string;
+  column_queued: string;
+  column_took: string;
+  column_cost: string;
+  column_error: string;
+  retry: string;
+  retried: string;
+  refund: string;
+  refunded: string;
+  refund_done: string;
+  refund_already: string;
+  refund_note: string;
+  retry_not_failed: string;
+  retry_kind_unsupported: string;
+  refund_not_finished: string;
+  cost_title: string;
+  cost_measured_template: string;
+  cost_modelled_template: string;
+  cost_no_data: string;
+};
+
 export type SourceVideoLanguageCopy = {
   label: string;
   detected_note: string;
@@ -143,6 +175,10 @@ export type AppConfig = {
     analysis: AnalysisCopy;
     source_video_language: SourceVideoLanguageCopy;
     review: ReviewCopy;
+    admin: AdminCopy;
+  };
+  admin: {
+    modelled_cost_per_source_hour_microcents: number;
   };
   review: {
     suggestion_count: number;

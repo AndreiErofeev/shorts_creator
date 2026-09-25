@@ -46,3 +46,5 @@ htmlcov/
 
 # Prototypes
 prototypes/
+# Admin allowlist (KAN-99): admin emails never enter git history
+admins.local.toml
