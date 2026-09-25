@@ -123,7 +123,10 @@ export function UploadForm({
         method: "POST",
       });
       if (!completeResponse.ok) {
-        setError(copy.upload_failed);
+        // 409 = import attempts exhausted (KAN-112); detail is copy.import_attempts_exhausted.
+        setError(
+          completeResponse.status === 409 ? copy.import_attempts_exhausted : copy.upload_failed
+        );
         setStage("error");
         return;
       }

@@ -27,7 +27,8 @@ from vidrezo.domain.invite_link import (
     InviteLinkExhaustedOrExpired,
     UnknownInviteLink,
 )
-from vidrezo.domain.jobs import JobStatus
+from vidrezo.domain.jobs import JobKind, JobStatus
+from vidrezo.domain.source_video import LatestImport
 
 
 def hash_token(token: str) -> str:
@@ -425,6 +426,16 @@ def latest_job_for(
         (reference_type, reference_id),
     ).fetchone()
     return LatestJobRow(kind=row[0], status=row[1]) if row else None
+
+
+def latest_import_for(conn: Connection, *, source_video_id: UUID) -> LatestImport | None:
+    """Status and attempt of this Source Video's latest import Job (KAN-112's cap)."""
+    row = conn.execute(
+        "SELECT status, attempt FROM job WHERE kind = %s AND idempotency_key = %s"
+        " ORDER BY attempt DESC LIMIT 1",
+        (JobKind.IMPORT, str(source_video_id)),
+    ).fetchone()
+    return LatestImport(status=row[0], attempt=row[1]) if row else None
 
 
 def retention_for_account(conn: Connection, *, account_id: UUID) -> tuple[int, int] | None:
