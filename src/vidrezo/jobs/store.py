@@ -58,14 +58,17 @@ def take_stale_queued(
     """Stamp and return queued Jobs whose last enqueue is older than `older_than`.
 
     Only `queued` rows qualify: running and terminal attempts are never touched. SKIP
-    LOCKED lets two concurrent sweeps split the work instead of both taking it.
+    LOCKED lets two concurrent sweeps split the work instead of both taking it. Any
+    path that returns a Job to `queued` must refresh `queued_at` or `reenqueued_at`,
+    or the next sweep re-sends it at once and skips its backoff.
     """
     rows = conn.execute(
-        "UPDATE job SET reenqueued_at = %s WHERE id IN ("
+        "WITH picked AS MATERIALIZED ("
         " SELECT id FROM job WHERE status = %s AND kind = ANY(%s)"
         " AND COALESCE(reenqueued_at, queued_at) <= %s"
         " ORDER BY queued_at LIMIT %s FOR UPDATE SKIP LOCKED"
-        ") RETURNING id, kind",
-        (now, JobStatus.QUEUED, list(kinds), now - older_than, limit),
+        ") UPDATE job SET reenqueued_at = %s FROM picked WHERE job.id = picked.id"
+        " RETURNING job.id, job.kind",
+        (JobStatus.QUEUED, list(kinds), now - older_than, limit, now),
     ).fetchall()
     return [(row[0], row[1]) for row in rows]
