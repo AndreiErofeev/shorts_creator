@@ -5,6 +5,7 @@ idempotent whole-Analysis refund. The admin is whoever's address is in the allow
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 
+import psycopg
 import pytest
 
 from tests.fakes import _fixture_raw_candidate
@@ -89,6 +90,22 @@ def _refund(admin_client, analysis_id: str, **body):
     return admin_client.post(f"/admin/analyses/{analysis_id}/refund", json=body or None)
 
 
+def _incomplete_upload(client, blob_store) -> dict:
+    """An upload whose finalize always fails: S3 holds two of its three parts."""
+    part_size = 8 * 1024 * 1024
+    created = client.post(
+        "/source-videos",
+        json={
+            "kind": "upload",
+            "filename": "a.mp4",
+            "declared_bytes": part_size * 2 + 1000,
+            "rights_attested": True,
+        },
+    ).json()
+    blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1, 2])
+    return created
+
+
 ADMIN_CONTRACTS = [
     ("get", "/admin/jobs"),
     ("get", "/admin/job-costs"),
@@ -126,6 +143,15 @@ class TestNoCreatorReachesAnAdminContract:
 
         assert ADMIN not in body.lower()
         assert "allowlist" not in body
+
+    def test_allowlist_entries_match_despite_surrounding_whitespace_and_case(
+        self, second_client, admins_file, make_account, sign_in_token
+    ):
+        admins_file.write_text('emails = ["  Boss@Example.com\t "]\n', encoding="utf-8")
+        make_account(ADMIN)
+        second_client.post("/auth/session", json={"token": sign_in_token(ADMIN)})
+
+        assert second_client.get("/admin/jobs").status_code == 200
 
 
 class TestJobsList:
@@ -205,6 +231,39 @@ class TestCostPerSourceHour:
         totals = second_client.get("/admin/job-costs").json()["totals"]
 
         assert totals["cost_per_source_hour_microcents"] is None
+
+    def test_hours_count_once_per_analysis_a_creator_started_not_per_source_video(
+        self, analyze, client, drain, second_client, admin
+    ):
+        _account_id, source_video_id, _first = analyze()
+        again = client.post(
+            f"/source-videos/{source_video_id}/analysis/confirm",
+            json={"preset": "standard", "lo_seconds": 40, "hi_seconds": 180, "candidate_count": 5},
+        )
+        assert again.status_code == 201
+        drain()
+
+        totals = second_client.get("/admin/job-costs").json()["totals"]
+
+        assert totals["source_seconds"] == TEN_MINUTES * 2
+        assert totals["cost_per_source_hour_microcents"] == round(
+            totals["vendor_cost_microcents"] / (TEN_MINUTES * 2 / 3600)
+        )
+
+    def test_a_retry_adds_no_hours_it_reuses_the_transcript(
+        self, analyze, drain, second_client, admin, segmentation
+    ):
+        _finds_nothing(segmentation)
+        analyze()
+        drain()
+        _finds_one(segmentation)
+        [failed] = _jobs(second_client, "analysis")
+        second_client.post(f"/admin/jobs/{failed['id']}/retry")
+        drain()
+
+        assert second_client.get("/admin/job-costs").json()["totals"]["source_seconds"] == (
+            TEN_MINUTES
+        )
 
 
 class TestRetry:
@@ -327,6 +386,57 @@ class TestRetry:
 
         assert response.status_code == 404
 
+    def test_an_analysis_job_whose_analysis_is_gone_is_404_not_500(
+        self, analyze, drain, second_client, admin, segmentation, clean_database, config
+    ):
+        _finds_nothing(segmentation)
+        _account_id, _sv, analysis_id = analyze()
+        drain()
+        [failed] = _jobs(second_client, "analysis")
+        with clean_database.connection() as conn:
+            conn.execute("DELETE FROM analysis WHERE id = %s", (analysis_id,))
+
+        response = second_client.post(f"/admin/jobs/{failed['id']}/retry")
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == config.public["copy"]["admin"]["retry_target_gone"]
+
+    def test_an_import_job_whose_source_video_is_gone_is_404_not_500(
+        self, client, sign_in_as, blob_store, drain, second_client, admin, clean_database
+    ):
+        sign_in_as(CREATOR)
+        created = _incomplete_upload(client, blob_store)
+        client.post(f"/source-videos/{created['id']}/complete")
+        drain()
+        [failed] = _jobs(second_client, "import")
+        with clean_database.connection() as conn:
+            conn.execute("DELETE FROM source_video WHERE id = %s", (created["id"],))
+
+        response = second_client.post(f"/admin/jobs/{failed['id']}/retry")
+
+        assert response.status_code == 404
+        assert _jobs(second_client, "import") == [
+            {**failed, "source_video_id": None, "account_email": None}
+        ]
+
+    def test_the_admin_retries_an_import_past_the_creator_s_attempt_cap(
+        self, client, sign_in_as, blob_store, drain, second_client, admin, config
+    ):
+        """KAN-112's cap binds the creator's /complete; the admin is an explicit override."""
+        config.server["source_video"]["max_import_attempts"] = 1
+        sign_in_as(CREATOR)
+        created = _incomplete_upload(client, blob_store)
+        client.post(f"/source-videos/{created['id']}/complete")
+        drain()
+
+        refused = client.post(f"/source-videos/{created['id']}/complete")
+        [failed] = _jobs(second_client, "import")
+        retried = second_client.post(f"/admin/jobs/{failed['id']}/retry")
+
+        assert refused.status_code == 409
+        assert retried.status_code == 201
+        assert retried.json()["attempt"] == 2
+
 
 class TestRefund:
     def test_a_successful_analysis_is_refunded_once_in_full_by_the_admin(
@@ -410,3 +520,32 @@ class TestRefund:
         response = _refund(second_client, "00000000-0000-0000-0000-000000000000")
 
         assert response.status_code == 404
+
+
+class TestNoPartialRefundReachesTheLedger:
+    def test_the_database_refuses_a_refund_that_is_not_the_whole_charge(
+        self, analyze, drain, clean_database, ports, config
+    ):
+        account_id, _sv, analysis_id = analyze()
+        drain()
+
+        for amount in (PRICE - 1, PRICE + 1):
+            with clean_database.connection() as conn:
+                conn.autocommit = False
+                with pytest.raises(psycopg.errors.DatabaseError) as refused:
+                    api_store.insert_credit_entry(
+                        conn,
+                        account_id=account_id,
+                        kind="refund",
+                        amount=amount,
+                        actor="admin:ops",
+                        reference_type="analysis",
+                        reference_id=UUID(analysis_id),
+                        note="partial",
+                        now=ports.clock.now(),
+                        config=config,
+                    )
+                assert refused.value.sqlstate == "VR003"
+                conn.rollback()
+
+        assert [e for e in _ledger(clean_database, account_id) if e[0] == "refund"] == []

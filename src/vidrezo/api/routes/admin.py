@@ -78,17 +78,17 @@ def job_costs(
     _admin: UUID = Depends(get_current_admin),
 ) -> dict[str, Any]:
     """Cost per Job (all its attempts), and the measured cost per source hour: every Job's
-    cost on the Source Videos that were analysed, over those Source Videos' hours."""
+    cost on analysed Source Videos, over the source hours of every non-retry Analysis."""
     with pool.connection() as conn:
         rows = store.job_costs(conn)
+        seconds = store.analysed_source_seconds(conn)
 
     analysed = {
-        row.source_video_id: row.source_seconds or 0.0
+        row.source_video_id
         for row in rows
         if row.kind == JobKind.ANALYSIS and row.source_video_id is not None
     }
     spent = sum(row.vendor_cost_microcents for row in rows if row.source_video_id in analysed)
-    seconds = sum(analysed.values())
     return {
         "jobs": [
             {
@@ -127,10 +127,12 @@ def retry_job(
     with pool.connection() as conn:
         job = store.get_job(conn, job_id=job_id)
         if job is None:
-            raise HTTPException(status_code=404, detail="Job not found")
+            raise HTTPException(status_code=404, detail=copy["job_not_found"])
         if job.kind not in REPLAYABLE_KINDS:
             raise HTTPException(status_code=409, detail=copy["retry_kind_unsupported"])
         latest = store.latest_attempt_of(conn, job=job)
+        if not _retry_target_exists(conn, job=job):
+            raise HTTPException(status_code=404, detail=copy["retry_target_gone"])
     if job.status != JobStatus.FAILED:
         raise HTTPException(status_code=409, detail=copy["retry_not_failed"])
     if latest.id != job.id:
@@ -151,6 +153,7 @@ def retry_job(
             retried = store.latest_attempt_of(conn, job=job)
         return _retry_view(retried, credits_charged=result["credits_charged"])
 
+    # No max_attempt: the admin is an explicit override of KAN-112's creator import cap.
     with pool.connection() as conn:
         new_job_id = store.insert_job(
             conn,
@@ -164,6 +167,18 @@ def retry_job(
         retried = store.get_job(conn, job_id=new_job_id)
     ports.queue.enqueue({"job_id": str(new_job_id), "kind": str(job.kind)})
     return _retry_view(retried, credits_charged=0)
+
+
+def _retry_target_exists(conn, *, job: store.JobRow) -> bool:
+    if job.kind == JobKind.ANALYSIS:
+        analysis = store.get_analysis(conn, analysis_id=job.reference_id)
+        source_video_id = analysis.source_video_id if analysis is not None else None
+    else:
+        source_video_id = UUID(job.payload["source_video_id"])
+    return (
+        source_video_id is not None
+        and store.get_source_video(conn, source_video_id=source_video_id) is not None
+    )
 
 
 def _retry_view(job: store.JobRow, *, credits_charged: int) -> dict[str, Any]:
@@ -199,7 +214,7 @@ def refund_analysis(
     with pool.connection() as conn, conn.transaction():
         analysis = store.get_analysis(conn, analysis_id=analysis_id)
         if analysis is None:
-            raise HTTPException(status_code=404, detail="Analysis not found")
+            raise HTTPException(status_code=404, detail=copy["analysis_not_found"])
         if analysis.state == AnalysisState.CONFIRMED:
             raise HTTPException(status_code=409, detail=copy["refund_not_finished"])
         refunded = store.refund_analysis_in_full(

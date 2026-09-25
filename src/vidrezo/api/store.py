@@ -1343,6 +1343,16 @@ def refund_analysis_in_full(
     return row is not None
 
 
+def analysed_source_seconds(conn: Connection) -> float:
+    """Source seconds per Analysis a creator started, retries excluded: a retry reuses its
+    predecessor's transcript, so its hours were already counted."""
+    return conn.execute(
+        "SELECT COALESCE(sum(source_video.duration_seconds), 0)::float8 FROM analysis"
+        " JOIN source_video ON source_video.id = analysis.source_video_id"
+        " WHERE analysis.retry_of IS NULL",
+    ).fetchone()[0]
+
+
 def analysis_charge_amount(conn: Connection, *, analysis_id: UUID) -> int:
     row = conn.execute(
         "SELECT -amount FROM credit_entry"
