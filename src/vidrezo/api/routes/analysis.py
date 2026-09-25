@@ -383,10 +383,14 @@ def list_candidates(
             raise HTTPException(status_code=404, detail="Analysis not found")
         rows = store.candidates_for_analysis(conn, analysis_id=analysis_id)
         failure = _failure_view(conn, analysis=analysis, config=config)
-        words_by_chunk = {
-            chunk.chunk_index: chunk.words
-            for chunk in store.transcript_chunks(conn, analysis_id=analysis_id)
-        }
+        words_by_chunk = (
+            {
+                chunk.chunk_index: chunk.words
+                for chunk in store.transcript_chunks(conn, analysis_id=analysis_id)
+            }
+            if rows
+            else {}
+        )
 
     candidates = [
         _candidate_view(row, config=config, words=_words_within(row, words_by_chunk))
@@ -449,8 +453,10 @@ def _suggestion(
     analysis: store.AnalysisRow, candidates: list[dict[str, Any]], *, config: Config
 ) -> dict[str, Any] | None:
     """The guided state's one suggested action -- keep the top N by rank -- offered only
-    while nothing has been decided yet; the first Keep or Skip ends it."""
-    if analysis.state != AnalysisState.SUCCEEDED or not candidates:
+    while nothing has been decided yet; the first Keep or Skip ends it. Offered as soon as
+    Candidates exist, without waiting for the Analysis to settle: they are committed in
+    one transaction and an Analysis with any Candidate always settles succeeded."""
+    if analysis.state == AnalysisState.FAILED or not candidates:
         return None
     if any(c["state"] != CandidateState.PROPOSED for c in candidates):
         return None

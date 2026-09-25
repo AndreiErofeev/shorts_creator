@@ -110,9 +110,12 @@ export type CaptionStyleTokens = {
   outline_color: string;
   outline_ratio: number;
   box_color: string;
+  box_padding_em: number;
+  box_radius_em: number;
   highlight_mode: "none" | "word";
   highlight_color: string;
   uppercase: boolean;
+  line_height: number;
   words_per_line: number;
 };
 

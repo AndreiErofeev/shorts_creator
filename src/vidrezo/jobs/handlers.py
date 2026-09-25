@@ -22,6 +22,7 @@ from vidrezo.engine import source_video as source_video_engine
 from vidrezo.ports import (
     Ports,
     PreviewProxyEncode,
+    PreviewProxyFailed,
     PreviewProxySpec,
     SourceFetchRefused,
     Word,
@@ -182,16 +183,14 @@ def handle_analysis(context: JobContext) -> None:
     proxy = _start_preview_proxy(context, source_video)
     try:
         _transcribe_and_segment(context, analysis, source_video)
-    except BaseException:
+        if proxy is not None:
+            _finish_preview_proxy(context, source_video, analysis, proxy)
+    finally:
         if proxy is not None:
             proxy.cancel()
-        raise
-    if proxy is not None:
-        _finish_preview_proxy(context, source_video, proxy)
 
 
-def _preview_proxy_key(source_video: api_store.SourceVideoRow) -> str:
-    return f"preview-proxies/{source_video.id}.mp4"
+PREVIEW_PROXY_CONTENT_TYPE = "video/mp4"
 
 
 def _start_preview_proxy(
@@ -203,16 +202,24 @@ def _start_preview_proxy(
     if source_video.preview_proxy_key is not None:
         return None
     preview = context.config.setting("preview")
+    max_encode_seconds = (
+        preview["max_encode_floor_seconds"]
+        + source_video.duration_seconds * preview["max_encode_seconds_per_source_second"]
+    )
     try:
         return context.ports.media.start_preview_proxy(
             source_video.blob_key,
-            proxy_key=_preview_proxy_key(source_video),
             spec=PreviewProxySpec(
                 width=preview["width"],
                 height=preview["height"],
                 video_bitrate_bps=preview["video_bitrate_bps"],
                 audio_bitrate_bps=preview["audio_bitrate_bps"],
                 gop_seconds=preview["gop_seconds"],
+                x264_preset=preview["x264_preset"],
+                audio_channels=preview["audio_channels"],
+                bufsize_multiplier=preview["bufsize_multiplier"],
+                input_stall_timeout_seconds=preview["input_stall_timeout_seconds"],
+                max_encode_seconds=max_encode_seconds,
             ),
         )
     except Exception:
@@ -221,17 +228,39 @@ def _start_preview_proxy(
 
 
 def _finish_preview_proxy(
-    context: JobContext, source_video: api_store.SourceVideoRow, proxy: PreviewProxyEncode
+    context: JobContext,
+    source_video: api_store.SourceVideoRow,
+    analysis: api_store.AnalysisRow,
+    proxy: PreviewProxyEncode,
 ) -> None:
+    """Only the encode's own failure or timeout means "preview unavailable"; anything else
+    out of `wait` (a heartbeat error) propagates like any other handler error. Each
+    Analysis uploads under its own key and the set-once write picks the winner, so a proxy
+    already being range-read is never overwritten."""
     try:
         proxy.wait(heartbeat=context.heartbeat)
-    except Exception:
+    except PreviewProxyFailed:
         log.warning("preview proxy failed for %s", source_video.id, exc_info=True)
         return
-    api_store.record_preview_proxy(
-        context.conn, source_video_id=source_video.id, key=_preview_proxy_key(source_video)
-    )
-    context.conn.commit()
+    conn = context.conn
+    current = api_store.get_source_video(conn, source_video_id=source_video.id)
+    conn.commit()
+    if current.preview_proxy_key is not None:
+        return
+    key = f"preview-proxies/{source_video.id}/{analysis.id}.mp4"
+    try:
+        with proxy.open() as output:
+            context.ports.blob_store.put(key, output, content_type=PREVIEW_PROXY_CONTENT_TYPE)
+    except Exception:
+        log.warning("preview proxy upload failed for %s", source_video.id, exc_info=True)
+        return
+    recorded = api_store.record_preview_proxy(conn, source_video_id=source_video.id, key=key)
+    conn.commit()
+    if not recorded:
+        try:
+            context.ports.blob_store.delete(key)
+        except Exception:
+            log.warning("could not delete unused preview proxy %s", key, exc_info=True)
 
 
 def _transcribe_and_segment(

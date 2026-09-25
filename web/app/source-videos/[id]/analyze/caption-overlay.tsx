@@ -59,14 +59,14 @@ export function CaptionOverlay({
           fontFamily: tokens.font_family,
           fontWeight: tokens.font_weight,
           fontSize: tokens.font_size_ratio * height,
-          lineHeight: 1.2,
+          lineHeight: tokens.line_height,
           color: tokens.text_color,
           textTransform: tokens.uppercase ? "uppercase" : undefined,
           WebkitTextStroke: outline,
           paintOrder: "stroke fill",
           background: tokens.box_color || undefined,
-          padding: tokens.box_color ? "0.1em 0.35em" : undefined,
-          borderRadius: tokens.box_color ? "0.2em" : undefined,
+          padding: tokens.box_color ? `${tokens.box_padding_em}em` : undefined,
+          borderRadius: tokens.box_color ? `${tokens.box_radius_em}em` : undefined,
         }}
       >
         {line.words.map((word, index) => {

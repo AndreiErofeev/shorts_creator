@@ -36,7 +36,7 @@ class UploadPart:
 
 
 class BlobStore(Protocol):
-    def put(self, key: str, source: BinaryIO) -> None: ...
+    def put(self, key: str, source: BinaryIO, *, content_type: str | None = None) -> None: ...
 
     def get(self, key: str) -> bytes: ...
 
@@ -77,7 +77,7 @@ class S3BlobStore:
     multipart_chunksize_bytes: int = 8 * 1024 * 1024
     max_concurrency: int = 10
 
-    def put(self, key: str, source: BinaryIO) -> None:
+    def put(self, key: str, source: BinaryIO, *, content_type: str | None = None) -> None:
         # KAN-116: upload_fileobj (s3transfer's managed transfer), not put_object — a
         # single put_object PUT is capped at S3's 5 GiB per-request ceiling, exactly the
         # Source Video ceiling this stores, so a full-size import would sit right at that
@@ -99,7 +99,10 @@ class S3BlobStore:
             multipart_chunksize=self.multipart_chunksize_bytes,
             max_concurrency=self.max_concurrency,
         )
-        self.client.upload_fileobj(source, self.bucket, key, Config=transfer_config)
+        extra_args = {"ContentType": content_type} if content_type else None
+        self.client.upload_fileobj(
+            source, self.bucket, key, ExtraArgs=extra_args, Config=transfer_config
+        )
 
     def get(self, key: str) -> bytes:
         return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()

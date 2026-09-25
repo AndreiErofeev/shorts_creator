@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import type { CaptionStyleTokens, ReviewCopy } from "@/lib/config";
 import { CandidatePlayer } from "./candidate-player";
 import type { TimedWord } from "./caption-overlay";
@@ -31,6 +32,7 @@ export function CandidateRow({
   captionTokens,
   disabled,
   onDecide,
+  onPreviewError,
 }: {
   candidate: Candidate;
   words: TimedWord[];
@@ -42,7 +44,27 @@ export function CandidateRow({
   captionTokens: CaptionStyleTokens | null;
   disabled: boolean;
   onDecide: (state: CandidateState) => void;
+  onPreviewError: (url: string) => void;
 }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  // Another row started playing, or preview was withdrawn: this one stops.
+  useEffect(() => {
+    if (!playing) videoRef.current?.pause();
+  }, [playing]);
+
+  function togglePlay() {
+    const video = videoRef.current;
+    if (video && !playing) {
+      if (video.currentTime >= candidate.end_seconds || video.currentTime < candidate.start_seconds) {
+        video.currentTime = candidate.start_seconds;
+      }
+      // Inside the click, so the browser treats it as user-initiated playback.
+      video.play().catch(() => undefined);
+    }
+    onTogglePlay();
+  }
+
   const kept = candidate.state === "kept";
   const skipped = candidate.state === "rejected";
   const button = "rounded-lg border px-3 py-1.5 text-sm disabled:opacity-50";
@@ -57,19 +79,22 @@ export function CandidateRow({
       </div>
       <p className="mt-1 text-sm text-neutral-600">{candidate.reason}</p>
 
-      {playing && previewUrl && (
+      {previewUrl && (
         <CandidatePlayer
+          videoRef={videoRef}
           url={previewUrl}
           start={candidate.start_seconds}
           end={candidate.end_seconds}
+          visible={playing}
           words={words}
           captionTokens={captionTokens}
+          onError={onPreviewError}
         />
       )}
 
       <div className="mt-3 flex flex-wrap gap-2">
         {previewUrl && (
-          <button type="button" onClick={onTogglePlay} className={`${button} border-neutral-300`}>
+          <button type="button" onClick={togglePlay} className={`${button} border-neutral-300`}>
             {playing ? copy.stop : copy.play}
           </button>
         )}

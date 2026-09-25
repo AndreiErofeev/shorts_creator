@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AnalysisCopy, AppConfig, ReviewCopy } from "@/lib/config";
 import type { TimedWord } from "./caption-overlay";
 import { CandidateRow, type Candidate, type CandidateState } from "./candidate-row";
@@ -62,6 +62,10 @@ export function CandidatesList({
   const [captionStyle, setCaptionStyle] = useState(() => Object.keys(captionStyles)[0] ?? "");
   const [updateFailed, setUpdateFailed] = useState(false);
   const [saving, setSaving] = useState(false);
+  // Decisions saved in this session win over any poll that resolves after them.
+  const [overrides, setOverrides] = useState<Record<string, CandidateState>>({});
+  const [previewBroken, setPreviewBroken] = useState(false);
+  const refreshedUrl = useRef<string | null>(null);
 
   // A retry swaps in a new analysisId: start its read from scratch.
   useEffect(() => {
@@ -71,7 +75,38 @@ export function CandidatesList({
     setRetryFailed(false);
     setPlayingId(null);
     setUpdateFailed(false);
+    setOverrides({});
+    setPreviewBroken(false);
+    refreshedUrl.current = null;
   }, [analysisId]);
+
+  async function readCandidates(): Promise<CandidatesResponse | null> {
+    const response = await fetch(
+      `/api/source-videos/${sourceVideoId}/analysis/${analysisId}/candidates`
+    );
+    return response.ok ? ((await response.json()) as CandidatesResponse) : null;
+  }
+
+  // A proxy URL that stops playing (usually an expired signature) is re-signed once by
+  // re-reading the list; if the fresh URL fails too, preview is stated unavailable.
+  async function handlePreviewError(failedUrl: string) {
+    if (failedUrl === refreshedUrl.current) {
+      setPreviewBroken(true);
+      return;
+    }
+    try {
+      const body = await readCandidates();
+      const url = body?.preview.status === "ready" ? body.preview.url : null;
+      if (body && url && url !== failedUrl) {
+        refreshedUrl.current = url;
+        setData((current) => current && { ...current, preview: body.preview });
+        return;
+      }
+    } catch {
+      // falls through
+    }
+    setPreviewBroken(true);
+  }
 
   async function setState(candidateIds: string[], state: CandidateState) {
     setSaving(true);
@@ -99,16 +134,7 @@ export function CandidatesList({
     );
     if (saved.size < candidateIds.length) setUpdateFailed(true);
     if (saved.size === 0) return;
-    // Mirrors the server: the first decision ends the guided suggestion.
-    setData((current) =>
-      current && {
-        ...current,
-        suggestion: null,
-        candidates: current.candidates.map((c) =>
-          saved.has(c.id) ? { ...c, state: saved.get(c.id)! } : c
-        ),
-      }
-    );
+    setOverrides((current) => ({ ...current, ...Object.fromEntries(saved) }));
   }
 
   async function retry() {
@@ -133,8 +159,8 @@ export function CandidatesList({
     if (settled) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
-    // D13 fix 5: a run of consecutive failures across either fetch (network error, or
-    // a non-OK response) -- a single success on the candidates fetch resets it. Once
+    // D13 fix 5: a run of consecutive failed reads (network error, or a non-OK
+    // response) -- a single success resets it. Once
     // it reaches maxPollAttempts, the loop stops and shows copy.candidates_poll_failed
     // instead of retrying silently forever with nothing rendered.
     let consecutiveFailures = 0;
@@ -142,13 +168,15 @@ export function CandidatesList({
     async function poll() {
       let failed = false;
       try {
-        const response = await fetch(
-          `/api/source-videos/${sourceVideoId}/analysis/${analysisId}/candidates`
-        );
-        if (response.ok) {
-          const body = (await response.json()) as CandidatesResponse;
+        const body = await readCandidates();
+        if (body) {
           if (cancelled) return;
-          setData(body);
+          // Keep a URL the player already holds: swapping src would restart playback.
+          setData((current) =>
+            current?.preview.status === "ready" && body.preview.status === "ready"
+              ? { ...body, preview: current.preview }
+              : body
+          );
           consecutiveFailures = 0;
           if (body.state !== "confirmed") {
             setSettled(true);
@@ -190,6 +218,16 @@ export function CandidatesList({
 
   if (data === null) return null;
 
+  // Mirrors the server: the first decision ends the guided suggestion.
+  const decided = Object.keys(overrides).length > 0;
+  const suggestion = decided ? null : data.suggestion;
+  const candidates = data.candidates.map((c) =>
+    c.id in overrides ? { ...c, state: overrides[c.id] } : c
+  );
+  const previewUrl =
+    !previewBroken && data.preview.status === "ready" ? data.preview.url : null;
+  const previewNote = previewBroken ? reviewCopy.preview_unavailable : data.preview.note;
+
   return (
     <div className="mt-8 flex flex-col gap-3">
       <h2 className="text-lg font-semibold">{copy.candidates_title}</h2>
@@ -215,19 +253,19 @@ export function CandidatesList({
       {!data.failure && settled && data.candidates.length === 0 && (
         <p className="text-sm text-neutral-600">{copy.candidates_empty}</p>
       )}
-      {data.suggestion && (
+      {suggestion && (
         <div className="flex flex-col gap-2 rounded-lg border border-neutral-900 p-4">
           <p className="font-medium">{reviewCopy.suggestion_title}</p>
           <p className="text-sm text-neutral-600">
-            {reviewCopy.suggestion_body.replace("{count}", String(data.suggestion.count))}
+            {reviewCopy.suggestion_body.replace("{count}", String(suggestion.count))}
           </p>
           <button
             type="button"
             disabled={saving}
-            onClick={() => setState(data.suggestion!.candidate_ids, "kept")}
+            onClick={() => setState(suggestion.candidate_ids, "kept")}
             className="self-start rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
           >
-            {reviewCopy.suggestion_cta.replace("{count}", String(data.suggestion.count))}
+            {reviewCopy.suggestion_cta.replace("{count}", String(suggestion.count))}
           </button>
         </div>
       )}
@@ -261,8 +299,8 @@ export function CandidatesList({
             </button>
             <p className="text-xs text-neutral-500">{reviewCopy.rerun_placeholder}</p>
           </div>
-          {data.preview.note && <p className="text-sm text-neutral-600">{data.preview.note}</p>}
-          {data.preview.status === "ready" && (
+          {previewNote && <p className="text-sm text-neutral-600">{previewNote}</p>}
+          {previewUrl && (
             <div className="flex flex-wrap items-center gap-3 text-sm">
               <label className="flex items-center gap-2">
                 <input
@@ -292,14 +330,14 @@ export function CandidatesList({
           )}
           {updateFailed && <p className="text-sm text-red-600">{reviewCopy.update_failed}</p>}
           <ul className="flex flex-col gap-3">
-            {data.candidates.map((candidate) => (
+            {candidates.map((candidate) => (
               <CandidateRow
                 key={candidate.id}
                 candidate={candidate}
                 words={candidate.words}
                 tierLabel={copy.tier_labels[candidate.tier] ?? candidate.tier}
                 copy={reviewCopy}
-                previewUrl={data.preview.status === "ready" ? data.preview.url : null}
+                previewUrl={previewUrl}
                 playing={playingId === candidate.id}
                 onTogglePlay={() =>
                   setPlayingId((current) => (current === candidate.id ? null : candidate.id))
@@ -307,6 +345,7 @@ export function CandidatesList({
                 captionTokens={captionsOn ? captionStyles[captionStyle] ?? null : null}
                 disabled={saving}
                 onDecide={(state) => setState([candidate.id], state)}
+                onPreviewError={handlePreviewError}
               />
             ))}
           </ul>

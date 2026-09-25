@@ -60,9 +60,7 @@ class ApiHasNoMedia(Media):
     ) -> list[SceneCutWindow]:
         raise RuntimeError("the API must not detect scene cuts; an Analysis Job does")
 
-    def start_preview_proxy(
-        self, key: str, *, proxy_key: str, spec: PreviewProxySpec
-    ) -> PreviewProxyEncode:
+    def start_preview_proxy(self, key: str, *, spec: PreviewProxySpec) -> PreviewProxyEncode:
         raise RuntimeError("the API must not encode a preview proxy; an Analysis Job does")
 
 

@@ -1,10 +1,13 @@
 """KAN-98: the review screen's API -- Keep/Skip, the guided suggestion, and in-place
 preview off one proxy per Source Video (ADR 0005)."""
 
+import io
+
 import pytest
 
 from tests.test_segmentation import _spaced_candidate_words
 from tests.test_transcription import _ready_source_video
+from vidrezo.ports.blob_store import S3BlobStore
 from vidrezo.ports.segmentation import RawCandidate, SegmentationResult
 
 SOURCE_SECONDS = 1200
@@ -68,6 +71,10 @@ def _read(client, source_video_id: str, analysis_id: str) -> dict:
     response = client.get(f"/source-videos/{source_video_id}/analysis/{analysis_id}/candidates")
     assert response.status_code == 200
     return response.json()
+
+
+def _proxy_keys(blob_store) -> list[str]:
+    return [key for key in blob_store.objects if key.startswith("preview-proxies/")]
 
 
 def _set_state(client, source_video_id: str, analysis_id: str, candidate_id: str, state: str):
@@ -212,6 +219,21 @@ class TestGuidedSuggestion:
 
         assert _read(client, source_video_id, analysis_id)["suggestion"] is None
 
+    def test_the_suggestion_does_not_wait_for_the_proxy(
+        self, reviewable, client, media, drain, config
+    ):
+        ids: list[str] = []
+        seen = []
+        media.on_preview_wait = lambda: seen.append(_read(client, *ids))
+        ids.extend(reviewable(5, drain_it=False))
+
+        drain()
+
+        [mid_analysis] = seen
+        assert mid_analysis["state"] == "confirmed"
+        assert mid_analysis["preview"]["status"] == "pending"
+        assert mid_analysis["suggestion"]["count"] == config.public["review"]["suggestion_count"]
+
     def test_accepting_the_suggestion_keeps_exactly_those_candidates(self, reviewable, client):
         source_video_id, analysis_id = reviewable(5)
         suggestion = _read(client, source_video_id, analysis_id)["suggestion"]
@@ -239,10 +261,15 @@ class TestPreviewProxy:
         spec = config.setting("preview")
         assert (call["width"], call["height"]) == (spec["width"], spec["height"]) == (854, 480)
         assert call["gop_seconds"] == spec["gop_seconds"]
-        assert call["proxy_key"] in blob_store.objects
+        assert call["max_encode_seconds"] == (
+            spec["max_encode_floor_seconds"]
+            + SOURCE_SECONDS * spec["max_encode_seconds_per_source_second"]
+        )
+        [proxy_key] = _proxy_keys(blob_store)
+        assert blob_store.content_types[proxy_key] == "video/mp4"
         assert body["preview"]["status"] == "ready"
         assert body["preview"]["url"] == blob_store.signed_download_url(
-            call["proxy_key"], expires_in=spec["url_expires_in_seconds"]
+            proxy_key, expires_in=spec["url_expires_in_seconds"]
         )
 
     def test_every_analysis_of_one_source_video_shares_its_proxy(
@@ -298,13 +325,51 @@ class TestPreviewProxy:
         transcription.fail_on_calls = {1}
         source_video_id, analysis_id = reviewable()
         assert _read(client, source_video_id, analysis_id)["state"] == "failed"
-        assert media.preview_proxy_cancelled == [media.preview_proxy_calls[0]["proxy_key"]]
+        assert media.preview_proxy_abandoned == 1
 
         retried = client.post(f"/source-videos/{source_video_id}/analysis/{analysis_id}/retry")
         drain()
 
         preview = _read(client, source_video_id, retried.json()["analysis_id"])["preview"]
         assert preview["status"] == "ready"
+
+    def test_a_heartbeat_failure_while_awaiting_the_encode_is_not_swallowed(
+        self, reviewable, client, media, queue, blob_store
+    ):
+        def sqs_starts_refusing():
+            queue.extend_visibility_raises = True
+
+        media.on_preview_wait = sqs_starts_refusing
+        media.preview_proxy_heartbeats = 1
+
+        source_video_id, analysis_id = reviewable()
+
+        assert len(queue.dead_lettered) == 1
+        assert media.preview_proxy_abandoned == 1
+        assert _proxy_keys(blob_store) == []
+        assert _read(client, source_video_id, analysis_id)["preview"]["status"] == "unavailable"
+
+    def test_an_analysis_that_finishes_second_never_replaces_the_recorded_proxy(
+        self, reviewable, client, media, blob_store, drain
+    ):
+        source_video_id, first_analysis_id = reviewable(drain_it=False)
+        second = []
+
+        def a_second_analysis_runs_to_completion_meanwhile():
+            if not second:
+                second.append(_confirm(client, source_video_id, candidate_count=10))
+                drain()
+
+        media.on_preview_wait = a_second_analysis_runs_to_completion_meanwhile
+        drain()
+        [second_analysis_id] = second
+
+        first = _read(client, source_video_id, first_analysis_id)["preview"]
+        second = _read(client, source_video_id, second_analysis_id)["preview"]
+        assert len(media.preview_proxy_calls) == 2
+        [proxy_key] = _proxy_keys(blob_store)
+        assert first == second
+        assert first["url"].startswith(f"https://fake-s3/{proxy_key}?")
 
 
 class TestCaptionPreviewInputs:
@@ -331,7 +396,8 @@ class TestCaptionPreviewInputs:
         assert set(styles) == {"plain", "highlight", "boxed"}
         for tokens in styles.values():
             assert {"font_family", "font_size_ratio", "position", "text_color",
-                    "highlight_mode", "words_per_line"} <= set(tokens)
+                    "highlight_mode", "words_per_line", "line_height", "box_padding_em",
+                    "box_radius_em"} <= set(tokens)
         assert set(body["copy"]["review"]["caption_style_labels"]) == set(styles)
 
 
@@ -351,3 +417,19 @@ class TestReviewConfigContract:
 
         assert "preview" not in body
 
+
+
+class TestProxyUploadIsTyped:
+    def test_s3_put_sends_the_content_type_a_browser_needs_to_play_it(self):
+        calls = []
+
+        class _StubS3Client:
+            def upload_fileobj(self, Fileobj, Bucket, Key, ExtraArgs=None, **kwargs):
+                calls.append(ExtraArgs)
+
+        store = S3BlobStore(client=_StubS3Client(), bucket="vidrezo-test-bucket")
+
+        store.put("preview-proxies/x.mp4", io.BytesIO(b"mp4"), content_type="video/mp4")
+        store.put("source-videos/x/import", io.BytesIO(b"raw"))
+
+        assert calls == [{"ContentType": "video/mp4"}, None]

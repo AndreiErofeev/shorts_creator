@@ -315,11 +315,17 @@ def record_detected_language(conn: Connection, *, source_video_id: UUID, languag
     )
 
 
-def record_preview_proxy(conn: Connection, *, source_video_id: UUID, key: str) -> None:
+def record_preview_proxy(conn: Connection, *, source_video_id: UUID, key: str) -> bool:
     """ADR 0005: set once, by the first Analysis whose encode lands; every later Analysis
-    of this Source Video reuses it."""
-    conn.execute(
-        "UPDATE source_video SET preview_proxy_key = %s WHERE id = %s", (key, source_video_id)
+    reuses it. False when another got there first -- the one already recorded may be
+    range-read right now, so it is never replaced."""
+    return (
+        conn.execute(
+            "UPDATE source_video SET preview_proxy_key = %s"
+            " WHERE id = %s AND preview_proxy_key IS NULL",
+            (key, source_video_id),
+        ).rowcount
+        == 1
     )
 
 
