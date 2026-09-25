@@ -219,7 +219,8 @@ def confirm_analysis(
 ) -> dict[str, Any]:
     """AC4/AC5/AC6: confirmation is the charging event. Writes Analysis + Charge + Job
     in one transaction (D1's order), enqueues only after commit (mirrors
-    source_video.py's `_create_import`). A duplicate confirmation (D5: same preset,
+    source_video.py's `_create_import`; a crash in between is recovered by
+    JobRunner.reconcile, KAN-120). A duplicate confirmation (D5: same preset,
     clamped window and candidate_count) collides on the Job's idempotency key before
     anything else is written, so it never reaches a second Charge -- unless that earlier
     Job FAILED: its Analysis was refunded (KAN-96), so this is a retry, a new Analysis

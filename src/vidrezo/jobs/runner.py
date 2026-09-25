@@ -10,7 +10,7 @@ from uuid import UUID
 from psycopg_pool import ConnectionPool
 
 from vidrezo.config import Config
-from vidrezo.jobs import store, terminal
+from vidrezo.jobs import reconcile, store, terminal
 from vidrezo.jobs.handlers import HANDLERS, JobContext, JobHandler
 from vidrezo.ports import Ports, QueueMessage
 
@@ -102,3 +102,8 @@ class JobRunner:
     def _settle(self, job_id: UUID, *, error: str | None) -> None:
         with self._pool.connection() as conn, conn.transaction():
             terminal.settle(conn, job_id=job_id, error=error, now=self._ports.clock.now())
+
+    def reconcile(self) -> int:
+        """Re-enqueue Jobs stuck `queued` with no message (KAN-120). Production calls it
+        from the scheduler (KAN-107); tests call it by hand before drain()."""
+        return reconcile.reconcile(pool=self._pool, ports=self._ports, config=self._config)
