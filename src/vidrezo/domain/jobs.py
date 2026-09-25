@@ -18,6 +18,10 @@ class JobStatus(StrEnum):
     FAILED = "failed"
 
 
+# Kinds whose handler needs only the persisted payload, so the reconciliation sweep can
+# rebuild their message from the row. Mail is excluded: its token rides only the message.
+REPLAYABLE_KINDS = frozenset({JobKind.IMPORT, JobKind.ANALYSIS})
+
 TERMINAL_STATUSES = frozenset({JobStatus.SUCCEEDED, JobStatus.FAILED})
 
 

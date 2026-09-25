@@ -181,6 +181,12 @@ clip_days = 7
 [server.jobs]
 visibility_seconds = 900
 receive_batch = 10
+# KAN-120 reconciliation sweep: a Job still `queued` this long after its last enqueue is
+# presumed to have lost its message and is re-enqueued. A duplicate of a merely slow
+# message is a no-op (claim), but in production each one launches a task, so keep it
+# well above normal queue latency.
+reconcile_after_seconds = 900
+reconcile_batch = 100
 
 [server.web]
 base_url = "http://localhost:3000"

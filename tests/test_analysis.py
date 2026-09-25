@@ -1153,26 +1153,27 @@ class TestTransactionalityUnderForcedFailure:
             assert job_count == 0
         assert queue.bodies(kind="analysis") == []
 
-    def test_a_crash_after_commit_but_before_enqueue_leaves_a_committed_orphan(
+    def test_a_crash_after_commit_but_before_enqueue_is_recovered_by_the_sweep(
         self,
         client,
         sign_in_as,
         blob_store,
         media,
         drain,
+        reconcile,
         grant_credits,
         clean_database,
         ports,
         config,
         queue,
+        clock,
+        transcription,
         monkeypatch,
     ):
-        """The real at-least-once seam. Said honestly: yes, a committed Analysis (and
-        Charge, and queued Job row) with no queued message is possible, and nothing in
-        this codebase recovers it -- JobRunner.drain() only ever reads from
-        ports.queue.receive() (jobs/runner.py), never scans the job table for rows stuck
-        'queued' with no matching message. The account has been charged for an Analysis
-        whose Job will never run and never fail either.
+        """The real at-least-once seam: a committed Analysis, Charge and queued Job row
+        with no message is possible. drain() alone never finds it; the reconciliation
+        sweep (KAN-120) re-enqueues it once it is older than the threshold, and the
+        charged Analysis actually runs -- charged exactly once.
         """
         account_id = sign_in_as("creator@example.com")
         grant_credits(account_id, 500)
@@ -1194,29 +1195,21 @@ class TestTransactionalityUnderForcedFailure:
                 config=config,
                 account=(account_id, "creator@example.com"),
             )
+        monkeypatch.undo()  # restore the real enqueue before draining anything else
+
+        assert drain() == 0
+        clock.advance(config.setting("jobs", "reconcile_after_seconds") + 1)
+        reconcile()
+        drain()
 
         with clean_database.connection() as conn:
-            analysis_count = conn.execute("SELECT count(*) FROM analysis").fetchone()[0]
-            entries = api_store.entries_for_account(conn, account_id=account_id)
             job_status = conn.execute(
                 "SELECT status FROM job WHERE kind = 'analysis'"
-            ).fetchone()
-        charges = [entry for entry in entries if entry[1] == "charge"]
-
-        assert analysis_count == 1
-        assert len(charges) == 1
-        assert job_status == ("queued",)
-        assert queue.bodies(kind="analysis") == []  # committed, but never reached the wire
-
-        # And nothing recovers it: drain() has no message to find.
-        monkeypatch.undo()  # restore the real enqueue before draining anything else
-        handled = drain()
-        assert handled == 0
-        with clean_database.connection() as conn:
-            still_queued = conn.execute(
-                "SELECT status FROM job WHERE kind = 'analysis'"
-            ).fetchone()
-        assert still_queued == ("queued",)
+            ).fetchall()
+            entries = api_store.entries_for_account(conn, account_id=account_id)
+        assert job_status == [("succeeded",)]
+        assert len([entry for entry in entries if entry[1] == "charge"]) == 1
+        assert transcription.calls
 
 
 class TestInsufficientBalanceBoundaryIsExact:
