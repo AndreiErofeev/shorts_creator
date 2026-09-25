@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -18,8 +19,17 @@ from vidrezo.engine import analysis as analysis_engine
 from vidrezo.engine import mail
 from vidrezo.engine import segmentation as segmentation_engine
 from vidrezo.engine import source_video as source_video_engine
-from vidrezo.ports import Ports, SourceFetchRefused, Word
+from vidrezo.ports import (
+    Ports,
+    PreviewProxyEncode,
+    PreviewProxyFailed,
+    PreviewProxySpec,
+    SourceFetchRefused,
+    Word,
+)
 from vidrezo.ports.segmentation import MalformedSegmentationResponse, TranscriptLine
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -164,11 +174,101 @@ def handle_analysis(context: JobContext) -> None:
     paid-for — a retry (a new Analysis, `retry_of` the failed one) copies them over and
     calls the vendor only for what is missing, and the failed attempt still records what
     it spent. The segmentation phase (`_segment_analysis`) only starts once every chunk
-    is transcribed and committed, since Candidates rank globally across all of them.
+    is transcribed and committed, since Candidates rank globally across all of them. The
+    Source Video's preview proxy (ADR 0005) encodes alongside all of it.
     """
     conn = context.conn
     analysis = api_store.get_analysis(conn, analysis_id=UUID(context.payload["analysis_id"]))
     source_video = api_store.get_source_video(conn, source_video_id=analysis.source_video_id)
+    proxy = _start_preview_proxy(context, source_video)
+    try:
+        _transcribe_and_segment(context, analysis, source_video)
+        if proxy is not None:
+            _finish_preview_proxy(context, source_video, analysis, proxy)
+    finally:
+        if proxy is not None:
+            proxy.cancel()
+
+
+PREVIEW_PROXY_CONTENT_TYPE = "video/mp4"
+
+
+def _start_preview_proxy(
+    context: JobContext, source_video: api_store.SourceVideoRow
+) -> PreviewProxyEncode | None:
+    """ADR 0005: one proxy per Source Video, encoded alongside transcription and
+    segmentation. None when an earlier Analysis already made it, or when the encode could
+    not even start -- a missing proxy never fails the Analysis."""
+    if source_video.preview_proxy_key is not None:
+        return None
+    preview = context.config.setting("preview")
+    max_encode_seconds = (
+        preview["max_encode_floor_seconds"]
+        + source_video.duration_seconds * preview["max_encode_seconds_per_source_second"]
+    )
+    try:
+        return context.ports.media.start_preview_proxy(
+            source_video.blob_key,
+            spec=PreviewProxySpec(
+                width=preview["width"],
+                height=preview["height"],
+                video_bitrate_bps=preview["video_bitrate_bps"],
+                audio_bitrate_bps=preview["audio_bitrate_bps"],
+                gop_seconds=preview["gop_seconds"],
+                x264_preset=preview["x264_preset"],
+                audio_channels=preview["audio_channels"],
+                bufsize_multiplier=preview["bufsize_multiplier"],
+                input_stall_timeout_seconds=preview["input_stall_timeout_seconds"],
+                max_encode_seconds=max_encode_seconds,
+            ),
+        )
+    except Exception:
+        log.warning("preview proxy did not start for %s", source_video.id, exc_info=True)
+        return None
+
+
+def _finish_preview_proxy(
+    context: JobContext,
+    source_video: api_store.SourceVideoRow,
+    analysis: api_store.AnalysisRow,
+    proxy: PreviewProxyEncode,
+) -> None:
+    """Only the encode's own failure or timeout means "preview unavailable"; anything else
+    out of `wait` (a heartbeat error) propagates like any other handler error. Each
+    Analysis uploads under its own key and the set-once write picks the winner, so a proxy
+    already being range-read is never overwritten."""
+    try:
+        proxy.wait(heartbeat=context.heartbeat)
+    except PreviewProxyFailed:
+        log.warning("preview proxy failed for %s", source_video.id, exc_info=True)
+        return
+    conn = context.conn
+    current = api_store.get_source_video(conn, source_video_id=source_video.id)
+    conn.commit()
+    if current.preview_proxy_key is not None:
+        return
+    key = f"preview-proxies/{source_video.id}/{analysis.id}.mp4"
+    try:
+        with proxy.open() as output:
+            context.ports.blob_store.put(key, output, content_type=PREVIEW_PROXY_CONTENT_TYPE)
+    except Exception:
+        log.warning("preview proxy upload failed for %s", source_video.id, exc_info=True)
+        return
+    recorded = api_store.record_preview_proxy(conn, source_video_id=source_video.id, key=key)
+    conn.commit()
+    if not recorded:
+        try:
+            context.ports.blob_store.delete(key)
+        except Exception:
+            log.warning("could not delete unused preview proxy %s", key, exc_info=True)
+
+
+def _transcribe_and_segment(
+    context: JobContext,
+    analysis: api_store.AnalysisRow,
+    source_video: api_store.SourceVideoRow,
+) -> None:
+    conn = context.conn
     source_video_retention_days, _clip_days = api_store.retention_for_account(
         conn, account_id=analysis.account_id
     )

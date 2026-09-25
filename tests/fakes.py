@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import itertools
 import json
@@ -12,7 +13,13 @@ from typing import Any, BinaryIO
 
 from vidrezo.ports.blob_store import NoSuchUpload
 from vidrezo.ports.mailer import Mail
-from vidrezo.ports.media import AudioChunk, ProbeResult, SceneCutWindow
+from vidrezo.ports.media import (
+    AudioChunk,
+    PreviewProxyFailed,
+    PreviewProxySpec,
+    ProbeResult,
+    SceneCutWindow,
+)
 from vidrezo.ports.queue import QueueMessage
 from vidrezo.ports.segmentation import (
     CritiqueResult,
@@ -90,7 +97,12 @@ class FakeJobQueue:
                 break
         return [QueueMessage(receipt=m.receipt, body=dict(m.body)) for m in delivered]
 
+    # KAN-98: scriptable heartbeat failure (SQS refusing ChangeMessageVisibility).
+    extend_visibility_raises: bool = False
+
     def extend_visibility(self, receipt: str, seconds: int) -> None:
+        if self.extend_visibility_raises:
+            raise RuntimeError("ChangeMessageVisibility refused")
         self.visibility_extensions.append((receipt, seconds))
 
     def ack(self, receipt: str) -> None:
@@ -139,9 +151,11 @@ class FakeBlobStore:
     objects: dict[str, bytes] = field(default_factory=dict)
     multipart_uploads: dict[str, list[int]] = field(default_factory=dict)
     aborted: list[str] = field(default_factory=list)
+    content_types: dict[str, str | None] = field(default_factory=dict)
     _upload_ids: itertools.count = field(default_factory=lambda: itertools.count(1))
 
-    def put(self, key: str, source: BinaryIO) -> None:
+    def put(self, key: str, source: BinaryIO, *, content_type: str | None = None) -> None:
+        self.content_types[key] = content_type
         # KAN-116: read in bounded chunks, like upload_fileobj would, rather than
         # source.read() with no size — a whole-file .read() here would silently
         # reintroduce the full-materialization bug in the one place the tests look, even
@@ -212,6 +226,18 @@ class FakeMedia:
     # path (jobs/handlers.py's try/except around the port call) without needing a real
     # broken adapter.
     scene_cuts_raises: bool = False
+    # KAN-98: scriptable proxy encode. Failure at start (could not launch) or at wait
+    # (encode failed / timed out); `preview_proxy_heartbeats` heartbeats a long encode sends
+    # while awaited, after `on_preview_wait` runs (a test's hook into the moment between
+    # the Candidates committing and the Analysis settling). `preview_proxy_abandoned`
+    # counts encodes cancelled before they finished.
+    blob_store: Any = None
+    preview_proxy_calls: list[dict[str, Any]] = field(default_factory=list)
+    preview_proxy_abandoned: int = 0
+    preview_proxy_start_fails: bool = False
+    preview_proxy_encode_fails: bool = False
+    preview_proxy_heartbeats: int = 0
+    on_preview_wait: Any = None
 
     def probe(self, key: str) -> ProbeResult:
         return ProbeResult(duration_seconds=self.probed_duration_seconds)
@@ -248,6 +274,36 @@ class FakeMedia:
             index = min(len(self.scene_cut_calls) - 1, len(self.scene_cut_windows) - 1)
             results.append(self.scene_cut_windows[index])
         return results
+
+    def start_preview_proxy(self, key: str, *, spec: PreviewProxySpec) -> _FakePreviewEncode:
+        self.preview_proxy_calls.append({"key": key, **dataclasses.asdict(spec)})
+        if self.preview_proxy_start_fails:
+            raise RuntimeError("ffmpeg could not be launched")
+        return _FakePreviewEncode(media=self)
+
+
+@dataclass
+class _FakePreviewEncode:
+    media: FakeMedia
+    finished: bool = False
+    cancelled: bool = False
+
+    def wait(self, *, heartbeat) -> None:
+        if self.media.on_preview_wait is not None:
+            self.media.on_preview_wait()
+        for _ in range(self.media.preview_proxy_heartbeats):
+            heartbeat()
+        if self.media.preview_proxy_encode_fails:
+            raise PreviewProxyFailed("preview proxy encode exited 1")
+        self.finished = True
+
+    def open(self) -> BinaryIO:
+        return io.BytesIO(b"proxy-mp4")
+
+    def cancel(self) -> None:
+        if not self.finished and not self.cancelled:
+            self.media.preview_proxy_abandoned += 1
+        self.cancelled = True
 
 
 # --- Import (KAN-91) -------------------------------------------------------------------

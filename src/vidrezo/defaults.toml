@@ -150,6 +150,98 @@ best = "Best"
 strong = "Strong"
 good = "Good"
 
+# KAN-98: the review screen. Leads with one suggested action -- keep the top
+# suggestion_count Candidates -- until the creator decides anything.
+[public.review]
+suggestion_count = 3
+
+[public.copy.review]
+suggestion_title = "Start with the strongest"
+suggestion_body = "These {count} are the best we found. Keep them, then look through the rest."
+suggestion_cta = "Keep the top {count}"
+keep = "Keep"
+skip = "Skip"
+kept = "Kept"
+skipped = "Skipped"
+play = "Play"
+stop = "Stop"
+caption_preview_toggle = "Preview captions"
+caption_style_label = "Caption style"
+adjust = "Adjust"
+adjust_empty = "Boundary, caption style, crop and hook controls will live here."
+preview_pending = "Preview is still being prepared."
+preview_unavailable = "Preview is unavailable for this video. You can still keep or skip each candidate from its title and reason."
+update_failed = "We could not save that just then. Try again."
+length_label = "Clip length"
+# KAN-105 builds the free Segmentation Re-run; until then the slot is shown, disabled.
+rerun_cta = "Find more, free"
+rerun_placeholder = "Free re-runs with a different clip length are coming soon."
+
+[public.copy.review.caption_style_labels]
+plain = "Plain"
+highlight = "Highlight"
+boxed = "Boxed"
+
+# ADR 0005: the three Caption Styles as tokens, read by both the browser preview overlay
+# and (from the Render slice) the libass generator, so the two cannot drift. Ratios are of
+# the video's height; position is where the caption block sits.
+[public.caption_styles.plain]
+font_family = "Inter, Arial, sans-serif"
+font_weight = 700
+font_size_ratio = 0.06
+position = "bottom"
+margin_ratio = 0.08
+text_color = "#FFFFFF"
+outline_color = "#000000"
+outline_ratio = 0.004
+box_color = ""
+box_padding_y_em = 0.0
+box_padding_x_em = 0.0
+box_radius_em = 0.0
+highlight_mode = "none"
+highlight_color = ""
+uppercase = false
+line_height = 1.2
+words_per_line = 4
+
+[public.caption_styles.highlight]
+font_family = "Inter, Arial, sans-serif"
+font_weight = 800
+font_size_ratio = 0.065
+position = "center"
+margin_ratio = 0.0
+text_color = "#FFFFFF"
+outline_color = "#000000"
+outline_ratio = 0.005
+box_color = ""
+box_padding_y_em = 0.0
+box_padding_x_em = 0.0
+box_radius_em = 0.0
+highlight_mode = "word"
+highlight_color = "#FFD400"
+uppercase = true
+line_height = 1.2
+words_per_line = 3
+
+[public.caption_styles.boxed]
+font_family = "Inter, Arial, sans-serif"
+font_weight = 600
+font_size_ratio = 0.055
+position = "bottom"
+margin_ratio = 0.1
+text_color = "#FFFFFF"
+outline_color = ""
+outline_ratio = 0.0
+box_color = "#000000CC"
+box_padding_y_em = 0.1
+box_padding_x_em = 0.35
+box_radius_em = 0.2
+highlight_mode = "none"
+highlight_color = ""
+uppercase = false
+line_height = 1.2
+words_per_line = 5
+
 [public.copy.source_video_language]
 label = "Spoken language"
 detected_note = "Detected automatically. Change it if we got it wrong."
@@ -317,6 +409,29 @@ typical_clip_seconds = 60
 
 [server.analysis.presets.long]
 typical_clip_seconds = 120
+
+# KAN-98 / ADR 0005: the one preview proxy per Source Video the Analysis Job encodes
+# alongside transcription. 854x480 H.264 High / AAC, +faststart, ~0.8 Mbps, 2 s GOP.
+[server.preview]
+width = 854
+height = 480
+video_bitrate_bps = 800000
+audio_bitrate_bps = 96000
+gop_seconds = 2
+x264_preset = "veryfast"
+audio_channels = 2
+bufsize_multiplier = 2.0   # VBV buffer = video_bitrate_bps x this
+# ffmpeg's -rw_timeout: an input read stalled this long fails the encode, never hangs it.
+input_stall_timeout_seconds = 30
+# Encode bound, from its start: max_encode_floor_seconds + source seconds x
+# max_encode_seconds_per_source_second (3 h source -> 600 + 5400 = 100 min). Past it the
+# encode is killed and the Analysis settles with preview unavailable.
+max_encode_floor_seconds = 600
+max_encode_seconds_per_source_second = 0.5
+# How long a signed proxy URL handed to the review screen stays valid; a reload re-signs.
+url_expires_in_seconds = 3600
+# While the handler waits on the encode, it re-extends queue visibility this often.
+heartbeat_poll_seconds = 30
 
 [server.transcription]
 # KAN-93. The chunk threshold is DERIVED (red-team F8), never configured directly:

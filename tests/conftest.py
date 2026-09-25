@@ -185,8 +185,8 @@ def blob_store():
 
 
 @pytest.fixture
-def media():
-    return FakeMedia()
+def media(blob_store: FakeBlobStore):
+    return FakeMedia(blob_store=blob_store)
 
 
 @pytest.fixture

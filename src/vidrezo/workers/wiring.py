@@ -101,6 +101,7 @@ def build_ports(config: Config) -> Ports:
                 "segmentation", "scene_snap_adaptive_threshold"
             ),
             scene_min_scene_len=config.setting("segmentation", "scene_snap_min_scene_len"),
+            preview_poll_seconds=config.setting("preview", "heartbeat_poll_seconds"),
         ),
         source_fetch=YtDlpSourceFetch(blob_store=blob_store),
         transcription=build_transcription(config),

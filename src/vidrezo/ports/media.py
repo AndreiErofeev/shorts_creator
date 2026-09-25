@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 from vidrezo.ports.blob_store import BlobStore
 
@@ -39,6 +41,41 @@ class SceneCutWindow:
     cpu_seconds: float
 
 
+@dataclass(frozen=True)
+class PreviewProxySpec:
+    """ADR 0005's proxy parameters, sourced from `[server.preview]` by the caller.
+    `max_encode_seconds` bounds the whole encode from its start; past it the encode is
+    killed and reported failed, so a stalled proxy never holds an Analysis open."""
+
+    width: int
+    height: int
+    video_bitrate_bps: int
+    audio_bitrate_bps: int
+    gop_seconds: float
+    x264_preset: str
+    audio_channels: int
+    bufsize_multiplier: float
+    input_stall_timeout_seconds: int
+    max_encode_seconds: float
+
+
+class PreviewProxyFailed(Exception):
+    """The encode itself failed or ran past its bound -- preview is unavailable, the
+    Analysis is unaffected. Anything else raised out of `wait` (a heartbeat error) is not
+    this, and must propagate."""
+
+
+class PreviewProxyEncode(Protocol):
+    """A proxy encode running alongside the rest of the Analysis (ADR 0005). `wait` blocks
+    until the encode finishes, calling `heartbeat` while it waits, and raises
+    PreviewProxyFailed on failure or timeout; `open` reads the finished proxy; `cancel`
+    kills a running encode and discards its output -- idempotent, always called last."""
+
+    def wait(self, *, heartbeat: Callable[[], None]) -> None: ...
+    def open(self) -> BinaryIO: ...
+    def cancel(self) -> None: ...
+
+
 class Media(Protocol):
     def probe(self, key: str) -> ProbeResult: ...
     def extract_audio_chunk(
@@ -54,6 +91,56 @@ class Media(Protocol):
     def scene_cuts(
         self, key: str, *, windows: Sequence[tuple[float, float]]
     ) -> list[SceneCutWindow]: ...
+    def start_preview_proxy(self, key: str, *, spec: PreviewProxySpec) -> PreviewProxyEncode: ...
+
+
+@dataclass
+class _FfmpegProxyEncode:
+    process: subprocess.Popen
+    output_path: str
+    stderr: BinaryIO
+    poll_seconds: float
+    deadline: float  # time.monotonic()
+
+    def wait(self, *, heartbeat: Callable[[], None]) -> None:
+        try:
+            while True:
+                # Finished is finished: the bound only limits an encode still running.
+                returncode = self.process.poll()
+                if returncode is not None:
+                    break
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PreviewProxyFailed("preview proxy encode ran past max_encode_seconds")
+                try:
+                    returncode = self.process.wait(timeout=min(self.poll_seconds, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    heartbeat()
+        except BaseException:
+            self._kill()
+            raise
+        if returncode != 0:
+            self.stderr.seek(0)
+            tail = self.stderr.read()[-500:].decode(errors="replace")
+            raise PreviewProxyFailed(f"preview proxy encode exited {returncode}: {tail}")
+
+    def open(self) -> BinaryIO:
+        return open(self.output_path, "rb")
+
+    def cancel(self) -> None:
+        self._kill()
+        if not self.stderr.closed:
+            self.stderr.close()
+        try:
+            os.unlink(self.output_path)
+        except FileNotFoundError:
+            pass
+
+    def _kill(self) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
 
 
 @dataclass(frozen=True)
@@ -80,6 +167,7 @@ class FfmpegMedia:
     # accepted implicitly -- CLAUDE.md's tunables rule wants it stated, like
     # scene_adaptive_threshold's own default already is.
     scene_min_scene_len: int = 15
+    preview_poll_seconds: float = 30.0
 
     def probe(self, key: str) -> ProbeResult:
         url = self.blob_store.signed_download_url(key, expires_in=self.url_expires_in)
@@ -176,3 +264,56 @@ class FfmpegMedia:
             cuts = [timecode.seconds for timecode in manager.get_cut_list(show_warning=False)]
             results.append(SceneCutWindow(cuts=cuts, cpu_seconds=cpu_seconds))
         return results
+
+    def start_preview_proxy(self, key: str, *, spec: PreviewProxySpec) -> PreviewProxyEncode:
+        """ADR 0005: started before transcription and awaited after segmentation, so the
+        encode runs in the wall clock the task already spends blocked on vendor APIs.
+        Letterboxed into width x height so every source, any codec or orientation, comes
+        out as the one playback format. Written to a local temp file first: `+faststart`
+        rewrites the file after encoding, which a pipe cannot do. The input URL is signed
+        to outlive the encode bound; `-rw_timeout` fails a stalled read instead of hanging.
+        Unverified by the suite, like `probe` (see the class docstring)."""
+        url = self.blob_store.signed_download_url(
+            key, expires_in=int(spec.max_encode_seconds) + self.url_expires_in
+        )
+        width, height = spec.width, spec.height
+        handle, output_path = tempfile.mkstemp(suffix=".mp4")
+        os.close(handle)
+        stderr = None
+        try:
+            stderr = tempfile.TemporaryFile()
+            process = subprocess.Popen(
+                [
+                    "ffmpeg", "-v", "error", "-y",
+                    "-rw_timeout", str(spec.input_stall_timeout_seconds * 1_000_000),
+                    "-i", url,
+                    "-vf",
+                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                    "-c:v", "libx264", "-preset", spec.x264_preset,
+                    "-profile:v", "high", "-pix_fmt", "yuv420p",
+                    "-b:v", str(spec.video_bitrate_bps),
+                    "-maxrate", str(spec.video_bitrate_bps),
+                    "-bufsize", str(int(spec.video_bitrate_bps * spec.bufsize_multiplier)),
+                    "-force_key_frames", f"expr:gte(t,n_forced*{spec.gop_seconds})",
+                    "-c:a", "aac", "-b:a", str(spec.audio_bitrate_bps),
+                    "-ac", str(spec.audio_channels),
+                    "-movflags", "+faststart",
+                    output_path,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+            )
+        except BaseException:
+            if stderr is not None:
+                stderr.close()
+            os.unlink(output_path)
+            raise
+        return _FfmpegProxyEncode(
+            process=process,
+            output_path=output_path,
+            stderr=stderr,
+            poll_seconds=self.preview_poll_seconds,
+            deadline=time.monotonic() + spec.max_encode_seconds,
+        )
