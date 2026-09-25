@@ -119,6 +119,10 @@ def insert_magic_link_token(
     return token_id
 
 
+class AttemptCapReached(Exception):
+    """insert_job would mint an attempt past its `max_attempt` (KAN-112)."""
+
+
 def insert_job(
     conn: Connection,
     *,
@@ -127,6 +131,7 @@ def insert_job(
     reference_type: str | None = None,
     reference_id: UUID | None = None,
     idempotency_key: str | None = None,
+    max_attempt: int | None = None,
     now: datetime,
 ) -> UUID:
     """Insert a queued Job, or hand back the id of the Job an earlier call already made.
@@ -143,6 +148,9 @@ def insert_job(
     collides onto the first caller's row instead of minting a duplicate. Callers that pass
     no idempotency_key (e.g. mail Jobs) never take the lookup branch — NULL never conflicts
     with NULL, so every call inserts a fresh attempt-1 row, exactly as before.
+
+    `max_attempt` is checked against the attempt computed here, from the same lookup, so a
+    caller racing a failure cannot slip past it; exceeding it raises AttemptCapReached.
     """
     attempt = 1
     if idempotency_key is not None:
@@ -156,6 +164,8 @@ def insert_job(
             if latest_status != JobStatus.FAILED:
                 return latest_id
             attempt = latest_attempt + 1
+            if max_attempt is not None and attempt > max_attempt:
+                raise AttemptCapReached
 
     job_id = uuid4()
     row = conn.execute(

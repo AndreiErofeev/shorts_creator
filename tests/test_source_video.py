@@ -564,6 +564,10 @@ class TestImportAttemptCap:
     """KAN-112: each failed import Job lets /complete mint the next attempt (KAN-89), so
     without a ceiling a client could buy unbounded worker effort on one Source Video."""
 
+    @pytest.fixture(autouse=True)
+    def _small_cap(self, config):
+        config.server["source_video"]["max_import_attempts"] = 2
+
     def _incomplete_upload(self, client, blob_store):
         part_size = 8 * 1024 * 1024
         created = client.post(

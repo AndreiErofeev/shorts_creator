@@ -20,7 +20,6 @@ export type SourceVideoCopy = {
   rights_attestation_label: string;
   submit: string;
   upload_failed: string;
-  import_attempts_exhausted: string;
   // No too_large/too_long here, unlike every other copy key: max_bytes and
   // max_duration_seconds are deliberately excluded from /config (server/source_video in
   // defaults.toml, enforced by a backend test), so there is no number for a client-held

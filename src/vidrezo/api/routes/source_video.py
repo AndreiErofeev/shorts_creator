@@ -333,32 +333,32 @@ def complete_source_video_upload(
         row = _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
         if row.kind != "upload":
             raise HTTPException(status_code=404, detail="not_an_upload")
-        # Racers past this check collide on insert_job's attempt number, so none exceeds it.
-        if import_attempts_exhausted(
-            latest_import=store.latest_import_for(conn, source_video_id=row.id),
-            max_attempts=config.setting("source_video", "max_import_attempts"),
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail=config.public["copy"]["source_video"]["import_attempts_exhausted"],
-            )
         payload = {
             "source_video_id": str(row.id),
             "blob_key": row.blob_key,
             "upload_id": row.upload_id,
         }
-        job_id = store.insert_job(
-            conn,
-            kind=JobKind.IMPORT,
-            payload=payload,
-            reference_type="source_video",
-            reference_id=row.id,
-            # One import per Source Video: a duplicate complete (browser retry, or the
-            # eventual SQS-driven caller) collides on this key instead of minting a second
-            # Job that would race the first one against real S3 (D1 / KAN-89).
-            idempotency_key=str(row.id),
-            now=now,
-        )
+        try:
+            job_id = store.insert_job(
+                conn,
+                kind=JobKind.IMPORT,
+                payload=payload,
+                reference_type="source_video",
+                reference_id=row.id,
+                # One import per Source Video: a duplicate complete (browser retry, or the
+                # eventual SQS-driven caller) collides on this key instead of minting a
+                # second Job that would race the first one against real S3 (D1 / KAN-89).
+                idempotency_key=str(row.id),
+                # KAN-112: enforced where the attempt number is computed, so no race
+                # between a check here and the insert can mint one past the cap.
+                max_attempt=config.setting("source_video", "max_import_attempts"),
+                now=now,
+            )
+        except store.AttemptCapReached:
+            raise HTTPException(
+                status_code=409,
+                detail=config.public["copy"]["source_video"]["import_attempts_exhausted"],
+            ) from None
 
     ports.queue.enqueue({"job_id": str(job_id), "kind": str(JobKind.IMPORT), **payload})
     return {"status": "accepted"}

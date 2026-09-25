@@ -123,10 +123,11 @@ export function UploadForm({
         method: "POST",
       });
       if (!completeResponse.ok) {
-        // 409 = import attempts exhausted (KAN-112); detail is copy.import_attempts_exhausted.
-        setError(
-          completeResponse.status === 409 ? copy.import_attempts_exhausted : copy.upload_failed
-        );
+        // 409 is KAN-112's attempt-cap refusal, server-rendered like the create path's; other
+        // statuses carry reason codes, not copy.
+        const body =
+          completeResponse.status === 409 ? await completeResponse.json().catch(() => null) : null;
+        setError(typeof body?.detail === "string" ? body.detail : copy.upload_failed);
         setStage("error");
         return;
       }
