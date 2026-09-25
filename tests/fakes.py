@@ -56,6 +56,8 @@ class _Enqueued:
     receipt: str
     body: dict[str, Any]
     in_flight: bool = False
+    receive_count: int = 0
+    reason: str | None = None
 
 
 @dataclass
@@ -63,16 +65,30 @@ class FakeJobQueue:
     messages: list[_Enqueued] = field(default_factory=list)
     dead_lettered: list[tuple[dict[str, Any], str]] = field(default_factory=list)
     visibility_extensions: list[tuple[str, int]] = field(default_factory=list)
+    # SQS's redrive policy: a message received more than this many times without being
+    # acked moves to the dead-letter queue instead of being delivered. None = no policy.
+    max_receive_count: int | None = None
+    dead_letter_messages: list[_Enqueued] = field(default_factory=list)
     _receipts: itertools.count = field(default_factory=lambda: itertools.count(1))
 
     def enqueue(self, body: dict[str, Any]) -> None:
         self.messages.append(_Enqueued(receipt=f"receipt-{next(self._receipts)}", body=dict(body)))
 
     def receive(self, max_messages: int) -> list[QueueMessage]:
-        available = [m for m in self.messages if not m.in_flight][:max_messages]
-        for message in available:
+        delivered = []
+        for message in [m for m in self.messages if not m.in_flight]:
+            message.receive_count += 1
+            if self.max_receive_count is not None and (
+                message.receive_count > self.max_receive_count
+            ):
+                self.messages.remove(message)
+                self._to_dead_letter_queue(message.body, "redrive policy exceeded")
+                continue
             message.in_flight = True
-        return [QueueMessage(receipt=m.receipt, body=dict(m.body)) for m in available]
+            delivered.append(message)
+            if len(delivered) == max_messages:
+                break
+        return [QueueMessage(receipt=m.receipt, body=dict(m.body)) for m in delivered]
 
     def extend_visibility(self, receipt: str, seconds: int) -> None:
         self.visibility_extensions.append((receipt, seconds))
@@ -82,7 +98,29 @@ class FakeJobQueue:
 
     def dead_letter(self, message: QueueMessage, reason: str) -> None:
         self.dead_lettered.append((dict(message.body), reason))
+        self._to_dead_letter_queue(message.body, reason)
         self.ack(message.receipt)
+
+    def _to_dead_letter_queue(self, body: dict[str, Any], reason: str) -> None:
+        self.dead_letter_messages.append(
+            _Enqueued(receipt=f"dlq-receipt-{next(self._receipts)}", body=dict(body), reason=reason)
+        )
+
+    def receive_dead_letters(self, max_messages: int) -> list[QueueMessage]:
+        available = [m for m in self.dead_letter_messages if not m.in_flight][:max_messages]
+        for message in available:
+            message.in_flight = True
+        return [
+            QueueMessage(receipt=m.receipt, body=dict(m.body), reason=m.reason) for m in available
+        ]
+
+    def ack_dead_letter(self, receipt: str) -> None:
+        self.dead_letter_messages = [m for m in self.dead_letter_messages if m.receipt != receipt]
+
+    def duplicate_dead_letters(self) -> None:
+        """The DLQ is SQS too, so at-least-once: every message on it arrives a second time."""
+        for message in list(self.dead_letter_messages):
+            self._to_dead_letter_queue(message.body, message.reason or "")
 
     def redeliver_all(self) -> None:
         """SQS is at-least-once: hand every delivered message back a second time."""

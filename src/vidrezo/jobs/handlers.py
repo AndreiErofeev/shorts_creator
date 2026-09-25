@@ -161,10 +161,10 @@ def handle_analysis(context: JobContext) -> None:
     """Transcribes the Analysis's Source Video, one chunk at a time, then segments it
     (KAN-94). Each paid transcript chunk commits with its cost on this attempt's Job row
     before the next vendor call, so a failure on chunk N leaves chunks 0..N-1 cached and
-    paid-for — the retry (a new Job attempt against the same Analysis) calls the vendor
-    only for what is missing, and the failed attempt still records what it spent. The
-    segmentation phase (`_segment_analysis`) only starts once every chunk is transcribed
-    and committed, since Candidates rank globally across all of them.
+    paid-for — a retry (a new Analysis, `retry_of` the failed one) copies them over and
+    calls the vendor only for what is missing, and the failed attempt still records what
+    it spent. The segmentation phase (`_segment_analysis`) only starts once every chunk
+    is transcribed and committed, since Candidates rank globally across all of them.
     """
     conn = context.conn
     analysis = api_store.get_analysis(conn, analysis_id=UUID(context.payload["analysis_id"]))
@@ -176,6 +176,12 @@ def handle_analysis(context: JobContext) -> None:
         config=context.config, duration_seconds=source_video.duration_seconds
     )
     cached = api_store.transcript_chunk_windows(conn, analysis_id=analysis.id)
+    if not cached and analysis.retry_of is not None:
+        api_store.copy_transcript_chunks(
+            conn, from_analysis_id=analysis.retry_of, to_analysis_id=analysis.id
+        )
+        conn.commit()
+        cached = api_store.transcript_chunk_windows(conn, analysis_id=analysis.id)
     if any(windows[index : index + 1] != [window] for index, window in cached.items()):
         # The chunk plan changed since those chunks were paid for (a retuned byte cap or
         # encode): keeping them would leave gaps or overlaps nobody asked for.
@@ -501,6 +507,13 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
 
         current_spans[index] = (current.start_seconds, current.end_seconds)
         persisted.append((current, critic_verdict))
+
+    # Settled failed (refunded) by another observer while this attempt ran: its result
+    # is discarded, or the creator gets Candidates for free next to a retry CTA.
+    # terminal.settle takes the same row lock before counting Candidates.
+    if not api_store.lock_analysis_if_confirmed(conn, analysis_id=analysis.id):
+        conn.rollback()
+        return
 
     for rank, (current, critic_verdict) in enumerate(persisted, start=1):
         matched = current.candidate

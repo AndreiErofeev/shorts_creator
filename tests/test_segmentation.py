@@ -1696,7 +1696,9 @@ class TestATransportErrorFailsTheWholeAttemptWithNothingPersisted:
         assert confirmed_again.status_code == 201
         drain()
 
-        rows = _candidates(clean_database, analysis_id)
+        # KAN-96: the retry is a new Analysis; the failed one keeps nothing.
+        assert _candidates(clean_database, analysis_id) == []
+        rows = _candidates(clean_database, UUID(confirmed_again.json()["analysis_id"]))
         assert len(rows) == 1  # exactly one, no duplicate from the failed first attempt
 
 
@@ -1707,7 +1709,8 @@ class TestSegmentationPhaseIsIdempotentOnRerun:
     `confirm_analysis` only mints a second Job attempt once the prior one is FAILED
     (api/routes/analysis.py:205-231), and `_segment_analysis`'s single closing
     `conn.commit()` (jobs/handlers.py, after `record_segmentation_params`) means a
-    *completed* phase -- Candidates persisted or not -- always ends its Job SUCCEEDED.
+    *completed* phase never ends its Job on an exception (KAN-96: zero Candidates still
+    ends it FAILED, by the runner's rule, and re-confirming then opens a new Analysis).
     So cases (a)/(b) below, a completed phase's rerun, cannot be reached through
     `confirm` at all: `_retry_via_new_job_attempt` (`store.insert_job` + `queue.enqueue`,
     the same two calls `confirm_analysis` itself makes) is the nearest public boundary
@@ -1758,7 +1761,8 @@ class TestSegmentationPhaseIsIdempotentOnRerun:
 
         assert _candidates(clean_database, analysis_id) == []  # still zero, not re-inserted
         assert len(segmentation.calls) == calls_before  # no new vendor call
-        assert _analysis_job_statuses(clean_database, analysis_id)[-1] == "succeeded"
+        # KAN-96: zero usable Candidates is an Analysis failure, not a success.
+        assert _analysis_job_statuses(clean_database, analysis_id)[-1] == "failed"
 
     def test_a_transport_failure_mid_phase_leaves_no_marker_and_the_retry_resegments(
         self, analyze, client, drain, clean_database, segmentation
@@ -1779,10 +1783,11 @@ class TestSegmentationPhaseIsIdempotentOnRerun:
         assert confirmed_again.status_code == 201  # FAILED is what confirm retries
         drain()
 
-        rows = _candidates(clean_database, analysis_id)
+        retry_id = UUID(confirmed_again.json()["analysis_id"])  # KAN-96: a new Analysis
+        rows = _candidates(clean_database, retry_id)
         assert len(rows) == 1  # the retry actually re-segmented, not silently skipped
         with clean_database.connection() as conn:
-            assert api_store.get_analysis(conn, analysis_id=analysis_id).model is not None
+            assert api_store.get_analysis(conn, analysis_id=retry_id).model is not None
 
 
 class TestRussianHyphenSplitQuoteMatching:

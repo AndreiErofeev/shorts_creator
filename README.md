@@ -71,7 +71,9 @@ switches, not vendor swaps, so this is the one key that section needs regardless
 model is active). Every Candidate then runs through the guard chain (KAN-95: word snap,
 duration clamp, overlap dedupe, pause snap, scene-change snap) before it's persisted —
 scene-change snap is PySceneDetect (a `uv sync`-installed Python dependency, no extra env
-var), also needing `ffmpeg` on the path to decode the source. All three currently run any Job kind their shared `JobRunner` dispatches;
+var), also needing `ffmpeg` on the path to decode the source. After draining its queue the analysis worker reads the dead-letter queue
+(`JobRunner.drain_dead_letters()`): anything there is settled as failed, and a failed
+Analysis's Charge is refunded exactly once (KAN-96). All three currently run any Job kind their shared `JobRunner` dispatches;
 task-type isolation is a deploy-time split, not a code split. Nothing deploys until the
 infrastructure slice, so the SQS adapter and the real yt-dlp call path are unexercised outside
 a real AWS account.

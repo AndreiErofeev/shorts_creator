@@ -314,18 +314,24 @@ class TestDuplicateConfirmChargesOnce:
         assert len(queue.bodies(kind="analysis")) == 1
 
 
-class TestAFailedAnalysisJobIsRetriedNotRecharged:
-    """The Charge belongs to the Analysis, not to a Job attempt (repair cycle 1).
-
-    `insert_job` deliberately mints `attempt + 1` once the latest attempt is FAILED --
-    KAN-89 needs that, so a failed import can be retried. `confirm` inherited the same
-    licence and treated a FAILED Job as "no Analysis exists yet", which on a *charging*
-    endpoint means the account pays again for work it already bought. The failure is
-    arranged by failing the vendor call, so the runner marks the Job FAILED.
+class TestReconfirmingAfterAFailedAnalysisIsAChargedRetry:
+    """KAN-96 supersedes repair cycle 1 here. A FAILED Analysis Job means its Analysis
+    failed and was refunded, so a free new attempt against it would be work nobody paid
+    for. Re-confirming the same parameters is a retry: a new Analysis, charged again,
+    netting to zero against the refund (ADR 0001). The failure is arranged by failing the
+    vendor call, so the runner marks the Job FAILED.
     """
 
-    def test_reconfirming_after_the_job_failed_charges_once_and_reuses_the_same_analysis(
-        self, client, sign_in_as, blob_store, media, drain, grant_credits, clean_database, clock,
+    def test_reconfirming_after_the_job_failed_charges_a_new_analysis(
+        self,
+        client,
+        sign_in_as,
+        blob_store,
+        media,
+        drain,
+        grant_credits,
+        clean_database,
+        clock,
         transcription,
     ):
         account_id = sign_in_as("creator@example.com")
@@ -352,25 +358,28 @@ class TestAFailedAnalysisJobIsRetriedNotRecharged:
         second = client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
 
         assert second.status_code == 201
-        assert second.json()["analysis_id"] == first.json()["analysis_id"]
+        assert second.json()["analysis_id"] != first.json()["analysis_id"]
         with clean_database.connection() as conn:
             entries = api_store.entries_for_account(conn, account_id=account_id)
             analysis_count = conn.execute("SELECT count(*) FROM analysis").fetchone()[0]
-        charges = [entry for entry in entries if entry[1] == "charge"]
-        assert len(charges) == 1
-        assert charges[0][2] == -180
-        assert analysis_count == 1
+        assert sorted(entry[2] for entry in entries if entry[1] != "grant") == [-180, -180, 180]
+        assert analysis_count == 2
 
-    def test_the_retry_enqueues_a_new_attempt_against_that_same_analysis(
-        self, client, sign_in_as, blob_store, media, drain, grant_credits,
-        clean_database, clock, queue, transcription,
+    def test_the_retry_enqueues_a_new_attempt_against_the_new_analysis(
+        self,
+        client,
+        sign_in_as,
+        blob_store,
+        media,
+        drain,
+        grant_credits,
+        clean_database,
+        clock,
+        queue,
+        transcription,
     ):
-        """Charging once must not mean stranding the user: they paid, the attempt
-        failed, so re-confirming mints a fresh Job attempt pointing at the Analysis
-        they already own. Pins the reference, not just the count -- an attempt that
-        referenced a different Analysis would be the double-charge bug wearing a
-        second Job instead of a second Charge.
-        """
+        """Pins the reference, not just the count: the new attempt belongs to the new,
+        charged Analysis, never to the refunded one."""
         account_id = sign_in_as("creator@example.com")
         grant_credits(account_id, 500)
         source_video_id = _make_ready_source_video(
@@ -378,13 +387,13 @@ class TestAFailedAnalysisJobIsRetriedNotRecharged:
         )
         body = _confirm_body()
 
-        first = client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+        client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
         transcription.fail_on_calls = {1}
         drain()
         clock.advance(1)
-        client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
+        second = client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=body)
 
-        analysis_id = first.json()["analysis_id"]
+        retry_analysis_id = second.json()["analysis_id"]
         with clean_database.connection() as conn:
             jobs = conn.execute(
                 "SELECT status, attempt, reference_id, id FROM job WHERE kind = 'analysis'"
@@ -394,7 +403,7 @@ class TestAFailedAnalysisJobIsRetriedNotRecharged:
             ("failed", 1),
             ("queued", 2),
         ]
-        assert all(str(reference_id) == analysis_id for _s, _a, reference_id, _id in jobs)
+        assert str(jobs[1][2]) == retry_analysis_id
 
         # drain() dead-lettered attempt 1, so the one message still on the queue is the
         # retry -- pinned by job id, since a count alone would also pass on a stale
@@ -472,7 +481,7 @@ class TestTheResponseSeparatesCostFromWhatThisCallCharged:
         assert second["analysis_cost"] == 180
         assert second["credits_charged"] == 0
 
-    def test_a_retry_after_a_failed_job_reports_the_cost_but_charges_nothing(
+    def test_a_retry_after_a_failed_job_reports_the_cost_and_charges_it_again(
         self, client, sign_in_as, blob_store, media, drain, grant_credits, clock, transcription
     ):
         account_id = sign_in_as("creator@example.com")
@@ -484,14 +493,15 @@ class TestTheResponseSeparatesCostFromWhatThisCallCharged:
 
         client.post(f"/source-videos/{source_video_id}/analysis/confirm", json=request)
         transcription.fail_on_calls = {1}
-        drain()  # the vendor call fails -> the Job lands FAILED
+        drain()  # the vendor call fails -> the Job lands FAILED, the Analysis refunded
         clock.advance(1)
         retry = client.post(
             f"/source-videos/{source_video_id}/analysis/confirm", json=request
         ).json()
 
+        # KAN-96 / ADR 0001: a retry is a new Analysis, charged again.
         assert retry["analysis_cost"] == 180
-        assert retry["credits_charged"] == 0
+        assert retry["credits_charged"] == 180
 
 
 class TestBalanceWouldGoNegativeStillRefusesInAC6Shape:
@@ -614,13 +624,22 @@ class TestOneChargePerReferenceIsEnforcedByTheDatabase:
             else:
                 raise AssertionError("the database allowed a second Charge for one Analysis")
 
-    def test_refunds_and_grants_against_the_same_reference_stay_allowed(
-        self, client, sign_in_as, blob_store, media, drain, grant_credits,
-        clean_database, ports, config,
+    def test_a_refund_and_grants_against_the_same_reference_stay_allowed(
+        self,
+        client,
+        sign_in_as,
+        blob_store,
+        media,
+        drain,
+        grant_credits,
+        clean_database,
+        ports,
+        config,
     ):
-        """The index is deliberately narrow. Several non-charge entries against one
-        reference are legitimate -- a refund of a charge points at the same Analysis --
-        so constraining them would forbid real work.
+        """The index is deliberately narrow. Non-charge entries against one reference are
+        legitimate -- a refund of a charge points at the same Analysis -- so constraining
+        them would forbid real work. KAN-96 (0016) caps Refunds at one per Analysis; an
+        admin's is allowed on any Analysis (ADR 0001), so it stands in for it here.
         """
         account_id = sign_in_as("creator@example.com")
         grant_credits(account_id, 500)
@@ -633,13 +652,17 @@ class TestOneChargePerReferenceIsEnforcedByTheDatabase:
 
         with clean_database.connection() as conn:
             conn.autocommit = False
-            for note in ("first refund", "second refund"):
+            for kind, note in (
+                ("refund", "a refund"),
+                ("grant", "first grant"),
+                ("grant", "second grant"),
+            ):
                 api_store.insert_credit_entry(
                     conn,
                     account_id=account_id,
-                    kind="refund",
+                    kind=kind,
                     amount=90,
-                    actor="test:refund",
+                    actor="admin:ops",
                     reference_type=ANALYSIS_REFERENCE_TYPE,
                     reference_id=UUID(analysis_id),
                     note=note,
@@ -648,7 +671,8 @@ class TestOneChargePerReferenceIsEnforcedByTheDatabase:
                 )
             entries = api_store.entries_for_account(conn, account_id=account_id)
 
-        assert len([entry for entry in entries if entry[1] == "refund"]) == 2
+        against_it = [entry[1] for entry in entries if entry[5] == UUID(analysis_id)]
+        assert sorted(against_it) == ["charge", "grant", "grant", "refund"]
 
 
 class TestTwoDistinctConfirmsCannotBothSpendTheLastCredits:

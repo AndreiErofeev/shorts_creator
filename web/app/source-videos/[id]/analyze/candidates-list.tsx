@@ -14,7 +14,15 @@ type Candidate = {
   end_seconds: number;
 };
 
+type Failure = {
+  note: string;
+  retry_cta: string | null;
+  statement: string | null;
+};
+
 type CandidatesResponse = {
+  state: string;
+  failure: Failure | null;
   requested_count: number;
   returned_count: number;
   note: string | null;
@@ -33,16 +41,45 @@ export function CandidatesList({
   copy,
   pollIntervalMs,
   maxPollAttempts,
+  onRetried,
 }: {
   sourceVideoId: string;
   analysisId: string;
   copy: AnalysisCopy;
   pollIntervalMs: number;
   maxPollAttempts: number;
+  onRetried: (analysisId: string) => void;
 }) {
   const [data, setData] = useState<CandidatesResponse | null>(null);
   const [settled, setSettled] = useState(false);
   const [pollFailed, setPollFailed] = useState(false);
+  const [retryFailed, setRetryFailed] = useState(false);
+
+  // A retry swaps in a new analysisId: start its read from scratch.
+  useEffect(() => {
+    setData(null);
+    setSettled(false);
+    setPollFailed(false);
+    setRetryFailed(false);
+  }, [analysisId]);
+
+  async function retry() {
+    setRetryFailed(false);
+    try {
+      const response = await fetch(
+        `/api/source-videos/${sourceVideoId}/analysis/${analysisId}/retry`,
+        { method: "POST" }
+      );
+      if (response.ok) {
+        const body = (await response.json()) as { analysis_id: string };
+        onRetried(body.analysis_id);
+        return;
+      }
+    } catch {
+      // falls through to the error line below
+    }
+    setRetryFailed(true);
+  }
 
   useEffect(() => {
     if (settled) return;
@@ -65,7 +102,7 @@ export function CandidatesList({
           if (cancelled) return;
           setData(body);
           consecutiveFailures = 0;
-          if (body.candidates.length > 0) {
+          if (body.candidates.length > 0 || body.state === "failed") {
             setSettled(true);
             return;
           }
@@ -121,8 +158,26 @@ export function CandidatesList({
   return (
     <div className="mt-8 flex flex-col gap-3">
       <h2 className="text-lg font-semibold">{copy.candidates_title}</h2>
-      {data.note && <p className="text-sm text-neutral-600">{data.note}</p>}
-      {settled && data.candidates.length === 0 && (
+      {data.failure && (
+        <div className="flex flex-col gap-2">
+          <p className="text-sm text-neutral-600">{data.failure.note}</p>
+          {data.failure.retry_cta && (
+            <button
+              type="button"
+              onClick={retry}
+              className="self-start rounded-lg bg-black px-4 py-2 text-sm text-white"
+            >
+              {data.failure.retry_cta}
+            </button>
+          )}
+          {data.failure.statement && (
+            <p className="text-sm text-neutral-600">{data.failure.statement}</p>
+          )}
+          {retryFailed && <p className="text-sm text-red-600">{copy.retry_failed}</p>}
+        </div>
+      )}
+      {!data.failure && data.note && <p className="text-sm text-neutral-600">{data.note}</p>}
+      {!data.failure && settled && data.candidates.length === 0 && (
         <p className="text-sm text-neutral-600">{copy.candidates_empty}</p>
       )}
       {data.candidates.length > 0 && (
