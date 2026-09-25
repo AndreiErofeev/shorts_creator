@@ -1197,3 +1197,135 @@ def candidates_for_analysis(conn: Connection, *, analysis_id: UUID) -> list[Cand
         (analysis_id,),
     ).fetchall()
     return [CandidateRow(*row) for row in rows]
+
+
+# --- Admin (KAN-99) -----------------------------------------------------------------
+
+# A Job is every attempt sharing (kind, idempotency_key); an unkeyed row is its own Job.
+_JOB_KEY = "COALESCE(job.idempotency_key, job.id::text)"
+_JOB_SOURCE_VIDEO = (
+    "LEFT JOIN source_video ON source_video.id = (job.payload->>'source_video_id')::uuid"
+)
+
+
+@dataclass(frozen=True)
+class AdminJobAttemptRow:
+    id: UUID
+    kind: str
+    status: str
+    attempt: int
+    queued_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    error: str | None
+    vendor_cost_microcents: int
+    source_video_id: UUID | None
+    account_email: str | None
+    is_latest_attempt: bool
+    analysis_id: UUID | None
+    analysis_state: str | None
+    analysis_refunded: bool
+
+
+def admin_job_attempts(conn: Connection, *, limit: int) -> list[AdminJobAttemptRow]:
+    """One row per attempt, newest first, with what the panel needs to offer Retry/Refund."""
+    rows = conn.execute(
+        "SELECT job.id, job.kind, job.status, job.attempt, job.queued_at, job.started_at,"
+        " job.finished_at, job.error, job.vendor_cost_microcents, source_video.id,"
+        " account.email,"
+        " NOT EXISTS (SELECT 1 FROM job later WHERE later.kind = job.kind"
+        "   AND later.idempotency_key = job.idempotency_key AND later.attempt > job.attempt),"
+        " analysis.id, analysis.state,"
+        " EXISTS (SELECT 1 FROM credit_entry WHERE credit_entry.kind = %s"
+        "   AND credit_entry.reference_type = 'analysis'"
+        "   AND credit_entry.reference_id = analysis.id)"
+        f" FROM job {_JOB_SOURCE_VIDEO}"
+        " LEFT JOIN account ON account.id = source_video.account_id"
+        " LEFT JOIN analysis ON job.reference_type = 'analysis' AND analysis.id = job.reference_id"
+        " ORDER BY job.queued_at DESC, job.seq DESC LIMIT %s",
+        (CreditEntryKind.REFUND, limit),
+    ).fetchall()
+    return [AdminJobAttemptRow(*row) for row in rows]
+
+
+@dataclass(frozen=True)
+class JobCostRow:
+    kind: str
+    job_key: str
+    attempts: int
+    vendor_cost_microcents: int
+    source_video_id: UUID | None
+    source_seconds: float | None
+    last_queued_at: datetime
+
+
+def job_costs(conn: Connection) -> list[JobCostRow]:
+    """Every Job's cost summed over its attempts, newest first."""
+    rows = conn.execute(
+        f"SELECT job.kind, {_JOB_KEY}, count(*),"
+        " COALESCE(sum(job.vendor_cost_microcents), 0)::bigint,"
+        " source_video.id, source_video.duration_seconds, max(job.queued_at)"
+        f" FROM job {_JOB_SOURCE_VIDEO}"
+        f" GROUP BY job.kind, {_JOB_KEY}, source_video.id, source_video.duration_seconds"
+        " ORDER BY max(job.queued_at) DESC, max(job.seq) DESC",
+    ).fetchall()
+    return [JobCostRow(*row) for row in rows]
+
+
+@dataclass(frozen=True)
+class JobRow:
+    id: UUID
+    kind: str
+    status: str
+    attempt: int
+    idempotency_key: str | None
+    reference_type: str | None
+    reference_id: UUID | None
+    payload: dict[str, Any]
+
+
+def get_job(conn: Connection, *, job_id: UUID) -> JobRow | None:
+    row = conn.execute(
+        "SELECT id, kind, status, attempt, idempotency_key, reference_type, reference_id, payload"
+        " FROM job WHERE id = %s",
+        (job_id,),
+    ).fetchone()
+    return JobRow(*row) if row else None
+
+
+def latest_attempt_of(conn: Connection, *, job: JobRow) -> JobRow:
+    if job.idempotency_key is None:
+        return job
+    row = conn.execute(
+        "SELECT id, kind, status, attempt, idempotency_key, reference_type, reference_id, payload"
+        " FROM job WHERE kind = %s AND idempotency_key = %s ORDER BY attempt DESC LIMIT 1",
+        (job.kind, job.idempotency_key),
+    ).fetchone()
+    return JobRow(*row)
+
+
+def refund_analysis_in_full(
+    conn: Connection, *, analysis_id: UUID, actor: str, note: str, now: datetime
+) -> bool:
+    """The admin's Refund: the whole Charge reversed, never an amount the caller picks.
+    Once per Analysis is `credit_entry_one_refund_per_reference`'s call (0016), not an
+    `if` -- a second press, concurrent or not, lands on DO NOTHING. True if written."""
+    row = conn.execute(
+        "INSERT INTO credit_entry (id, account_id, kind, amount, actor, reference_type,"
+        " reference_id, note, created_at)"
+        " SELECT %s, account_id, %s, -amount, %s, reference_type, reference_id, %s, %s"
+        " FROM credit_entry WHERE kind = %s AND reference_type = 'analysis' AND reference_id = %s"
+        " ON CONFLICT (reference_type, reference_id)"
+        " WHERE kind = 'refund' AND reference_id IS NOT NULL DO NOTHING RETURNING id",
+        (uuid4(), CreditEntryKind.REFUND, actor, note, now, CreditEntryKind.CHARGE, analysis_id),
+    ).fetchone()
+    return row is not None
+
+
+def analysis_charge_amount(conn: Connection, *, analysis_id: UUID) -> int:
+    row = conn.execute(
+        "SELECT -amount FROM credit_entry"
+        " WHERE kind = %s AND reference_type = 'analysis' AND reference_id = %s",
+        (CreditEntryKind.CHARGE, analysis_id),
+    ).fetchone()
+    return row[0] if row else 0
