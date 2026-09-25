@@ -245,6 +245,13 @@ def drain(clean_database: ConnectionPool, ports: Ports, config):
     return runner.drain
 
 
+@pytest.fixture
+def reconcile(clean_database: ConnectionPool, ports: Ports, config):
+    """The sweep a scheduler runs in production (KAN-107); tests call it by hand."""
+    runner = JobRunner(pool=clean_database, ports=ports, config=config)
+    return runner.reconcile
+
+
 # --- Credit Ledger (KAN-88) --------------------------------------------------
 
 
