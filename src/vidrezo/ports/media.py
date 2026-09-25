@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -39,6 +41,26 @@ class SceneCutWindow:
     cpu_seconds: float
 
 
+@dataclass(frozen=True)
+class PreviewProxySpec:
+    """ADR 0005's proxy parameters, sourced from `[server.preview]` by the caller."""
+
+    width: int
+    height: int
+    video_bitrate_bps: int
+    audio_bitrate_bps: int
+    gop_seconds: float
+
+
+class PreviewProxyEncode(Protocol):
+    """A proxy encode running alongside the rest of the Analysis (ADR 0005). `wait` blocks
+    until the proxy is stored at its key, calling `heartbeat` while it waits, and raises if
+    the encode failed; `cancel` abandons it and stores nothing."""
+
+    def wait(self, *, heartbeat: Callable[[], None]) -> None: ...
+    def cancel(self) -> None: ...
+
+
 class Media(Protocol):
     def probe(self, key: str) -> ProbeResult: ...
     def extract_audio_chunk(
@@ -54,6 +76,49 @@ class Media(Protocol):
     def scene_cuts(
         self, key: str, *, windows: Sequence[tuple[float, float]]
     ) -> list[SceneCutWindow]: ...
+    def start_preview_proxy(
+        self, key: str, *, proxy_key: str, spec: PreviewProxySpec
+    ) -> PreviewProxyEncode: ...
+
+
+@dataclass
+class _FfmpegProxyEncode:
+    process: subprocess.Popen
+    output_path: str
+    stderr: object  # binary temp file
+    blob_store: BlobStore
+    proxy_key: str
+    poll_seconds: float
+
+    def wait(self, *, heartbeat: Callable[[], None]) -> None:
+        try:
+            while True:
+                try:
+                    returncode = self.process.wait(timeout=self.poll_seconds)
+                    break
+                except subprocess.TimeoutExpired:
+                    heartbeat()
+            if returncode != 0:
+                self.stderr.seek(0)
+                tail = self.stderr.read()[-500:].decode(errors="replace")
+                raise RuntimeError(f"preview proxy encode exited {returncode}: {tail}")
+            with open(self.output_path, "rb") as proxy:
+                self.blob_store.put(self.proxy_key, proxy)
+        finally:
+            self._cleanup()
+
+    def cancel(self) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        self._cleanup()
+
+    def _cleanup(self) -> None:
+        self.stderr.close()
+        try:
+            os.unlink(self.output_path)
+        except FileNotFoundError:
+            pass
 
 
 @dataclass(frozen=True)
@@ -80,6 +145,7 @@ class FfmpegMedia:
     # accepted implicitly -- CLAUDE.md's tunables rule wants it stated, like
     # scene_adaptive_threshold's own default already is.
     scene_min_scene_len: int = 15
+    preview_poll_seconds: float = 30.0
 
     def probe(self, key: str) -> ProbeResult:
         url = self.blob_store.signed_download_url(key, expires_in=self.url_expires_in)
@@ -176,3 +242,45 @@ class FfmpegMedia:
             cuts = [timecode.seconds for timecode in manager.get_cut_list(show_warning=False)]
             results.append(SceneCutWindow(cuts=cuts, cpu_seconds=cpu_seconds))
         return results
+
+    def start_preview_proxy(
+        self, key: str, *, proxy_key: str, spec: PreviewProxySpec
+    ) -> PreviewProxyEncode:
+        """ADR 0005: started before transcription and awaited after segmentation, so the
+        encode runs in the wall clock the task already spends blocked on vendor APIs.
+        Letterboxed into width x height so every source, any codec or orientation, comes
+        out as the one playback format. Written to a local temp file first: `+faststart`
+        rewrites the file after encoding, which a pipe cannot do. Unverified by the suite,
+        like `probe` (see the class docstring)."""
+        url = self.blob_store.signed_download_url(key, expires_in=self.url_expires_in)
+        handle, output_path = tempfile.mkstemp(suffix=".mp4")
+        os.close(handle)
+        stderr = tempfile.TemporaryFile()
+        width, height = spec.width, spec.height
+        process = subprocess.Popen(
+            [
+                "ffmpeg", "-v", "error", "-y", "-i", url,
+                "-vf",
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p",
+                "-b:v", str(spec.video_bitrate_bps),
+                "-maxrate", str(spec.video_bitrate_bps),
+                "-bufsize", str(spec.video_bitrate_bps * 2),
+                "-force_key_frames", f"expr:gte(t,n_forced*{spec.gop_seconds})",
+                "-c:a", "aac", "-b:a", str(spec.audio_bitrate_bps), "-ac", "2",
+                "-movflags", "+faststart",
+                output_path,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+        )
+        return _FfmpegProxyEncode(
+            process=process,
+            output_path=output_path,
+            stderr=stderr,
+            blob_store=self.blob_store,
+            proxy_key=proxy_key,
+            poll_seconds=self.preview_poll_seconds,
+        )

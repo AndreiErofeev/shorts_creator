@@ -12,7 +12,7 @@ from typing import Any, BinaryIO
 
 from vidrezo.ports.blob_store import NoSuchUpload
 from vidrezo.ports.mailer import Mail
-from vidrezo.ports.media import AudioChunk, ProbeResult, SceneCutWindow
+from vidrezo.ports.media import AudioChunk, PreviewProxySpec, ProbeResult, SceneCutWindow
 from vidrezo.ports.queue import QueueMessage
 from vidrezo.ports.segmentation import (
     CritiqueResult,
@@ -212,6 +212,13 @@ class FakeMedia:
     # path (jobs/handlers.py's try/except around the port call) without needing a real
     # broken adapter.
     scene_cuts_raises: bool = False
+    # KAN-98: the proxy lands in this store when its encode is awaited; scriptable
+    # failure at start (the adapter could not launch) or at wait (the encode failed).
+    blob_store: Any = None
+    preview_proxy_calls: list[dict[str, Any]] = field(default_factory=list)
+    preview_proxy_cancelled: list[str] = field(default_factory=list)
+    preview_proxy_start_fails: bool = False
+    preview_proxy_encode_fails: bool = False
 
     def probe(self, key: str) -> ProbeResult:
         return ProbeResult(duration_seconds=self.probed_duration_seconds)
@@ -248,6 +255,40 @@ class FakeMedia:
             index = min(len(self.scene_cut_calls) - 1, len(self.scene_cut_windows) - 1)
             results.append(self.scene_cut_windows[index])
         return results
+
+    def start_preview_proxy(
+        self, key: str, *, proxy_key: str, spec: PreviewProxySpec
+    ) -> _FakePreviewEncode:
+        self.preview_proxy_calls.append(
+            {
+                "key": key,
+                "proxy_key": proxy_key,
+                "width": spec.width,
+                "height": spec.height,
+                "video_bitrate_bps": spec.video_bitrate_bps,
+                "audio_bitrate_bps": spec.audio_bitrate_bps,
+                "gop_seconds": spec.gop_seconds,
+            }
+        )
+        if self.preview_proxy_start_fails:
+            raise RuntimeError("ffmpeg could not be launched")
+        return _FakePreviewEncode(media=self, proxy_key=proxy_key)
+
+
+@dataclass
+class _FakePreviewEncode:
+    media: FakeMedia
+    proxy_key: str
+
+    def wait(self, *, heartbeat) -> None:
+        # Already finished when awaited, so no heartbeat is due -- the real adapter only
+        # sends one per poll interval it is still waiting.
+        if self.media.preview_proxy_encode_fails:
+            raise RuntimeError("preview proxy encode exited 1")
+        self.media.blob_store.put(self.proxy_key, io.BytesIO(b"proxy-mp4"))
+
+    def cancel(self) -> None:
+        self.media.preview_proxy_cancelled.append(self.proxy_key)
 
 
 # --- Import (KAN-91) -------------------------------------------------------------------

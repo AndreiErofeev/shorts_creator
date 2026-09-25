@@ -74,6 +74,48 @@ export type AnalysisCopy = {
   retry_failed: string;
 };
 
+// KAN-98: the review screen. Templates carry {count}; nothing here is hard-coded client-side.
+export type ReviewCopy = {
+  suggestion_title: string;
+  suggestion_body: string;
+  suggestion_cta: string;
+  keep: string;
+  skip: string;
+  kept: string;
+  skipped: string;
+  play: string;
+  stop: string;
+  caption_preview_toggle: string;
+  caption_style_label: string;
+  caption_style_labels: Record<string, string>;
+  adjust: string;
+  adjust_empty: string;
+  preview_pending: string;
+  preview_unavailable: string;
+  update_failed: string;
+  length_label: string;
+  rerun_cta: string;
+  rerun_placeholder: string;
+};
+
+// ADR 0005: shared with the libass generator, so the overlay and a Render cannot drift.
+// Ratios are of the video's height.
+export type CaptionStyleTokens = {
+  font_family: string;
+  font_weight: number;
+  font_size_ratio: number;
+  position: "top" | "center" | "bottom";
+  margin_ratio: number;
+  text_color: string;
+  outline_color: string;
+  outline_ratio: number;
+  box_color: string;
+  highlight_mode: "none" | "word";
+  highlight_color: string;
+  uppercase: boolean;
+  words_per_line: number;
+};
+
 export type SourceVideoLanguageCopy = {
   label: string;
   detected_note: string;
@@ -97,7 +139,12 @@ export type AppConfig = {
     account: AccountCopy;
     analysis: AnalysisCopy;
     source_video_language: SourceVideoLanguageCopy;
+    review: ReviewCopy;
   };
+  review: {
+    suggestion_count: number;
+  };
+  caption_styles: Record<string, CaptionStyleTokens>;
   source_video: {
     part_size_bytes: number;
     poll_interval_ms: number;

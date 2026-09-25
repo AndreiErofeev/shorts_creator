@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -21,7 +21,7 @@ from vidrezo.domain.analysis import (
     quote_credits,
     zero_candidate_streak,
 )
-from vidrezo.domain.candidate import tier_for
+from vidrezo.domain.candidate import CandidateState, tier_for
 from vidrezo.domain.credit_ledger import BalanceWouldGoNegative, CreditEntryKind
 from vidrezo.domain.jobs import JobKind, JobStatus
 from vidrezo.ports import Ports
@@ -362,6 +362,7 @@ def list_candidates(
     source_video_id: UUID,
     analysis_id: UUID,
     pool: ConnectionPool = Depends(get_pool),
+    ports: Ports = Depends(get_ports),
     config: Config = Depends(get_config),
     account: tuple[UUID, str] = Depends(get_current_account),
 ) -> dict[str, Any]:
@@ -374,25 +375,21 @@ def list_candidates(
     with pool.connection() as conn:
         # Authorization: 404s the same way a source video owned by someone else does,
         # before this Analysis's existence (or its candidate_count) is ever revealed.
-        _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
+        source_video = _get_owned_source_video(
+            conn, source_video_id=source_video_id, account_id=account_id
+        )
         analysis = store.get_analysis(conn, analysis_id=analysis_id)
         if analysis is None or analysis.source_video_id != source_video_id:
             raise HTTPException(status_code=404, detail="Analysis not found")
         rows = store.candidates_for_analysis(conn, analysis_id=analysis_id)
         failure = _failure_view(conn, analysis=analysis, config=config)
-
-    thresholds = config.setting("segmentation", "tier_thresholds")
-    candidates = [
-        {
-            "id": str(row.id),
-            "title": row.title,
-            "reason": row.reason,
-            "tier": tier_for(row.score, thresholds=thresholds),
-            "state": row.state,
-            "rank": row.rank,
-            "start_seconds": row.start_seconds,
-            "end_seconds": row.end_seconds,
+        words_by_chunk = {
+            chunk.chunk_index: chunk.words
+            for chunk in store.transcript_chunks(conn, analysis_id=analysis_id)
         }
+
+    candidates = [
+        _candidate_view(row, config=config, words=_words_within(row, words_by_chunk))
         for row in rows
     ]
     requested_count = analysis.candidate_count
@@ -405,12 +402,114 @@ def list_candidates(
 
     return {
         "state": analysis.state,
+        "preset": analysis.preset,
         "requested_count": requested_count,
         "returned_count": returned_count,
         "note": note,
         "failure": failure,
+        "suggestion": _suggestion(analysis, candidates, config=config),
+        "preview": _preview_view(source_video, analysis, ports=ports, config=config),
         "candidates": candidates,
     }
+
+
+def _candidate_view(
+    row: store.CandidateRow, *, config: Config, words: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """`score` (AC2) is never in this payload, in any form -- only `tier_for()`'s label."""
+    view = {
+        "id": str(row.id),
+        "title": row.title,
+        "reason": row.reason,
+        "tier": tier_for(row.score, thresholds=config.setting("segmentation", "tier_thresholds")),
+        "state": row.state,
+        "rank": row.rank,
+        "start_seconds": row.start_seconds,
+        "end_seconds": row.end_seconds,
+    }
+    if words is not None:
+        view["words"] = words
+    return view
+
+
+def _words_within(
+    row: store.CandidateRow, words_by_chunk: dict[int, list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    """The Candidate's own words off its transcript chunk, for the caption preview overlay
+    (ADR 0005). Empty once the transcript has been swept."""
+    words = [
+        {"text": w["text"], "start": w["start"], "end": w["end"]}
+        for w in words_by_chunk.get(row.chunk_index, [])
+        if w["start"] >= row.start_seconds and w["end"] <= row.end_seconds
+    ]
+    return sorted(words, key=lambda w: w["start"])
+
+
+def _suggestion(
+    analysis: store.AnalysisRow, candidates: list[dict[str, Any]], *, config: Config
+) -> dict[str, Any] | None:
+    """The guided state's one suggested action -- keep the top N by rank -- offered only
+    while nothing has been decided yet; the first Keep or Skip ends it."""
+    if analysis.state != AnalysisState.SUCCEEDED or not candidates:
+        return None
+    if any(c["state"] != CandidateState.PROPOSED for c in candidates):
+        return None
+    top = candidates[: config.public["review"]["suggestion_count"]]
+    return {"count": len(top), "candidate_ids": [c["id"] for c in top]}
+
+
+def _preview_view(
+    source_video: store.SourceVideoRow,
+    analysis: store.AnalysisRow,
+    *,
+    ports: Ports,
+    config: Config,
+) -> dict[str, Any]:
+    """ADR 0005: every Candidate plays by seeking the Source Video's one proxy. Signing is
+    local computation, not an outbound call (ADR 0002). The proxy is recorded before the
+    Analysis settles, so a settled Analysis without one means the encode failed."""
+    copy = config.public["copy"]["review"]
+    if source_video.preview_proxy_key is not None:
+        url = ports.blob_store.signed_download_url(
+            source_video.preview_proxy_key,
+            expires_in=config.setting("preview", "url_expires_in_seconds"),
+        )
+        return {"status": "ready", "url": url, "note": None}
+    if analysis.state == AnalysisState.CONFIRMED:
+        return {"status": "pending", "url": None, "note": copy["preview_pending"]}
+    return {"status": "unavailable", "url": None, "note": copy["preview_unavailable"]}
+
+
+class UpdateCandidateRequest(BaseModel):
+    state: Literal["proposed", "kept", "rejected"]
+
+
+@router.patch("/{analysis_id}/candidates/{candidate_id}")
+def update_candidate(
+    source_video_id: UUID,
+    analysis_id: UUID,
+    candidate_id: UUID,
+    request: UpdateCandidateRequest,
+    pool: ConnectionPool = Depends(get_pool),
+    config: Config = Depends(get_config),
+    account: tuple[UUID, str] = Depends(get_current_account),
+) -> dict[str, Any]:
+    """Keep (`kept`) or Skip (`rejected`) a Candidate, or undo either (`proposed`)."""
+    account_id, _email = account
+    with pool.connection() as conn:
+        _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
+        analysis = store.get_analysis(conn, analysis_id=analysis_id)
+        candidate = store.get_candidate(conn, candidate_id=candidate_id)
+        if (
+            analysis is None
+            or analysis.source_video_id != source_video_id
+            or candidate is None
+            or candidate.analysis_id != analysis_id
+        ):
+            raise HTTPException(status_code=404, detail="Candidate not found")
+        store.update_candidate_state(conn, candidate_id=candidate_id, state=request.state)
+        candidate = store.get_candidate(conn, candidate_id=candidate_id)
+    return _candidate_view(candidate, config=config)
 
 
 def _retry_withdrawn(conn, *, analysis: store.AnalysisRow, config: Config) -> bool:

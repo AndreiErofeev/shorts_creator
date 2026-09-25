@@ -12,7 +12,14 @@ from vidrezo.config import load_config
 from vidrezo.db import build_pool
 from vidrezo.ports import Ports, S3BlobStore, SqsJobQueue, SystemClock
 from vidrezo.ports.mailer import Mail, Mailer
-from vidrezo.ports.media import AudioChunk, Media, ProbeResult, SceneCutWindow
+from vidrezo.ports.media import (
+    AudioChunk,
+    Media,
+    PreviewProxyEncode,
+    PreviewProxySpec,
+    ProbeResult,
+    SceneCutWindow,
+)
 from vidrezo.ports.segmentation import (
     CritiqueResult,
     Segmentation,
@@ -52,6 +59,11 @@ class ApiHasNoMedia(Media):
         self, key: str, *, windows: Sequence[tuple[float, float]]
     ) -> list[SceneCutWindow]:
         raise RuntimeError("the API must not detect scene cuts; an Analysis Job does")
+
+    def start_preview_proxy(
+        self, key: str, *, proxy_key: str, spec: PreviewProxySpec
+    ) -> PreviewProxyEncode:
+        raise RuntimeError("the API must not encode a preview proxy; an Analysis Job does")
 
 
 class ApiHasNoSourceFetch(SourceFetch):

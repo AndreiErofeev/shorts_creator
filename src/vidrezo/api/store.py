@@ -236,6 +236,7 @@ class SourceVideoRow:
     duration_seconds: float | None
     receive_failed_reason: str | None
     language: str | None
+    preview_proxy_key: str | None
 
 
 def insert_source_video(
@@ -280,8 +281,8 @@ def insert_source_video(
 def get_source_video(conn: Connection, *, source_video_id: UUID) -> SourceVideoRow | None:
     row = conn.execute(
         "SELECT id, account_id, kind, filename, declared_bytes, blob_key, upload_id,"
-        " platform, source_url, duration_seconds, receive_failed_reason, language"
-        " FROM source_video WHERE id = %s",
+        " platform, source_url, duration_seconds, receive_failed_reason, language,"
+        " preview_proxy_key FROM source_video WHERE id = %s",
         (source_video_id,),
     ).fetchone()
     return SourceVideoRow(*row) if row else None
@@ -300,6 +301,14 @@ def record_detected_language(conn: Connection, *, source_video_id: UUID, languag
     conn.execute(
         "UPDATE source_video SET language = %s WHERE id = %s AND language IS NULL",
         (language, source_video_id),
+    )
+
+
+def record_preview_proxy(conn: Connection, *, source_video_id: UUID, key: str) -> None:
+    """ADR 0005: set once, by the first Analysis whose encode lands; every later Analysis
+    of this Source Video reuses it."""
+    conn.execute(
+        "UPDATE source_video SET preview_proxy_key = %s WHERE id = %s", (key, source_video_id)
     )
 
 
@@ -1197,3 +1206,19 @@ def candidates_for_analysis(conn: Connection, *, analysis_id: UUID) -> list[Cand
         (analysis_id,),
     ).fetchall()
     return [CandidateRow(*row) for row in rows]
+
+
+def get_candidate(conn: Connection, *, candidate_id: UUID) -> CandidateRow | None:
+    row = conn.execute(
+        "SELECT id, analysis_id, chunk_index, rank, start_line_idx, end_line_idx, title,"
+        " reason, score, start_quote, end_quote, start_seconds, end_seconds,"
+        " match_start_ratio, match_end_ratio, snap, state, model, prompt_version,"
+        " critic_verdict, guard_moves, created_at"
+        " FROM candidate WHERE id = %s",
+        (candidate_id,),
+    ).fetchone()
+    return CandidateRow(*row) if row else None
+
+
+def update_candidate_state(conn: Connection, *, candidate_id: UUID, state: str) -> None:
+    conn.execute("UPDATE candidate SET state = %s WHERE id = %s", (state, candidate_id))

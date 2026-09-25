@@ -9,8 +9,8 @@ from vidrezo.ports.transcription import Word
 
 
 class CandidateState(StrEnum):
-    """CONTEXT.md Candidate: "States: proposed, kept, rejected." KAN-94 only ever writes
-    `proposed` -- Review (a later slice) is what transitions a Candidate."""
+    """CONTEXT.md Candidate: "States: proposed, kept, rejected." Segmentation writes
+    `proposed`; Keep/Skip on the review screen (KAN-98) moves it, either way and back."""
 
     PROPOSED = "proposed"
     KEPT = "kept"
