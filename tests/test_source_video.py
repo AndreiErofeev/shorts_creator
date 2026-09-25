@@ -560,6 +560,71 @@ class TestFailedImportCanBeRetried:
         assert ready["stage"] == "ready"
 
 
+class TestImportAttemptCap:
+    """KAN-112: each failed import Job lets /complete mint the next attempt (KAN-89), so
+    without a ceiling a client could buy unbounded worker effort on one Source Video."""
+
+    @pytest.fixture(autouse=True)
+    def _small_cap(self, config):
+        config.server["source_video"]["max_import_attempts"] = 2
+
+    def _incomplete_upload(self, client, blob_store):
+        part_size = 8 * 1024 * 1024
+        created = client.post(
+            "/source-videos", json=_upload_request(declared_bytes=part_size * 2 + 1000)
+        ).json()
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [1, 2])
+        return created
+
+    def test_n_failed_attempts_are_accepted_and_the_next_is_refused_for_good(
+        self, client, sign_in_as, blob_store, drain, config
+    ):
+        sign_in_as("creator@example.com")
+        max_attempts = config.setting("source_video", "max_import_attempts")
+        exhausted = config.public["copy"]["source_video"]["import_attempts_exhausted"]
+        created = self._incomplete_upload(client, blob_store)
+        source_video_id = created["id"]
+
+        for _ in range(max_attempts):
+            assert client.post(f"/source-videos/{source_video_id}/complete").status_code == 202
+            assert drain() == 1
+
+        refused = client.post(f"/source-videos/{source_video_id}/complete")
+        assert refused.status_code == 409
+        assert refused.json() == {"detail": exhausted}
+        assert drain() == 0  # no new attempt was queued
+
+        read = client.get(f"/source-videos/{source_video_id}").json()
+        assert read["stage"] == "receive_failed"
+        assert read["message"] == exhausted
+
+        # Terminal: even a now-complete upload does not revive it.
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [3])
+        assert client.post(f"/source-videos/{source_video_id}/complete").status_code == 409
+        assert drain() == 0
+
+    def test_a_retry_on_the_last_allowed_attempt_still_reaches_ready(
+        self, client, sign_in_as, blob_store, drain, media, config
+    ):
+        sign_in_as("creator@example.com")
+        max_attempts = config.setting("source_video", "max_import_attempts")
+        created = self._incomplete_upload(client, blob_store)
+        source_video_id = created["id"]
+
+        for _ in range(max_attempts - 1):
+            assert client.post(f"/source-videos/{source_video_id}/complete").status_code == 202
+            drain()
+        failed = client.get(f"/source-videos/{source_video_id}").json()
+        assert failed["stage"] == "receive_failed"
+        assert failed["message"] is None  # not yet exhausted: a retry is still on offer
+
+        blob_store.mark_parts_uploaded(created["upload"]["upload_id"], [3])
+        assert client.post(f"/source-videos/{source_video_id}/complete").status_code == 202
+        drain()
+
+        assert client.get(f"/source-videos/{source_video_id}").json()["stage"] == "ready"
+
+
 class TestImportJobRedelivery:
     def test_a_second_delivery_of_the_same_import_job_does_not_reprobe(
         self, client, sign_in_as, blob_store, queue, drain, media

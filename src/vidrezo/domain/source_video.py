@@ -11,6 +11,12 @@ class LatestJob:
     status: str
 
 
+@dataclass(frozen=True)
+class LatestImport:
+    status: str
+    attempt: int
+
+
 def stage_for(
     *,
     latest_job: LatestJob | None,
@@ -42,6 +48,16 @@ def stage_for(
             return "analyzing"
         return "ready"
     return "received"
+
+
+def import_attempts_exhausted(*, latest_import: LatestImport | None, max_attempts: int) -> bool:
+    """KAN-112: only a failed attempt can be retried, so only a failed one at the cap is
+    terminal."""
+    return (
+        latest_import is not None
+        and latest_import.status == JobStatus.FAILED
+        and latest_import.attempt >= max_attempts
+    )
 
 
 def exceeds_byte_limit(*, declared_bytes: int, max_bytes: int) -> bool:

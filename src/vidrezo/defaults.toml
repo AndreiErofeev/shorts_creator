@@ -52,6 +52,7 @@ submit = "Upload"
 too_large = "This video is larger than the {max_gb} GB we can accept here."
 too_long = "This video is longer than the {max_hours} hour limit we can process here."
 upload_failed = "We could not reach Vidrezo just then. Try again."
+import_attempts_exhausted = "We tried to receive this video several times and could not. Start a fresh upload."
 
 [public.copy.import]
 submit = "Import"
@@ -301,6 +302,9 @@ max_concurrency = 10
 [server.source_video]
 max_bytes = 5368709120      # 5 GB
 max_duration_seconds = 10800  # 3 hours
+# KAN-112: import Jobs per Source Video. At the cap /complete refuses and the video stays
+# receive_failed for good. Unrelated to public max_resume_attempts (browser part retries).
+max_import_attempts = 5
 
 [server.import]
 # KAN-91/KAN-37: URL import, direct egress, no proxy. supported_platforms/max_height_px
