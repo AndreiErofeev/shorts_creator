@@ -105,6 +105,10 @@ class _FfmpegProxyEncode:
     def wait(self, *, heartbeat: Callable[[], None]) -> None:
         try:
             while True:
+                # Finished is finished: the bound only limits an encode still running.
+                returncode = self.process.poll()
+                if returncode is not None:
+                    break
                 remaining = self.deadline - time.monotonic()
                 if remaining <= 0:
                     raise PreviewProxyFailed("preview proxy encode ran past max_encode_seconds")
@@ -275,8 +279,9 @@ class FfmpegMedia:
         width, height = spec.width, spec.height
         handle, output_path = tempfile.mkstemp(suffix=".mp4")
         os.close(handle)
-        stderr = tempfile.TemporaryFile()
+        stderr = None
         try:
+            stderr = tempfile.TemporaryFile()
             process = subprocess.Popen(
                 [
                     "ffmpeg", "-v", "error", "-y",
@@ -301,7 +306,8 @@ class FfmpegMedia:
                 stderr=stderr,
             )
         except BaseException:
-            stderr.close()
+            if stderr is not None:
+                stderr.close()
             os.unlink(output_path)
             raise
         return _FfmpegProxyEncode(

@@ -452,8 +452,9 @@ def _words_within(
 def _suggestion(
     analysis: store.AnalysisRow, candidates: list[dict[str, Any]], *, config: Config
 ) -> dict[str, Any] | None:
-    """The guided state's one suggested action -- keep the top N by rank -- offered only
-    while nothing has been decided yet; the first Keep or Skip ends it. Offered as soon as
+    """The guided state's one suggested action -- keep the top N by rank -- offered while
+    every Candidate is still proposed: a Keep or Skip ends it, undoing back to all-proposed
+    brings it back. Offered as soon as
     Candidates exist, without waiting for the Analysis to settle: they are committed in
     one transaction and an Analysis with any Candidate always settles succeeded."""
     if analysis.state == AnalysisState.FAILED or not candidates:

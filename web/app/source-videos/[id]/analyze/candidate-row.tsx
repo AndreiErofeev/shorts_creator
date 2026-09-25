@@ -33,6 +33,8 @@ export function CandidateRow({
   disabled,
   onDecide,
   onPreviewError,
+  onPreviewPlaying,
+  onStopped,
 }: {
   candidate: Candidate;
   words: TimedWord[];
@@ -45,6 +47,8 @@ export function CandidateRow({
   disabled: boolean;
   onDecide: (state: CandidateState) => void;
   onPreviewError: (url: string) => void;
+  onPreviewPlaying: (url: string) => void;
+  onStopped: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
 
@@ -89,6 +93,8 @@ export function CandidateRow({
           words={words}
           captionTokens={captionTokens}
           onError={onPreviewError}
+          onPlaying={onPreviewPlaying}
+          onPaused={onStopped}
         />
       )}
 

@@ -2,12 +2,16 @@
 preview off one proxy per Source Video (ADR 0005)."""
 
 import io
+import subprocess
+import sys
+import time
 
 import pytest
 
 from tests.test_segmentation import _spaced_candidate_words
 from tests.test_transcription import _ready_source_video
 from vidrezo.ports.blob_store import S3BlobStore
+from vidrezo.ports.media import FfmpegMedia, PreviewProxyFailed, PreviewProxySpec
 from vidrezo.ports.segmentation import RawCandidate, SegmentationResult
 
 SOURCE_SECONDS = 1200
@@ -219,6 +223,16 @@ class TestGuidedSuggestion:
 
         assert _read(client, source_video_id, analysis_id)["suggestion"] is None
 
+    def test_undoing_back_to_all_proposed_brings_the_suggestion_back(self, reviewable, client):
+        source_video_id, analysis_id = reviewable(5)
+        original = _read(client, source_video_id, analysis_id)["suggestion"]
+        last = _read(client, source_video_id, analysis_id)["candidates"][-1]
+
+        _set_state(client, source_video_id, analysis_id, last["id"], "kept")
+        _set_state(client, source_video_id, analysis_id, last["id"], "proposed")
+
+        assert _read(client, source_video_id, analysis_id)["suggestion"] == original
+
     def test_the_suggestion_does_not_wait_for_the_proxy(
         self, reviewable, client, media, drain, config
     ):
@@ -396,8 +410,8 @@ class TestCaptionPreviewInputs:
         assert set(styles) == {"plain", "highlight", "boxed"}
         for tokens in styles.values():
             assert {"font_family", "font_size_ratio", "position", "text_color",
-                    "highlight_mode", "words_per_line", "line_height", "box_padding_em",
-                    "box_radius_em"} <= set(tokens)
+                    "highlight_mode", "words_per_line", "line_height", "box_padding_y_em",
+                    "box_padding_x_em", "box_radius_em"} <= set(tokens)
         assert set(body["copy"]["review"]["caption_style_labels"]) == set(styles)
 
 
@@ -433,3 +447,54 @@ class TestProxyUploadIsTyped:
         store.put("source-videos/x/import", io.BytesIO(b"raw"))
 
         assert calls == [{"ContentType": "video/mp4"}, None]
+
+
+class TestFfmpegProxyEncodeBound:
+    """The bound limits a running encode; an encode that already finished is done, however
+    long transcription and segmentation took before the handler came to collect it."""
+
+    def _spec(self, max_encode_seconds: float) -> PreviewProxySpec:
+        return PreviewProxySpec(854, 480, 800_000, 96_000, 2, "veryfast", 2, 2.0, 30,
+                                max_encode_seconds)
+
+    def _media(self, monkeypatch, script: str) -> FfmpegMedia:
+        real_popen = subprocess.Popen
+
+        def encode_stand_in(args, **kwargs):
+            with open(args[-1], "wb") as output:
+                output.write(b"proxy")
+            return real_popen([sys.executable, "-c", script], **kwargs)
+
+        monkeypatch.setattr("vidrezo.ports.media.subprocess.Popen", encode_stand_in)
+
+        class _Signer:
+            def signed_download_url(self, key, *, expires_in):
+                return key
+
+        return FfmpegMedia(blob_store=_Signer(), preview_poll_seconds=0.01)
+
+    def test_an_encode_that_finished_before_the_deadline_is_collected_after_it(
+        self, monkeypatch
+    ):
+        encode = self._media(monkeypatch, "pass").start_preview_proxy(
+            "source", spec=self._spec(0.05)
+        )
+        encode.process.wait()
+        time.sleep(0.1)
+
+        encode.wait(heartbeat=lambda: None)
+
+        with encode.open() as output:
+            assert output.read() == b"proxy"
+        encode.cancel()
+
+    def test_an_encode_still_running_at_the_deadline_is_killed_and_failed(self, monkeypatch):
+        encode = self._media(monkeypatch, "import time; time.sleep(30)").start_preview_proxy(
+            "source", spec=self._spec(0.05)
+        )
+
+        with pytest.raises(PreviewProxyFailed):
+            encode.wait(heartbeat=lambda: None)
+
+        assert encode.process.poll() is not None
+        encode.cancel()

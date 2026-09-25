@@ -18,6 +18,8 @@ export function CandidatePlayer({
   words,
   captionTokens,
   onError,
+  onPlaying,
+  onPaused,
 }: {
   videoRef: RefObject<HTMLVideoElement | null>;
   url: string;
@@ -27,6 +29,8 @@ export function CandidatePlayer({
   words: TimedWord[];
   captionTokens: CaptionStyleTokens | null;
   onError: (url: string) => void;
+  onPlaying: (url: string) => void;
+  onPaused: () => void;
 }) {
   const [currentTime, setCurrentTime] = useState(start);
   const [height, setHeight] = useState(0);
@@ -73,6 +77,8 @@ export function CandidatePlayer({
         onPlay={handlePlay}
         onSeeked={() => setCurrentTime(videoRef.current?.currentTime ?? start)}
         onError={() => onError(url)}
+        onPlaying={() => onPlaying(url)}
+        onPause={onPaused}
         className="block w-full"
       />
       {captionTokens && (

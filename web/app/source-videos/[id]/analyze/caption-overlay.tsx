@@ -65,7 +65,9 @@ export function CaptionOverlay({
           WebkitTextStroke: outline,
           paintOrder: "stroke fill",
           background: tokens.box_color || undefined,
-          padding: tokens.box_color ? `${tokens.box_padding_em}em` : undefined,
+          padding: tokens.box_color
+            ? `${tokens.box_padding_y_em}em ${tokens.box_padding_x_em}em`
+            : undefined,
           borderRadius: tokens.box_color ? `${tokens.box_radius_em}em` : undefined,
         }}
       >

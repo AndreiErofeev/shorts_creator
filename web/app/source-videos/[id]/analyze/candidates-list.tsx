@@ -30,7 +30,7 @@ type CandidatesResponse = {
 /** The review screen (KAN-98): tier, title and reason per Candidate -- never the score --
  * with Keep/Skip, in-place playback off the one preview proxy, a Caption Style preview
  * toggle, and a collapsed per-row "adjust" disclosure. Leads with one suggested action
- * while nothing is decided. States "X of N requested" when short (server `note`). Polls
+ * while every Candidate is still proposed (the server's `suggestion`). States "X of N requested" when short (server `note`). Polls
  * until the Analysis leaves `confirmed`, since the proxy lands just before it settles. */
 export function CandidatesList({
   sourceVideoId,
@@ -66,6 +66,9 @@ export function CandidatesList({
   const [overrides, setOverrides] = useState<Record<string, CandidateState>>({});
   const [previewBroken, setPreviewBroken] = useState(false);
   const refreshedUrl = useRef<string | null>(null);
+  // Bumped per saved decision, so a read that started before it cannot restore a stale
+  // suggestion.
+  const decisionVersion = useRef(0);
 
   // A retry swaps in a new analysisId: start its read from scratch.
   useEffect(() => {
@@ -135,6 +138,23 @@ export function CandidatesList({
     if (saved.size < candidateIds.length) setUpdateFailed(true);
     if (saved.size === 0) return;
     setOverrides((current) => ({ ...current, ...Object.fromEntries(saved) }));
+    // The suggestion is the server's: a Keep or Skip ends it at once (as the server
+    // does), and a re-read brings it back if an undo returned everything to proposed.
+    const version = ++decisionVersion.current;
+    if (state !== "proposed") setData((current) => current && { ...current, suggestion: null });
+    try {
+      const body = await readCandidates();
+      if (body && version === decisionVersion.current) {
+        setData((current) => current && { ...current, suggestion: body.suggestion });
+      }
+    } catch {
+      // the next decision or reload re-reads it
+    }
+  }
+
+  // Once a re-signed URL has actually played, a later expiry may re-sign again.
+  function handlePreviewPlaying(url: string) {
+    if (url === refreshedUrl.current) refreshedUrl.current = null;
   }
 
   async function retry() {
@@ -168,15 +188,21 @@ export function CandidatesList({
     async function poll() {
       let failed = false;
       try {
+        const version = decisionVersion.current;
         const body = await readCandidates();
         if (body) {
           if (cancelled) return;
           // Keep a URL the player already holds: swapping src would restart playback.
-          setData((current) =>
-            current?.preview.status === "ready" && body.preview.status === "ready"
-              ? { ...body, preview: current.preview }
-              : body
-          );
+          // Keep the suggestion if a decision was saved while this read was in flight.
+          setData((current) => {
+            const next =
+              current?.preview.status === "ready" && body.preview.status === "ready"
+                ? { ...body, preview: current.preview }
+                : body;
+            return current && version !== decisionVersion.current
+              ? { ...next, suggestion: current.suggestion }
+              : next;
+          });
           consecutiveFailures = 0;
           if (body.state !== "confirmed") {
             setSettled(true);
@@ -218,9 +244,7 @@ export function CandidatesList({
 
   if (data === null) return null;
 
-  // Mirrors the server: the first decision ends the guided suggestion.
-  const decided = Object.keys(overrides).length > 0;
-  const suggestion = decided ? null : data.suggestion;
+  const suggestion = data.suggestion;
   const candidates = data.candidates.map((c) =>
     c.id in overrides ? { ...c, state: overrides[c.id] } : c
   );
@@ -346,6 +370,10 @@ export function CandidatesList({
                 disabled={saving}
                 onDecide={(state) => setState([candidate.id], state)}
                 onPreviewError={handlePreviewError}
+                onPreviewPlaying={handlePreviewPlaying}
+                onStopped={() =>
+                  setPlayingId((current) => (current === candidate.id ? null : current))
+                }
               />
             ))}
           </ul>
