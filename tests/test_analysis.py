@@ -676,16 +676,17 @@ class TestOneChargePerReferenceIsEnforcedByTheDatabase:
 
         with clean_database.connection() as conn:
             conn.autocommit = False
-            for kind, note in (
-                ("refund", "a refund"),
-                ("grant", "first grant"),
-                ("grant", "second grant"),
+            # KAN-99 (0020): a Refund reverses the whole Charge, 180 for this 3-hour source.
+            for kind, amount, note in (
+                ("refund", 180, "a refund"),
+                ("grant", 90, "first grant"),
+                ("grant", 90, "second grant"),
             ):
                 api_store.insert_credit_entry(
                     conn,
                     account_id=account_id,
                     kind=kind,
-                    amount=90,
+                    amount=amount,
                     actor="admin:ops",
                     reference_type=ANALYSIS_REFERENCE_TYPE,
                     reference_id=UUID(analysis_id),

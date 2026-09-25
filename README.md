@@ -33,6 +33,15 @@ uv sync                 # Python, needs 3.11+
 cd web && npm install   # frontend
 ```
 
+## Admin
+
+The admin signs in by magic link like anyone else; admin routes (`/admin/*`, web `/admin/jobs`)
+admit a session whose address is listed in a local, git-ignored allowlist (interim, KAN-122
+replaces it): `cp admins.example.toml admins.local.toml` and edit `emails`, or point
+`VIDREZO_ADMINS_PATH` elsewhere. Read per request; missing or empty file = no admins. A
+relative path resolves against the source checkout, so deployed environments must set an
+absolute `VIDREZO_ADMINS_PATH`.
+
 ## Tests
 
 ```sh

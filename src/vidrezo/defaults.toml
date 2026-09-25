@@ -180,6 +180,46 @@ clip_retention_label = "Clips are kept for {days} days"
 not_signed_in = "Sign in to see your account."
 request_failed = "We could not reach Vidrezo just then. Try again."
 
+# KAN-99: the admin Jobs panel. Who is an admin never appears here (server-only file, see
+# [server.admin]); only the words the panel renders.
+[public.copy.admin]
+jobs_title = "Jobs"
+jobs_lead = "A failed attempt offers Retry; a finished Analysis offers one Refund."
+not_signed_in = "Sign in to see the admin panel."
+not_admin = "This page is for the Vidrezo admin."
+request_failed = "We could not reach Vidrezo just then. Try again."
+empty = "No Jobs yet."
+column_kind = "Kind"
+column_status = "Status"
+column_attempt = "Attempt"
+column_account = "Account"
+column_queued = "Queued"
+column_took = "Took"
+column_cost = "Vendor cost"
+column_error = "Error"
+retry = "Retry"
+retried = "Retry queued as attempt {attempt}."
+refund = "Refund Analysis"
+refunded = "Refunded"
+refund_done = "Refunded {credits} Credits."
+refund_already = "This Analysis was already refunded."
+refund_note = "Admin refund"
+retry_not_failed = "Only the latest attempt of a failed Job can be retried."
+retry_kind_unsupported = "This kind of Job cannot be retried from the panel. A sign-in link is re-requested by its owner."
+refund_not_finished = "This Analysis is still running. Refund it once it has finished."
+job_not_found = "No such Job."
+analysis_not_found = "No such Analysis."
+retry_target_gone = "This Job's Source Video or Analysis no longer exists, so it cannot be retried."
+cost_title = "Cost per source hour"
+cost_measured_template = "Measured: {cost} per source hour over {hours} source hours."
+cost_modelled_template = "Modelled: {cost} per source hour."
+cost_no_data = "No analysed source hours yet."
+
+[public.admin]
+# spec-mvp.md story 82: the modelled vendor cost the measured figure is checked against.
+# Microcents: 1 cent = 10,000, so $0.095 = 95,000.
+modelled_cost_per_source_hour_microcents = 95000
+
 [server.magic_link]
 token_ttl_seconds = 900
 session_ttl_seconds = 1209600
@@ -443,3 +483,10 @@ subject = "No Vidrezo account for this address"
 body = """Someone asked for a sign-in link for this address, but it has no Vidrezo account.
 
 Vidrezo is invite-only right now. If you were sent an invite link, use that instead."""
+
+[server.admin]
+# KAN-99 interim (KAN-122 replaces it): admins are the email addresses in a TOML file
+# (`emails = [...]`) that git never tracks. VIDREZO_ADMINS_PATH overrides this path,
+# which is relative to the repo root. A missing or empty file means no admins.
+allowlist_path = "admins.local.toml"
+jobs_page_size = 200
