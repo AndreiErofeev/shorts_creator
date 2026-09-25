@@ -111,8 +111,8 @@ confirm = "Confirm and charge {credits} Credits"
 # button label — rendering an instruction ("Confirm and charge...") as the success
 # message told the user to do the thing they had just done.
 confirmed = "Analysis confirmed. {credits} Credits charged. We'll start finding candidates."
-# The same moment, when this confirmation charged nothing: a duplicate submit, or a
-# retry of an Analysis whose first attempt failed. The work is paid for and queued.
+# The same moment, when this confirmation charged nothing: a duplicate submit. The work
+# is paid for and queued. (A retry after a failure is charged again -- KAN-96.)
 confirmed_already_paid = "Analysis confirmed. You already paid {credits} Credits for this one."
 not_ready = "This Source Video isn't ready yet."
 too_short_for_any_count = "This Source Video is too short to offer any candidate count at this length."
@@ -127,6 +127,15 @@ candidates_shortfall_template = "Found {returned} of {requested} requested candi
 candidates_title = "Candidates"
 candidates_empty = "No candidates yet."
 candidates_poll_failed = "We could not check for candidates just now. Try reloading this page."
+# KAN-96: a failed Analysis (zero usable Candidates) refunds itself. It leads with one
+# action -- retry_cta, a new Analysis charged again -- until the source has come back empty
+# server.analysis.retry_cta_withdrawn_after_zero_candidate times running; then
+# retry_withdrawn replaces it.
+failed_refunded = "This Analysis found nothing we could cut, so we refunded its Credits."
+retry_cta = "Try again"
+retry_withdrawn = "This Source Video holds no speech we can cut into clips. Your Credits were refunded."
+retry_not_available = "Only a failed Analysis can be retried."
+retry_failed = "We could not start the retry. Try again."
 
 [public.copy.analysis.preset_labels]
 short = "Short"
@@ -243,6 +252,9 @@ default_grant_amount = 180
 # never to a preset's own, narrower lo/hi.
 absolute_lo_seconds = 15
 absolute_hi_seconds = 300
+# KAN-96: consecutive zero-Candidate Analyses on one Source Video after which the retry
+# CTA is withdrawn (spec-mvp.md: "a second consecutive").
+retry_cta_withdrawn_after_zero_candidate = 2
 
 # AC3: per-preset typical clip length, the input to "N <= source_seconds /
 # typical_clip_seconds". Server-only — the offer-table computation runs server-side in

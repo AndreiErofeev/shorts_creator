@@ -19,6 +19,7 @@ from vidrezo.domain.analysis import (
     idempotency_key_for,
     offerable_candidate_counts,
     quote_credits,
+    zero_candidate_streak,
 )
 from vidrezo.domain.candidate import tier_for
 from vidrezo.domain.credit_ledger import BalanceWouldGoNegative, CreditEntryKind
@@ -102,6 +103,78 @@ def _insufficient_balance(*, balance: int, credits_required: int, config: Config
     )
 
 
+def _open_analysis(
+    conn,
+    *,
+    account_id: UUID,
+    source_video_id: UUID,
+    preset: str,
+    lo: int,
+    hi: int,
+    candidate_count: int,
+    credits: int,
+    idempotency_key: str,
+    retry_of: UUID | None,
+    actor: str,
+    now,
+    config: Config,
+) -> tuple[UUID, UUID | None, bool]:
+    """Analysis + Charge + Job in the caller's transaction (D1's order), under the caller's
+    seed-2 lock. A failure that already has its retry hands that one back uncharged, so a
+    double-submitted retry charges once (`analysis_one_retry_per_failure`, 0016, is the
+    backstop). Returns (analysis_id, job_id or None, charged)."""
+    if retry_of is not None:
+        existing_retry = store.retry_for(conn, analysis_id=retry_of)
+        if existing_retry is not None:
+            return existing_retry, None, False
+
+    # Below-zero guard (AC6), under the same seed-0 lock every other negative-amount
+    # write for this account uses. `insert_credit_entry` re-checks under the same
+    # reentrant lock and migration 0007's trigger backstops both; this one only makes
+    # the refusal happen before `insert_analysis` does work that would be rolled back.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(account_id),))
+    balance = store.balance_for_account(conn, account_id=account_id)
+    if balance < credits:
+        raise InsufficientBalance(balance=balance, credits_required=credits)
+
+    analysis_id = uuid4()
+    store.insert_analysis(
+        conn,
+        analysis_id=analysis_id,
+        account_id=account_id,
+        source_video_id=source_video_id,
+        preset=preset,
+        clip_lo_seconds=lo,
+        clip_hi_seconds=hi,
+        candidate_count=candidate_count,
+        state=AnalysisState.CONFIRMED,
+        now=now,
+        retry_of=retry_of,
+    )
+    store.insert_credit_entry(
+        conn,
+        account_id=account_id,
+        kind=CreditEntryKind.CHARGE,
+        amount=-credits,
+        actor=actor,
+        reference_type=ANALYSIS_REFERENCE_TYPE,
+        reference_id=analysis_id,
+        note="Analysis retry" if retry_of is not None else "Analysis confirmation",
+        now=now,
+        config=config,
+    )
+    job_id = store.insert_job(
+        conn,
+        kind=JobKind.ANALYSIS,
+        payload={"analysis_id": str(analysis_id), "source_video_id": str(source_video_id)},
+        reference_type=ANALYSIS_REFERENCE_TYPE,
+        reference_id=analysis_id,
+        idempotency_key=idempotency_key,
+        now=now,
+    )
+    return analysis_id, job_id, True
+
+
 @router.post("/quote")
 def quote_analysis(
     source_video_id: UUID,
@@ -148,8 +221,9 @@ def confirm_analysis(
     in one transaction (D1's order), enqueues only after commit (mirrors
     source_video.py's `_create_import`). A duplicate confirmation (D5: same preset,
     clamped window and candidate_count) collides on the Job's idempotency key before
-    anything else is written, so it never reaches a second Charge -- whatever state
-    that earlier Job is in, FAILED included.
+    anything else is written, so it never reaches a second Charge -- unless that earlier
+    Job FAILED: its Analysis was refunded (KAN-96), so this is a retry, a new Analysis
+    charged again.
 
     The response separates the two numbers that used to be conflated: `analysis_cost`
     is what this Analysis cost (the quote, always), and `credits_charged` is what THIS
@@ -205,89 +279,27 @@ def confirm_analysis(
             existing = store.job_by_idempotency_key(
                 conn, kind=JobKind.ANALYSIS, idempotency_key=idempotency_key
             )
-            if existing is not None:
-                # The Charge belongs to the Analysis, not to a Job attempt. `insert_job`
-                # mints `attempt + 1` once the latest attempt is FAILED, which KAN-89
-                # needs so a failed import can be retried; inheriting that licence here
-                # made a FAILED Job read as "no Analysis exists yet" and charged the
-                # account a second time for work it had already bought. Reachable
-                # whenever transcription fails (a vendor error, a worker crash).
-                #
-                # A FAILED attempt is paid-for work that did not run, so it earns a
-                # fresh attempt against the same Analysis -- never a second Charge.
+            if existing is not None and existing.status != JobStatus.FAILED:
                 analysis_id = existing.reference_id
-                if existing.status == JobStatus.FAILED:
-                    job_id = store.insert_job(
-                        conn,
-                        kind=JobKind.ANALYSIS,
-                        payload={
-                            "analysis_id": str(analysis_id),
-                            "source_video_id": str(source_video_id),
-                        },
-                        reference_type=ANALYSIS_REFERENCE_TYPE,
-                        reference_id=analysis_id,
-                        idempotency_key=idempotency_key,
-                        now=now,
-                    )
             else:
-                # Below-zero guard (AC6), under the same seed-0 lock every other
-                # negative-amount write for this account already uses.
-                #
-                # Honest about what this lock now buys, after repair cycle 2: not
-                # correctness. `insert_credit_entry` re-acquires this same lock and
-                # re-checks the same predicate, and migration 0007's trigger backstops
-                # both, so with `BalanceWouldGoNegative` now mapped to AC6's refusal
-                # (see the handler below) removing this line changes nothing a caller
-                # can observe -- measured, racing two distinct confirms against a
-                # balance covering one: identical statuses, one Charge, balance 0,
-                # one Analysis row, with and without it. It stays because it makes the
-                # refusal happen BEFORE `insert_analysis` does work that would only be
-                # rolled back, not because the money depends on it.
-                conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(account_id),)
-                )
-                balance = store.balance_for_account(conn, account_id=account_id)
-                if balance < credits:
-                    raise InsufficientBalance(balance=balance, credits_required=credits)
-
-                analysis_id = uuid4()
-                store.insert_analysis(
+                # A FAILED latest attempt means that Analysis failed and was refunded
+                # (KAN-96), so confirming the same parameters again is a retry of it: a
+                # new Analysis, charged again (ADR 0001) -- never free work.
+                analysis_id, job_id, charged = _open_analysis(
                     conn,
-                    analysis_id=analysis_id,
                     account_id=account_id,
                     source_video_id=source_video_id,
                     preset=request.preset,
-                    clip_lo_seconds=lo,
-                    clip_hi_seconds=hi,
+                    lo=lo,
+                    hi=hi,
                     candidate_count=request.candidate_count,
-                    state=AnalysisState.CONFIRMED,
-                    now=now,
-                )
-                store.insert_credit_entry(
-                    conn,
-                    account_id=account_id,
-                    kind=CreditEntryKind.CHARGE,
-                    amount=-credits,
+                    credits=credits,
+                    idempotency_key=idempotency_key,
+                    retry_of=existing.reference_id if existing is not None else None,
                     actor="system:analysis_confirm",
-                    reference_type=ANALYSIS_REFERENCE_TYPE,
-                    reference_id=analysis_id,
-                    note="Analysis confirmation",
                     now=now,
                     config=config,
                 )
-                job_id = store.insert_job(
-                    conn,
-                    kind=JobKind.ANALYSIS,
-                    payload={
-                        "analysis_id": str(analysis_id),
-                        "source_video_id": str(source_video_id),
-                    },
-                    reference_type=ANALYSIS_REFERENCE_TYPE,
-                    reference_id=analysis_id,
-                    idempotency_key=idempotency_key,
-                    now=now,
-                )
-                charged = True
     except InsufficientBalance as exc:
         raise _insufficient_balance(
             balance=exc.balance, credits_required=exc.credits_required, config=config
@@ -315,10 +327,10 @@ def confirm_analysis(
         ports.queue.enqueue({"job_id": str(job_id), "kind": str(JobKind.ANALYSIS)})
 
     # `analysis_cost` is what this Analysis cost, always; `credits_charged` is what THIS
-    # call moved, which is 0 on every no-op path (a duplicate confirm, or a retry after a
-    # failed attempt). Reporting the quote for both would make a client that decremented a
-    # cached balance on every 2xx double-count -- and would contradict this function's own
-    # docstring, which is exactly the bug this split fixes.
+    # call moved, which is 0 on every no-op path (a duplicate confirm). Reporting the
+    # quote for both would make a client that decremented a cached balance on every 2xx
+    # double-count -- and would contradict this function's own docstring, which is
+    # exactly the bug this split fixes.
     return {
         "analysis_id": str(analysis_id),
         "analysis_cost": credits,
@@ -348,6 +360,7 @@ def list_candidates(
         if analysis is None or analysis.source_video_id != source_video_id:
             raise HTTPException(status_code=404, detail="Analysis not found")
         rows = store.candidates_for_analysis(conn, analysis_id=analysis_id)
+        failure = _failure_view(conn, analysis=analysis, config=config)
 
     thresholds = config.setting("segmentation", "tier_thresholds")
     candidates = [
@@ -372,8 +385,143 @@ def list_candidates(
         )
 
     return {
+        "state": analysis.state,
         "requested_count": requested_count,
         "returned_count": returned_count,
         "note": note,
+        "failure": failure,
         "candidates": candidates,
+    }
+
+
+def _retry_withdrawn(conn, *, analysis: store.AnalysisRow, config: Config) -> bool:
+    outcomes = store.analysis_outcomes_through(
+        conn, source_video_id=analysis.source_video_id, created_at=analysis.created_at
+    )
+    threshold = config.setting("analysis", "retry_cta_withdrawn_after_zero_candidate")
+    return zero_candidate_streak(outcomes) >= threshold
+
+
+def _failure_view(conn, *, analysis: store.AnalysisRow, config: Config) -> dict[str, Any] | None:
+    """A failed Analysis leads with one action -- retry -- until the source has come back
+    empty `retry_cta_withdrawn_after_zero_candidate` times running; then a plain statement
+    replaces it. Exactly one of `retry_cta`/`statement` is set."""
+    if analysis.state != AnalysisState.FAILED:
+        return None
+    copy = config.public["copy"]["analysis"]
+    withdrawn = _retry_withdrawn(conn, analysis=analysis, config=config)
+    return {
+        "note": copy["failed_refunded"],
+        "retry_cta": None if withdrawn else copy["retry_cta"],
+        "statement": copy["retry_withdrawn"] if withdrawn else None,
+        "retried_by": _str_or_none(store.retry_for(conn, analysis_id=analysis.id)),
+    }
+
+
+def _str_or_none(value: UUID | None) -> str | None:
+    return str(value) if value is not None else None
+
+
+@router.post("/{analysis_id}/retry", status_code=201)
+def retry_analysis_route(
+    source_video_id: UUID,
+    analysis_id: UUID,
+    pool: ConnectionPool = Depends(get_pool),
+    ports: Ports = Depends(get_ports),
+    config: Config = Depends(get_config),
+    account: tuple[UUID, str] = Depends(get_current_account),
+) -> dict[str, Any]:
+    """The failed-Analysis CTA. Same response shape as confirm."""
+    account_id, _email = account
+    with pool.connection() as conn:
+        _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
+        analysis = store.get_analysis(conn, analysis_id=analysis_id)
+    if analysis is None or analysis.source_video_id != source_video_id:
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    return retry_analysis(
+        pool=pool,
+        ports=ports,
+        config=config,
+        analysis_id=analysis_id,
+        actor="system:analysis_retry",
+        honour_withdrawn_cta=True,
+    )
+
+
+def retry_analysis(
+    *,
+    pool: ConnectionPool,
+    ports: Ports,
+    config: Config,
+    analysis_id: UUID,
+    actor: str,
+    honour_withdrawn_cta: bool,
+) -> dict[str, Any]:
+    """A retry is a new Analysis with the failed one's parameters, charged again (ADR
+    0001); net zero against the failure's Refund. Shared with the admin path (KAN-99),
+    which passes an `admin:` actor and `honour_withdrawn_cta=False` -- the withdrawn CTA
+    stops the creator being nudged, not the admin acting."""
+    copy = config.public["copy"]["analysis"]
+    now = ports.clock.now()
+    job_id: UUID | None = None
+    try:
+        with pool.connection() as conn:
+            conn.autocommit = False
+            failed = store.get_analysis(conn, analysis_id=analysis_id)
+            source_video = store.get_source_video(conn, source_video_id=failed.source_video_id)
+            credits = quote_credits(
+                source_seconds=_require_ready(source_video.duration_seconds, config=config)
+            )
+            idempotency_key = idempotency_key_for(
+                source_video_id=failed.source_video_id,
+                preset=failed.preset,
+                lo_seconds=failed.clip_lo_seconds,
+                hi_seconds=failed.clip_hi_seconds,
+                candidate_count=failed.candidate_count,
+            )
+            # The confirm route's seed-2 lock, on the same key: a retry and a re-confirm
+            # of the same parameters serialise against each other.
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 2))", (idempotency_key,)
+            )
+            if failed.state != AnalysisState.FAILED:
+                raise HTTPException(status_code=409, detail=copy["retry_not_available"])
+            if (
+                honour_withdrawn_cta
+                and store.retry_for(conn, analysis_id=analysis_id) is None
+                and _retry_withdrawn(conn, analysis=failed, config=config)
+            ):
+                raise HTTPException(status_code=409, detail=copy["retry_withdrawn"])
+            retry_id, job_id, charged = _open_analysis(
+                conn,
+                account_id=failed.account_id,
+                source_video_id=failed.source_video_id,
+                preset=failed.preset,
+                lo=failed.clip_lo_seconds,
+                hi=failed.clip_hi_seconds,
+                candidate_count=failed.candidate_count,
+                credits=credits,
+                idempotency_key=idempotency_key,
+                retry_of=analysis_id,
+                actor=actor,
+                now=now,
+                config=config,
+            )
+    except InsufficientBalance as exc:
+        raise _insufficient_balance(
+            balance=exc.balance, credits_required=exc.credits_required, config=config
+        ) from None
+    except BalanceWouldGoNegative:
+        with pool.connection() as conn:
+            balance = store.balance_for_account(conn, account_id=failed.account_id)
+        raise _insufficient_balance(
+            balance=balance, credits_required=credits, config=config
+        ) from None
+
+    if job_id is not None:
+        ports.queue.enqueue({"job_id": str(job_id), "kind": str(JobKind.ANALYSIS)})
+    return {
+        "analysis_id": str(retry_id),
+        "analysis_cost": credits,
+        "credits_charged": credits if charged else 0,
     }

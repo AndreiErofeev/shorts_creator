@@ -314,14 +314,15 @@ class TestARetrySkipsPaidTranscription:
         assert len(_chunks(clean_database, analysis_id)) == 1
 
         clock.advance(1)
-        _confirm(client, source_video_id)
+        # KAN-96: the retry is a new Analysis; it inherits the failed one's paid chunks.
+        retry_id = UUID(_confirm(client, source_video_id).json()["analysis_id"])
         drain()
 
         starts = [call["chunk_start"] for call in transcription.calls]
         assert starts[0] == 0.0
         assert starts[1] == starts[2] > 0  # attempt 1 failed it; attempt 2 retried only it
         assert len(starts) == 3
-        assert len(_chunks(clean_database, analysis_id)) == 2
+        assert len(_chunks(clean_database, retry_id)) == 2
 
     def test_each_attempt_records_what_it_spent_on_the_vendor(
         self, analyze, client, drain, clean_database, transcription, clock
@@ -343,16 +344,16 @@ class TestARetrySkipsPaidTranscription:
         self, analyze, client, drain, clean_database, transcription, clock, config
     ):
         transcription.fail_on_calls = {2}
-        source_video_id, analysis_id = analyze(duration_seconds=FIFTY_FIVE_MINUTES)
+        source_video_id, _analysis_id = analyze(duration_seconds=FIFTY_FIVE_MINUTES)
         drain()
         # The operator raises the byte cap between attempts: 55 minutes is now one chunk.
         config.server["transcription"]["vendor_byte_cap_bytes"] *= 4
 
         clock.advance(1)
-        _confirm(client, source_video_id)
+        retry_id = UUID(_confirm(client, source_video_id).json()["analysis_id"])  # KAN-96
         drain()
 
-        [chunk] = _chunks(clean_database, analysis_id)
+        [chunk] = _chunks(clean_database, retry_id)
         assert (chunk.start_seconds, chunk.end_seconds) == (0.0, FIFTY_FIVE_MINUTES)
 
     def test_the_job_keeps_its_queue_message_invisible_across_every_chunk(

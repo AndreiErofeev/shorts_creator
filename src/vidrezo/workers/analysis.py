@@ -13,7 +13,11 @@ from vidrezo.workers.wiring import build_pool, build_ports
 
 def main() -> None:
     config = load_config()
-    JobRunner(pool=build_pool(), ports=build_ports(config), config=config).drain()
+    runner = JobRunner(pool=build_pool(), ports=build_ports(config), config=config)
+    runner.drain()
+    # KAN-96: the DLQ's second look -- settles (and refunds) whatever died past the
+    # redrive policy without a runner seeing it fail.
+    runner.drain_dead_letters()
 
 
 if __name__ == "__main__":

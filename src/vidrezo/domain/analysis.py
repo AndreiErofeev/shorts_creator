@@ -12,11 +12,34 @@ ANALYSIS_REFERENCE_TYPE = "analysis"
 
 
 class AnalysisState(StrEnum):
-    """A single value today (D1): confirmed-and-charged. Transcription progress is the
-    Analysis Job's status and the `transcript` rows (KAN-93), not a state here. Do not
-    add states nothing sets."""
+    """Confirmed-and-charged until the JobRunner settles it (KAN-96). Transcription
+    progress is the Analysis Job's status and the `transcript` rows (KAN-93), not a state
+    here. Do not add states nothing sets."""
 
     CONFIRMED = "confirmed"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+class FailureReason(StrEnum):
+    """Both refund. Only NO_CANDIDATES says anything about the source itself, so only it
+    counts toward withdrawing the retry CTA (D-96b)."""
+
+    NO_CANDIDATES = "no_candidates"
+    ERROR = "error"
+
+
+def zero_candidate_streak(outcomes: Sequence[tuple[str, str | None]]) -> int:
+    """Consecutive zero-Candidate Analyses, newest first, from (state, failure_reason)
+    pairs. A success ends the streak; an `error` failure or a still-running Analysis says
+    nothing about the source and is skipped, not counted."""
+    streak = 0
+    for state, reason in outcomes:
+        if state == AnalysisState.SUCCEEDED:
+            break
+        if state == AnalysisState.FAILED and reason == FailureReason.NO_CANDIDATES:
+            streak += 1
+    return streak
 
 
 def quote_credits(*, source_seconds: float) -> int:

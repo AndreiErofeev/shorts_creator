@@ -65,6 +65,13 @@ export type AnalysisCopy = {
   // analysis.candidates_max_poll_attempts consecutive failures, instead of the poll
   // loop retrying silently forever with nothing rendered.
   candidates_poll_failed: string;
+  // KAN-96: a failed (zero-Candidate, refunded) Analysis — retry CTA, or the plain
+  // statement once it is withdrawn. The candidates response says which applies.
+  failed_refunded: string;
+  retry_cta: string;
+  retry_withdrawn: string;
+  retry_not_available: string;
+  retry_failed: string;
 };
 
 export type SourceVideoLanguageCopy = {

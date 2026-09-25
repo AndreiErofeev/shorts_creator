@@ -9,6 +9,7 @@ from typing import Any, Protocol
 class QueueMessage:
     receipt: str
     body: dict[str, Any]
+    reason: str | None = None  # dead-letter messages only: why the message got there
 
 
 class JobQueue(Protocol):
@@ -21,6 +22,10 @@ class JobQueue(Protocol):
     def ack(self, receipt: str) -> None: ...
 
     def dead_letter(self, message: QueueMessage, reason: str) -> None: ...
+
+    def receive_dead_letters(self, max_messages: int) -> list[QueueMessage]: ...
+
+    def ack_dead_letter(self, receipt: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -66,6 +71,36 @@ class SqsJobQueue:
 
     def dead_letter(self, message: QueueMessage, reason: str) -> None:
         self._to_dead_letter(receipt=message.receipt, body=message.body, reason=reason)
+
+    def receive_dead_letters(self, max_messages: int) -> list[QueueMessage]:
+        """Both ways in: the runner's own `dead_letter` wraps {body, reason}; SQS's redrive
+        policy moves the original body unwrapped once maxReceiveCount is exceeded."""
+        response = self.client.receive_message(
+            QueueUrl=self.dead_letter_queue_url,
+            MaxNumberOfMessages=max_messages,
+            WaitTimeSeconds=self.wait_seconds,
+        )
+        received = []
+        for message in response.get("Messages", []):
+            try:
+                parsed = json.loads(message["Body"])
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict) and isinstance(parsed.get("body"), dict):
+                body, reason = parsed["body"], parsed.get("reason")
+            elif isinstance(parsed, dict) and "job_id" in parsed:
+                body, reason = parsed, "redrive policy exceeded"
+            else:
+                # Nothing a runner can settle: an unreadable body names no Job.
+                self.ack_dead_letter(message["ReceiptHandle"])
+                continue
+            received.append(
+                QueueMessage(receipt=message["ReceiptHandle"], body=body, reason=reason)
+            )
+        return received
+
+    def ack_dead_letter(self, receipt: str) -> None:
+        self.client.delete_message(QueueUrl=self.dead_letter_queue_url, ReceiptHandle=receipt)
 
     def _to_dead_letter(self, *, receipt: str, body: Any, reason: str) -> None:
         # A ReceiptHandle is spent the moment the message is deleted, so the DLQ

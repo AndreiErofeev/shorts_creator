@@ -862,6 +862,8 @@ class AnalysisRow:
     model: str | None
     prompt_version: str | None
     critic_enabled: bool | None
+    failure_reason: str | None
+    retry_of: UUID | None
 
 
 def insert_analysis(
@@ -876,11 +878,12 @@ def insert_analysis(
     candidate_count: int,
     state: str,
     now: datetime,
+    retry_of: UUID | None = None,
 ) -> None:
     conn.execute(
         "INSERT INTO analysis (id, account_id, source_video_id, preset, clip_lo_seconds,"
-        " clip_hi_seconds, candidate_count, state, created_at)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        " clip_hi_seconds, candidate_count, state, created_at, retry_of)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             analysis_id,
             account_id,
@@ -891,6 +894,7 @@ def insert_analysis(
             candidate_count,
             state,
             now,
+            retry_of,
         ),
     )
 
@@ -898,11 +902,46 @@ def insert_analysis(
 def get_analysis(conn: Connection, *, analysis_id: UUID) -> AnalysisRow | None:
     row = conn.execute(
         "SELECT id, account_id, source_video_id, preset, clip_lo_seconds, clip_hi_seconds,"
-        " candidate_count, state, created_at, model, prompt_version, critic_enabled"
+        " candidate_count, state, created_at, model, prompt_version, critic_enabled,"
+        " failure_reason, retry_of"
         " FROM analysis WHERE id = %s",
         (analysis_id,),
     ).fetchone()
     return AnalysisRow(*row) if row else None
+
+
+def retry_for(conn: Connection, *, analysis_id: UUID) -> UUID | None:
+    """The Analysis that already retries this one, if any (one per failure, 0016)."""
+    row = conn.execute("SELECT id FROM analysis WHERE retry_of = %s", (analysis_id,)).fetchone()
+    return row[0] if row else None
+
+
+def analysis_outcomes_through(
+    conn: Connection, *, source_video_id: UUID, created_at: datetime
+) -> list[tuple[str, str | None]]:
+    """(state, failure_reason) of this Source Video's Analyses up to `created_at`, newest
+    first -- the input to domain.analysis.zero_candidate_streak."""
+    return conn.execute(
+        "SELECT state, failure_reason FROM analysis"
+        " WHERE source_video_id = %s AND created_at <= %s ORDER BY created_at DESC",
+        (source_video_id, created_at),
+    ).fetchall()
+
+
+def copy_transcript_chunks(
+    conn: Connection, *, from_analysis_id: UUID, to_analysis_id: UUID
+) -> int:
+    """ADR 0001: a retry skips the transcription its failed predecessor already paid for.
+    Chunks keep the paying attempt's job_id and cost; the retry's own Job spends nothing
+    on them."""
+    return conn.execute(
+        "INSERT INTO transcript (analysis_id, chunk_index, start_seconds, end_seconds,"
+        " language, words, vendor_cost_microcents, cost_source, job_id, created_at, expires_at)"
+        " SELECT %s, chunk_index, start_seconds, end_seconds, language, words,"
+        " vendor_cost_microcents, cost_source, job_id, created_at, expires_at"
+        " FROM transcript WHERE analysis_id = %s ON CONFLICT DO NOTHING",
+        (to_analysis_id, from_analysis_id),
+    ).rowcount
 
 
 def record_segmentation_params(

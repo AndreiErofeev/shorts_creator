@@ -176,6 +176,12 @@ def handle_analysis(context: JobContext) -> None:
         config=context.config, duration_seconds=source_video.duration_seconds
     )
     cached = api_store.transcript_chunk_windows(conn, analysis_id=analysis.id)
+    if not cached and analysis.retry_of is not None:
+        api_store.copy_transcript_chunks(
+            conn, from_analysis_id=analysis.retry_of, to_analysis_id=analysis.id
+        )
+        conn.commit()
+        cached = api_store.transcript_chunk_windows(conn, analysis_id=analysis.id)
     if any(windows[index : index + 1] != [window] for index, window in cached.items()):
         # The chunk plan changed since those chunks were paid for (a retuned byte cap or
         # encode): keeping them would leave gaps or overlaps nobody asked for.

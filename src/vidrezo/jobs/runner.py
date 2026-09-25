@@ -10,7 +10,7 @@ from uuid import UUID
 from psycopg_pool import ConnectionPool
 
 from vidrezo.config import Config
-from vidrezo.jobs import store
+from vidrezo.jobs import store, terminal
 from vidrezo.jobs.handlers import HANDLERS, JobContext, JobHandler
 from vidrezo.ports import Ports, QueueMessage
 
@@ -77,12 +77,28 @@ class JobRunner:
                     )
                 )
         except Exception as error:
-            with self._pool.connection() as conn:
-                store.mark_failed(
-                    conn, job_id=job_id, error=str(error), now=self._ports.clock.now()
-                )
+            self._settle(job_id, error=str(error))
             self._ports.queue.dead_letter(message, str(error))
         else:
-            with self._pool.connection() as conn:
-                store.mark_succeeded(conn, job_id=job_id, now=self._ports.clock.now())
+            # A zero-Candidate Analysis fails here, but it is an outcome, not a poison
+            # message: acked, not dead-lettered.
+            self._settle(job_id, error=None)
             self._ports.queue.ack(message.receipt)
+
+    def drain_dead_letters(self) -> int:
+        """The second observer of a failure (F14): every dead-lettered message -- one this
+        runner dead-lettered itself, or one SQS moved past its redrive policy without any
+        runner seeing it fail -- is settled as failed. Settling twice is harmless."""
+        handled = 0
+        while True:
+            messages = self._ports.queue.receive_dead_letters(self._batch)
+            if not messages:
+                return handled
+            for message in messages:
+                self._settle(UUID(message.body["job_id"]), error=message.reason or "dead-lettered")
+                self._ports.queue.ack_dead_letter(message.receipt)
+                handled += 1
+
+    def _settle(self, job_id: UUID, *, error: str | None) -> None:
+        with self._pool.connection() as conn, conn.transaction():
+            terminal.settle(conn, job_id=job_id, error=error, now=self._ports.clock.now())
