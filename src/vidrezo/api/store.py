@@ -13,6 +13,7 @@ from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
 from vidrezo.config import Config
+from vidrezo.domain.analysis import AnalysisState
 from vidrezo.domain.candidate import CandidateState
 from vidrezo.domain.credit_ledger import (
     BELOW_ZERO_SQLSTATE,
@@ -942,6 +943,15 @@ def copy_transcript_chunks(
         " FROM transcript WHERE analysis_id = %s ON CONFLICT DO NOTHING",
         (to_analysis_id, from_analysis_id),
     ).rowcount
+
+
+def lock_analysis_if_confirmed(conn: Connection, *, analysis_id: UUID) -> bool:
+    """Row-locks the Analysis for the rest of the transaction; False once it has left
+    `confirmed` -- another observer already settled it, so nothing may be persisted."""
+    row = conn.execute(
+        "SELECT state FROM analysis WHERE id = %s FOR UPDATE", (analysis_id,)
+    ).fetchone()
+    return row is not None and row[0] == AnalysisState.CONFIRMED
 
 
 def record_segmentation_params(

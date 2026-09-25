@@ -15,7 +15,7 @@ ALTER TABLE analysis ADD CONSTRAINT analysis_failure_reason_iff_failed
 -- A retry is a new Analysis, charged again (ADR 0001), pointing at the failure it
 -- retries. One retry per failed Analysis: a double-submitted retry collides here and
 -- charges once.
-ALTER TABLE analysis ADD COLUMN retry_of uuid REFERENCES analysis (id) ON DELETE CASCADE;
+ALTER TABLE analysis ADD COLUMN retry_of uuid REFERENCES analysis (id) ON DELETE SET NULL;
 CREATE UNIQUE INDEX analysis_one_retry_per_failure ON analysis (retry_of)
     WHERE retry_of IS NOT NULL;
 

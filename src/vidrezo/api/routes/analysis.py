@@ -280,12 +280,30 @@ def confirm_analysis(
             existing = store.job_by_idempotency_key(
                 conn, kind=JobKind.ANALYSIS, idempotency_key=idempotency_key
             )
-            if existing is not None and existing.status != JobStatus.FAILED:
+            previous = (
+                store.get_analysis(conn, analysis_id=existing.reference_id)
+                if existing is not None and existing.status == JobStatus.FAILED
+                else None
+            )
+            if existing is not None and (
+                previous is None or previous.state != AnalysisState.FAILED
+            ):
+                # A live duplicate -- or a FAILED Job whose Analysis was not itself
+                # refunded as failed, which is no ground for a charged retry.
                 analysis_id = existing.reference_id
             else:
-                # A FAILED latest attempt means that Analysis failed and was refunded
-                # (KAN-96), so confirming the same parameters again is a retry of it: a
-                # new Analysis, charged again (ADR 0001) -- never free work.
+                # The Analysis failed and was refunded (KAN-96), so confirming the same
+                # parameters again is a retry of it: a new Analysis, charged again (ADR
+                # 0001) -- never free work -- and refused like the retry route once the
+                # retry CTA is withdrawn.
+                if (
+                    previous is not None
+                    and store.retry_for(conn, analysis_id=previous.id) is None
+                    and _retry_withdrawn(conn, analysis=previous, config=config)
+                ):
+                    raise HTTPException(
+                        status_code=409, detail=config.public["copy"]["analysis"]["retry_withdrawn"]
+                    )
                 analysis_id, job_id, charged = _open_analysis(
                     conn,
                     account_id=account_id,

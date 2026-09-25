@@ -38,6 +38,7 @@ def settle(conn: Connection, *, job_id: UUID, error: str | None, now: datetime) 
     # An Analysis fails only when it ends with zero usable Candidates -- whatever else
     # happened on the way (a critic error, guard drops, a retried malformed response).
     analysis_id = UUID(job.payload["analysis_id"])
+    store.lock_analysis(conn, analysis_id=analysis_id)
     if store.usable_candidate_count(conn, analysis_id=analysis_id) > 0:
         store.mark_succeeded(conn, job_id=job_id, now=now)
         store.mark_analysis_succeeded(conn, analysis_id=analysis_id)

@@ -5,6 +5,7 @@ The runner owns the terminal transition: a handler reports, it does not decide.
 
 from __future__ import annotations
 
+import logging
 from uuid import UUID
 
 from psycopg_pool import ConnectionPool
@@ -13,6 +14,8 @@ from vidrezo.config import Config
 from vidrezo.jobs import reconcile, store, terminal
 from vidrezo.jobs.handlers import HANDLERS, JobContext, JobHandler
 from vidrezo.ports import Ports, QueueMessage
+
+log = logging.getLogger(__name__)
 
 
 class JobRunner:
@@ -95,7 +98,13 @@ class JobRunner:
             if not messages:
                 return handled
             for message in messages:
-                self._settle(UUID(message.body["job_id"]), error=message.reason or "dead-lettered")
+                try:
+                    job_id = UUID(message.body["job_id"])
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    # Poison: no Job to settle, and never acking it would block the DLQ.
+                    log.error("dropping dead letter without a usable job_id: %r", message.body)
+                else:
+                    self._settle(job_id, error=message.reason or "dead-lettered")
                 self._ports.queue.ack_dead_letter(message.receipt)
                 handled += 1
 

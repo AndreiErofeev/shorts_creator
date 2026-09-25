@@ -71,6 +71,12 @@ def mark_as_terminal_writer(conn: Connection) -> None:
     conn.execute("SELECT set_config('vidrezo.terminal_writer', 'job_runner', true)")
 
 
+def lock_analysis(conn: Connection, *, analysis_id: UUID) -> None:
+    """Serialises the settle against a still-live handler persisting Candidates, which
+    takes the same lock and re-checks `confirmed` (jobs/handlers.py)."""
+    conn.execute("SELECT 1 FROM analysis WHERE id = %s FOR UPDATE", (analysis_id,))
+
+
 def usable_candidate_count(conn: Connection, *, analysis_id: UUID) -> int:
     return conn.execute(
         "SELECT count(*) FROM candidate WHERE analysis_id = %s", (analysis_id,)

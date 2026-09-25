@@ -11,6 +11,7 @@ from tests.fakes import _fixture_raw_candidate
 from vidrezo.api import store as api_store
 from vidrezo.api.routes.analysis import retry_analysis
 from vidrezo.jobs.runner import JobRunner
+from vidrezo.ports import QueueMessage
 from vidrezo.ports.segmentation import SegmentationResult
 
 TEN_MINUTES = 600
@@ -370,6 +371,22 @@ class TestARetryIsANewChargedAnalysis:
 
         assert len(transcription.calls) == paid_calls
 
+    def test_deleting_the_failure_keeps_its_retry(
+        self, analyze, drain, client, clean_database, segmentation, clock
+    ):
+        _finds_nothing(segmentation)
+        _account_id, source_video_id, failed_id = analyze()
+        drain()
+        _finds_one(segmentation)
+        clock.advance(1)
+        retry_id = _retry(client, source_video_id, failed_id).json()["analysis_id"]
+        drain()
+
+        with clean_database.connection() as conn:
+            conn.execute("DELETE FROM analysis WHERE id = %s", (UUID(failed_id),))
+
+        assert _read(client, source_video_id, retry_id)["returned_count"] == 1
+
     def test_another_account_cannot_retry_it(
         self, analyze, drain, client, second_client, make_account, sign_in_token, segmentation
     ):
@@ -487,4 +504,87 @@ class TestTheDeadLetterQueue:
 
         assert _read(client, source_video_id, analysis_id)["state"] == "failed"
         assert len(_refunds(clean_database, account_id)) == 1
+        assert _balance(client) == GRANT
+
+
+class TestALateResultCannotReviveASettledFailure:
+    def test_candidates_found_after_the_dlq_settled_the_analysis_are_discarded(
+        self, analyze, runner, client, clean_database, segmentation, queue
+    ):
+        account_id, source_video_id, analysis_id = analyze()
+        segment = segmentation.segment
+        settled: list[bool] = []
+
+        def segment_while_the_dlq_settles_it(**kwargs):
+            # The handler is still live when another observer declares the Job dead.
+            if not settled:
+                [body] = queue.bodies("analysis")
+                queue.dead_letter(QueueMessage(receipt="elsewhere", body=body), "worker lost")
+                runner.drain_dead_letters()
+                settled.append(True)
+            return segment(**kwargs)
+
+        segmentation.segment = segment_while_the_dlq_settles_it
+
+        runner.drain()
+
+        read = _read(client, source_video_id, analysis_id)
+        assert read["state"] == "failed"
+        assert read["candidates"] == []
+        assert len(_refunds(clean_database, account_id)) == 1
+        assert _balance(client) == GRANT
+
+
+class TestAPoisonDeadLetterIsDroppedNotStuck:
+    def test_a_dead_letter_without_a_usable_job_id_is_acked_and_the_rest_still_settle(
+        self, analyze, runner, client, clean_database, queue
+    ):
+        account_id, source_video_id, analysis_id = analyze()
+        queue.max_receive_count = 0
+        runner.drain()  # past the redrive policy at once: SQS moves it to the DLQ
+        queue.dead_letter(QueueMessage(receipt="poison-1", body={}), "no job id")
+        queue.dead_letter(QueueMessage(receipt="poison-2", body={"job_id": "nope"}), "bad id")
+        queue.dead_letter_messages.reverse()  # the poison arrives first
+
+        runner.drain_dead_letters()
+
+        assert queue.dead_letter_messages == []
+        assert _read(client, source_video_id, analysis_id)["state"] == "failed"
+        assert len(_refunds(clean_database, account_id)) == 1
+
+
+class TestReconfirmingIsARetryOnlyOfARefundedFailure:
+    def test_a_failed_job_whose_analysis_did_not_fail_is_a_free_duplicate(
+        self, analyze, drain, client, clean_database, clock
+    ):
+        _account_id, source_video_id, analysis_id = analyze()
+        drain()  # succeeds
+        with clean_database.connection() as conn:
+            conn.execute(
+                "UPDATE job SET status = 'failed' WHERE reference_id = %s", (UUID(analysis_id),)
+            )
+        clock.advance(1)
+
+        again = _confirm(client, source_video_id)
+
+        assert again.status_code == 201
+        assert again.json()["analysis_id"] == analysis_id
+        assert again.json()["credits_charged"] == 0
+        assert _balance(client) == GRANT - PRICE
+
+    def test_it_is_refused_like_the_retry_once_the_cta_is_withdrawn(
+        self, analyze, drain, client, segmentation, clock, config
+    ):
+        _finds_nothing(segmentation)
+        _account_id, source_video_id, first_id = analyze()
+        drain()
+        clock.advance(1)
+        _retry(client, source_video_id, first_id)
+        drain()
+        clock.advance(1)
+
+        refused = _confirm(client, source_video_id)
+
+        assert refused.status_code == 409
+        assert refused.json()["detail"] == config.public["copy"]["analysis"]["retry_withdrawn"]
         assert _balance(client) == GRANT
