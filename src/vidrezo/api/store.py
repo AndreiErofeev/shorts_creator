@@ -13,7 +13,7 @@ from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
 from vidrezo.config import Config
-from vidrezo.domain.analysis import AnalysisState
+from vidrezo.domain.analysis import ANALYSIS_REFERENCE_TYPE, AnalysisState
 from vidrezo.domain.candidate import CandidateState
 from vidrezo.domain.credit_ledger import (
     BELOW_ZERO_SQLSTATE,
@@ -1042,9 +1042,10 @@ def latest_analysis_job_for_source_video(
     `latest_job_for` sees only the Import Job (reference_type="source_video")."""
     row = conn.execute(
         "SELECT job.kind, job.status FROM job JOIN analysis ON analysis.id = job.reference_id"
-        " WHERE job.reference_type = 'analysis' AND analysis.source_video_id = %s"
+        " WHERE job.reference_type = 'analysis' AND job.kind = %s"
+        " AND analysis.source_video_id = %s"
         " ORDER BY job.queued_at DESC, job.seq DESC LIMIT 1",
-        (source_video_id,),
+        (JobKind.ANALYSIS, source_video_id),
     ).fetchone()
     return LatestJobRow(kind=row[0], status=row[1]) if row else None
 
@@ -1187,15 +1188,16 @@ def insert_candidate(
     prompt_version: str,
     critic_verdict: dict[str, Any] | None,
     guard_moves: list[dict[str, Any]],
+    job_id: UUID,
     now: datetime,
 ) -> None:
     conn.execute(
         "INSERT INTO candidate (id, analysis_id, chunk_index, rank, start_line_idx,"
         " end_line_idx, title, reason, score, start_quote, end_quote, start_seconds,"
         " end_seconds, match_start_ratio, match_end_ratio, snap, state, model,"
-        " prompt_version, critic_verdict, guard_moves, created_at)"
+        " prompt_version, critic_verdict, guard_moves, job_id, created_at)"
         " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,"
-        " %s, %s, %s, %s, %s)",
+        " %s, %s, %s, %s, %s, %s)",
         (
             candidate_id,
             analysis_id,
@@ -1218,6 +1220,7 @@ def insert_candidate(
             prompt_version,
             Jsonb(critic_verdict) if critic_verdict is not None else None,
             Jsonb(guard_moves),
+            job_id,
             now,
         ),
     )
@@ -1249,6 +1252,105 @@ def get_candidate(conn: Connection, *, candidate_id: UUID) -> CandidateRow | Non
 
 def update_candidate_state(conn: Connection, *, candidate_id: UUID, state: str) -> None:
     conn.execute("UPDATE candidate SET state = %s WHERE id = %s", (state, candidate_id))
+
+
+# --- Segmentation Re-run (KAN-105) --------------------------------------------------
+
+
+class RerunAllowanceSpent(Exception):
+    pass
+
+
+class RerunNotAvailable(Exception):
+    """The Analysis has not succeeded (still running, or failed and refunded)."""
+
+
+def insert_segmentation_rerun(
+    conn: Connection,
+    *,
+    analysis_id: UUID,
+    payload: dict[str, Any],
+    max_reruns: int,
+    now: datetime,
+) -> tuple[UUID, bool]:
+    """Queue a Re-run of a succeeded Analysis, or hand back the one already queued or
+    running (created=False). The bound counts every Re-run that has not failed -- a
+    failed one gives its place back -- and is checked under the Analysis row lock, so
+    concurrent requests serialise here and none slips past it. Returns (job_id, created)."""
+    row = conn.execute(
+        "SELECT state FROM analysis WHERE id = %s FOR UPDATE", (analysis_id,)
+    ).fetchone()
+    if row is None or row[0] != AnalysisState.SUCCEEDED:
+        raise RerunNotAvailable
+    in_flight = conn.execute(
+        "SELECT id FROM job WHERE kind = %s AND reference_id = %s AND status IN (%s, %s)"
+        " ORDER BY seq DESC LIMIT 1",
+        (JobKind.SEGMENTATION_RERUN, analysis_id, JobStatus.QUEUED, JobStatus.RUNNING),
+    ).fetchone()
+    if in_flight is not None:
+        return in_flight[0], False
+    if rerun_allowance_used(conn, analysis_id=analysis_id) >= max_reruns:
+        raise RerunAllowanceSpent
+    job_id = insert_job(
+        conn,
+        kind=JobKind.SEGMENTATION_RERUN,
+        payload=payload,
+        reference_type=ANALYSIS_REFERENCE_TYPE,
+        reference_id=analysis_id,
+        idempotency_key=uuid4().hex,
+        now=now,
+    )
+    return job_id, True
+
+
+def rerun_allowance_used(conn: Connection, *, analysis_id: UUID) -> int:
+    return conn.execute(
+        "SELECT count(*) FROM job WHERE kind = %s AND reference_id = %s AND status <> %s",
+        (JobKind.SEGMENTATION_RERUN, analysis_id, JobStatus.FAILED),
+    ).fetchone()[0]
+
+
+@dataclass(frozen=True)
+class RerunJobRow:
+    status: str
+    payload: dict[str, Any]
+
+
+def rerun_jobs(conn: Connection, *, analysis_id: UUID) -> list[RerunJobRow]:
+    """This Analysis's Re-run attempts, newest first."""
+    rows = conn.execute(
+        "SELECT status, payload FROM job WHERE kind = %s AND reference_id = %s"
+        " ORDER BY queued_at DESC, seq DESC",
+        (JobKind.SEGMENTATION_RERUN, analysis_id),
+    ).fetchall()
+    return [RerunJobRow(*row) for row in rows]
+
+
+def decided_candidate_spans(conn: Connection, *, analysis_id: UUID) -> list[tuple[float, float]]:
+    rows = conn.execute(
+        "SELECT start_seconds, end_seconds FROM candidate WHERE analysis_id = %s AND state <> %s",
+        (analysis_id, CandidateState.PROPOSED),
+    ).fetchall()
+    return [(start, end) for start, end in rows]
+
+
+def lock_analysis_row(conn: Connection, *, analysis_id: UUID) -> None:
+    conn.execute("SELECT 1 FROM analysis WHERE id = %s FOR UPDATE", (analysis_id,))
+
+
+def delete_proposed_candidates(conn: Connection, *, analysis_id: UUID) -> None:
+    """Only undecided Candidates. A Clip is rendered from a kept one (KAN-100), so it
+    is never reached from here."""
+    conn.execute(
+        "DELETE FROM candidate WHERE analysis_id = %s AND state = %s",
+        (analysis_id, CandidateState.PROPOSED),
+    )
+
+
+def max_candidate_rank(conn: Connection, *, analysis_id: UUID) -> int:
+    return conn.execute(
+        "SELECT COALESCE(max(rank), 0) FROM candidate WHERE analysis_id = %s", (analysis_id,)
+    ).fetchone()[0]
 
 
 # --- Admin (KAN-99) -----------------------------------------------------------------

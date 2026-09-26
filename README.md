@@ -85,7 +85,9 @@ analysis worker encodes the Source Video's one 480p preview proxy with the same 
 (ADR 0005, `[server.preview]`); a failed encode leaves preview unavailable, never fails the
 Analysis. After draining its queue the analysis worker reads the dead-letter queue
 (`JobRunner.drain_dead_letters()`): anything there is settled as failed, and a failed
-Analysis's Charge is refunded exactly once (KAN-96). All three currently run any Job kind their shared `JobRunner` dispatches;
+Analysis's Charge is refunded exactly once (KAN-96). The same worker runs Segmentation Re-runs
+(KAN-105): the segmentation phase again on the cached transcript, free, bounded by
+`server.analysis.max_segmentation_reruns`; OpenRouter only, no transcription call. All three currently run any Job kind their shared `JobRunner` dispatches;
 task-type isolation is a deploy-time split, not a code split. Nothing deploys until the
 infrastructure slice, so the SQS adapter and the real yt-dlp call path are unexercised outside
 a real AWS account.

@@ -359,6 +359,60 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     if analysis.model is not None:
         return
 
+    found = _find_candidates(
+        context,
+        analysis,
+        lo_seconds=analysis.clip_lo_seconds,
+        hi_seconds=analysis.clip_hi_seconds,
+        reserved_spans=[],
+    )
+
+    # Settled failed (refunded) by another observer while this attempt ran: its result
+    # is discarded, or the creator gets Candidates for free next to a retry CTA.
+    # terminal.settle takes the same row lock before counting Candidates.
+    if not api_store.lock_analysis_if_confirmed(conn, analysis_id=analysis.id):
+        conn.rollback()
+        return
+
+    _insert_candidates(context, analysis, found, first_rank=1)
+
+    # Written unconditionally -- even on a zero-Candidate outcome (D4) -- in the same
+    # transaction as the Candidate inserts above. This is the idempotency marker (D13
+    # fix 3), not just provenance: it is what `analysis.model is not None` checks
+    # above before ever calling the vendor again, and it is how the Candidates route
+    # can say "Segmentation ran, 0 of N" instead of leaving the creator wondering.
+    api_store.record_segmentation_params(
+        conn,
+        analysis_id=analysis.id,
+        model=found.model,
+        prompt_version=found.prompt_version,
+        critic_enabled=found.critic_enabled,
+    )
+    conn.commit()
+
+
+@dataclass(frozen=True)
+class _FoundCandidates:
+    ranked: list[tuple[segmentation_engine.GuardedCandidate, dict[str, Any] | None]]
+    model: str
+    prompt_version: str
+    critic_enabled: bool
+
+
+def _find_candidates(
+    context: JobContext,
+    analysis: api_store.AnalysisRow,
+    *,
+    lo_seconds: int,
+    hi_seconds: int,
+    reserved_spans: list[tuple[float, float]],
+) -> _FoundCandidates:
+    """Every vendor call of the Candidate-finding phase, shared by the Analysis Job and
+    the Segmentation Re-run (KAN-105): reads the cached transcript only, persists
+    nothing. `reserved_spans` are Candidates already decided (kept/rejected): nothing
+    overlapping one is proposed again, and no nudge may move onto one."""
+    conn = context.conn
+    segmentation = context.ports.segmentation  # the one vendor seam of this phase
     source_video = api_store.get_source_video(conn, source_video_id=analysis.source_video_id)
     chunks = api_store.transcript_chunks(conn, analysis_id=analysis.id)
     language = source_video.language or ""
@@ -378,8 +432,6 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     pause_min_gap_seconds = context.config.setting("segmentation", "pause_snap_min_gap_seconds")
     pause_max_shift_seconds = context.config.setting("segmentation", "pause_snap_max_shift_seconds")
     scene_window_seconds = context.config.setting("segmentation", "scene_snap_window_seconds")
-    lo_seconds = analysis.clip_lo_seconds
-    hi_seconds = analysis.clip_hi_seconds
 
     malformed_retries = context.config.setting("segmentation", "malformed_retries")
     all_candidates: list[segmentation_engine.MatchedCandidate] = []
@@ -419,14 +471,14 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             # loudly like any other engine bug rather than being silently
             # reclassified as "the vendor sent bad data".
             try:
-                result = context.ports.segmentation.segment(
+                result = segmentation.segment(
                     lines=[
                         TranscriptLine(line.index, line.start, line.end, line.text)
                         for line in lines
                     ],
                     language=language,
-                    lo_seconds=analysis.clip_lo_seconds,
-                    hi_seconds=analysis.clip_hi_seconds,
+                    lo_seconds=lo_seconds,
+                    hi_seconds=hi_seconds,
                     candidate_count=analysis.candidate_count,
                 )
             except MalformedSegmentationResponse:
@@ -460,11 +512,15 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
         duration_clamp_retries=duration_clamp_retries,
         source_duration_seconds=source_video.duration_seconds,
     )
+    guarded_candidates = [
+        g
+        for g in guarded_candidates
+        if not _overlaps_any(g.start_seconds, g.end_seconds, reserved_spans)
+    ]
     ranked = segmentation_engine.rank_globally(
         guarded_candidates, candidate_count=analysis.candidate_count
     )
 
-    now = context.ports.clock.now()
     # D9 repair: `current_spans[i]` is Candidate `ranked[i]`'s own CURRENT span --
     # its pre-nudge guarded span until it's this Candidate's turn, its fully-nudged
     # final span afterward. Every guard call below checks its nudge against every
@@ -479,7 +535,10 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
         words = words_by_chunk[candidate.chunk_index]
         current = candidate
         critic_verdict = None
-        other_spans = [span for i, span in enumerate(current_spans) if i != index]
+        other_spans = [
+            *reserved_spans,
+            *(span for i, span in enumerate(current_spans) if i != index),
+        ]
         if critic_enabled:
             context.heartbeat()
             # D11: a critic error keeps the Candidate with its generator boundaries
@@ -498,7 +557,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
                     end_seconds=current.end_seconds,
                 )
                 verdict = segmentation_engine.critique_candidate(
-                    segmentation=context.ports.segmentation,
+                    segmentation=segmentation,
                     words=words,
                     candidate=as_matched,
                     language=language,
@@ -608,17 +667,30 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
         current_spans[index] = (current.start_seconds, current.end_seconds)
         persisted.append((current, critic_verdict))
 
-    # Settled failed (refunded) by another observer while this attempt ran: its result
-    # is discarded, or the creator gets Candidates for free next to a retry CTA.
-    # terminal.settle takes the same row lock before counting Candidates.
-    if not api_store.lock_analysis_if_confirmed(conn, analysis_id=analysis.id):
-        conn.rollback()
-        return
+    return _FoundCandidates(
+        ranked=persisted,
+        model=model,
+        prompt_version=prompt_version,
+        critic_enabled=critic_enabled,
+    )
 
-    for rank, (current, critic_verdict) in enumerate(persisted, start=1):
+
+def _overlaps_any(start: float, end: float, spans: list[tuple[float, float]]) -> bool:
+    return any(start < other_end and other_start < end for other_start, other_end in spans)
+
+
+def _insert_candidates(
+    context: JobContext,
+    analysis: api_store.AnalysisRow,
+    found: _FoundCandidates,
+    *,
+    first_rank: int,
+) -> None:
+    now = context.ports.clock.now()
+    for rank, (current, critic_verdict) in enumerate(found.ranked, start=first_rank):
         matched = current.candidate
         api_store.insert_candidate(
-            conn,
+            context.conn,
             candidate_id=uuid4(),
             analysis_id=analysis.id,
             chunk_index=matched.chunk_index,
@@ -635,25 +707,50 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             match_start_ratio=matched.match_start_ratio,
             match_end_ratio=matched.match_end_ratio,
             snap=segmentation_engine.summarize_guard_moves(current.guard_moves),
-            model=model,
-            prompt_version=prompt_version,
+            model=found.model,
+            prompt_version=found.prompt_version,
             critic_verdict=critic_verdict,
             guard_moves=current.guard_moves,
+            job_id=context.job_id,
             now=now,
         )
 
-    # Written unconditionally -- even on a zero-Candidate outcome (D4) -- in the same
-    # transaction as the Candidate inserts above. This is the idempotency marker (D13
-    # fix 3), not just provenance: it is what `analysis.model is not None` checks
-    # above before ever calling the vendor again, and it is how the Candidates route
-    # can say "Segmentation ran, 0 of N" instead of leaving the creator wondering.
-    api_store.record_segmentation_params(
-        conn,
-        analysis_id=analysis.id,
-        model=model,
-        prompt_version=prompt_version,
-        critic_enabled=critic_enabled,
+
+def handle_segmentation_rerun(context: JobContext) -> None:
+    """KAN-105: a fresh proposed set from the Analysis's cached transcript -- no
+    transcription call, no Credit. Kept and rejected Candidates (and whatever hangs off
+    them) are never touched: only still-proposed ones are replaced, in the same
+    transaction that inserts the new set. Finding nothing replaces nothing; the runner
+    then settles this Job failed, which gives the allowance back."""
+    conn = context.conn
+    analysis = api_store.get_analysis(conn, analysis_id=UUID(context.payload["analysis_id"]))
+    found = _find_candidates(
+        context,
+        analysis,
+        lo_seconds=context.payload["lo_seconds"],
+        hi_seconds=context.payload["hi_seconds"],
+        reserved_spans=api_store.decided_candidate_spans(conn, analysis_id=analysis.id),
     )
+    if not found.ranked:
+        conn.rollback()
+        return
+    # Re-read under the Analysis row lock: a Keep landing mid-run is honoured, not undone.
+    api_store.lock_analysis_row(conn, analysis_id=analysis.id)
+    decided = api_store.decided_candidate_spans(conn, analysis_id=analysis.id)
+    found = dataclasses.replace(
+        found,
+        ranked=[
+            (current, verdict)
+            for current, verdict in found.ranked
+            if not _overlaps_any(current.start_seconds, current.end_seconds, decided)
+        ],
+    )
+    if not found.ranked:
+        conn.rollback()
+        return
+    api_store.delete_proposed_candidates(conn, analysis_id=analysis.id)
+    first_rank = api_store.max_candidate_rank(conn, analysis_id=analysis.id) + 1
+    _insert_candidates(context, analysis, found, first_rank=first_rank)
     conn.commit()
 
 
@@ -661,4 +758,5 @@ HANDLERS: dict[str, JobHandler] = {
     JobKind.MAIL: handle_mail,
     JobKind.IMPORT: handle_import,
     JobKind.ANALYSIS: handle_analysis,
+    JobKind.SEGMENTATION_RERUN: handle_segmentation_rerun,
 }

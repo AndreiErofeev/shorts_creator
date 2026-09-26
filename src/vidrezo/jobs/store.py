@@ -83,6 +83,12 @@ def usable_candidate_count(conn: Connection, *, analysis_id: UUID) -> int:
     ).fetchone()[0]
 
 
+def candidates_from_job(conn: Connection, *, job_id: UUID) -> int:
+    return conn.execute(
+        "SELECT count(*) FROM candidate WHERE job_id = %s", (job_id,)
+    ).fetchone()[0]
+
+
 def mark_analysis_succeeded(conn: Connection, *, analysis_id: UUID) -> None:
     conn.execute(
         "UPDATE analysis SET state = %s WHERE id = %s AND state = %s",

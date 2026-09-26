@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
@@ -383,6 +383,7 @@ def list_candidates(
             raise HTTPException(status_code=404, detail="Analysis not found")
         rows = store.candidates_for_analysis(conn, analysis_id=analysis_id)
         failure = _failure_view(conn, analysis=analysis, config=config)
+        rerun = _rerun_view(conn, analysis=analysis, config=config)
         words_by_chunk = (
             {
                 chunk.chunk_index: chunk.words
@@ -413,6 +414,7 @@ def list_candidates(
         "failure": failure,
         "suggestion": _suggestion(analysis, candidates, config=config),
         "preview": _preview_view(source_video, analysis, ports=ports, config=config),
+        "rerun": rerun,
         "candidates": candidates,
     }
 
@@ -516,7 +518,91 @@ def update_candidate(
             raise HTTPException(status_code=404, detail="Candidate not found")
         store.update_candidate_state(conn, candidate_id=candidate_id, state=request.state)
         candidate = store.get_candidate(conn, candidate_id=candidate_id)
+    if candidate is None:  # replaced by a Segmentation Re-run meanwhile
+        raise HTTPException(status_code=404, detail="Candidate not found")
     return _candidate_view(candidate, config=config)
+
+
+def _rerun_view(conn, *, analysis: store.AnalysisRow, config: Config) -> dict[str, Any]:
+    """KAN-105: the allowance, whether a Re-run can start now, and the window the current
+    proposed set was found with -- the latest succeeded Re-run's, else the Analysis's."""
+    jobs = store.rerun_jobs(conn, analysis_id=analysis.id)
+    limit = config.setting("analysis", "max_segmentation_reruns")
+    used = sum(1 for job in jobs if job.status != JobStatus.FAILED)
+    in_flight = any(job.status in (JobStatus.QUEUED, JobStatus.RUNNING) for job in jobs)
+    latest_succeeded = next((j for j in jobs if j.status == JobStatus.SUCCEEDED), None)
+    window = (
+        {key: latest_succeeded.payload[key] for key in ("preset", "lo_seconds", "hi_seconds")}
+        if latest_succeeded is not None
+        else {
+            "preset": analysis.preset,
+            "lo_seconds": analysis.clip_lo_seconds,
+            "hi_seconds": analysis.clip_hi_seconds,
+        }
+    )
+    return {
+        "limit": limit,
+        "used": used,
+        "remaining": max(0, limit - used),
+        "in_flight": in_flight,
+        "available": analysis.state == AnalysisState.SUCCEEDED
+        and not in_flight
+        and used < limit,
+        "last_failed": bool(jobs) and jobs[0].status == JobStatus.FAILED,
+        "window": window,
+    }
+
+
+class RerunRequest(_PresetWindowRequest):
+    pass
+
+
+@router.post("/{analysis_id}/reruns", status_code=201)
+def create_rerun(
+    source_video_id: UUID,
+    analysis_id: UUID,
+    request: RerunRequest,
+    response: Response,
+    pool: ConnectionPool = Depends(get_pool),
+    ports: Ports = Depends(get_ports),
+    config: Config = Depends(get_config),
+    account: tuple[UUID, str] = Depends(get_current_account),
+) -> dict[str, Any]:
+    """KAN-105: a free Segmentation Re-run on the cached transcript, in any length window.
+    No Credit moves. A request while one is queued or running returns that one (200)."""
+    account_id, _email = account
+    _require_known_preset(request.preset, config=config)
+    lo, hi = _clamped_window(request, config=config)
+    copy = config.public["copy"]["review"]
+    with pool.connection() as conn:
+        conn.autocommit = False
+        _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
+        analysis = store.get_analysis(conn, analysis_id=analysis_id)
+        if analysis is None or analysis.source_video_id != source_video_id:
+            raise HTTPException(status_code=404, detail="Analysis not found")
+        try:
+            job_id, created = store.insert_segmentation_rerun(
+                conn,
+                analysis_id=analysis_id,
+                payload={
+                    "analysis_id": str(analysis_id),
+                    "source_video_id": str(source_video_id),
+                    "preset": request.preset,
+                    "lo_seconds": lo,
+                    "hi_seconds": hi,
+                },
+                max_reruns=config.setting("analysis", "max_segmentation_reruns"),
+                now=ports.clock.now(),
+            )
+        except store.RerunNotAvailable:
+            raise HTTPException(status_code=409, detail=copy["rerun_not_available"]) from None
+        except store.RerunAllowanceSpent:
+            raise HTTPException(status_code=409, detail=copy["rerun_spent"]) from None
+    if created:
+        ports.queue.enqueue({"job_id": str(job_id), "kind": str(JobKind.SEGMENTATION_RERUN)})
+    else:
+        response.status_code = 200
+    return {"job_id": str(job_id), "created": created}
 
 
 def _retry_withdrawn(conn, *, analysis: store.AnalysisRow, config: Config) -> bool:

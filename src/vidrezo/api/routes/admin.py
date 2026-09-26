@@ -121,8 +121,9 @@ def retry_job(
     admin_id: UUID = Depends(get_current_admin),
 ) -> dict[str, Any]:
     """A new attempt of a failed Job. Only kinds whose handler runs from the persisted
-    payload alone (REPLAYABLE_KINDS: import, analysis) -- a Mail Job's token rides only its
-    message. A second press returns the attempt the first one made."""
+    payload alone (REPLAYABLE_KINDS: import, analysis, segmentation_rerun) -- a Mail Job's
+    token rides only its message. A second press returns the attempt the first one made.
+    A Re-run retry bypasses the creator's allowance, as an import retry bypasses KAN-112's."""
     copy = config.public["copy"]["admin"]
     with pool.connection() as conn:
         job = store.get_job(conn, job_id=job_id)
