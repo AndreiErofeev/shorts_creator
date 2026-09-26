@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -269,10 +270,11 @@ def _extract_content(body: dict) -> str:
 
 def _cost_microcents(body: object) -> int:
     """OpenRouter reports `usage.cost` in credits (1 credit = $1) on every response;
-    $1 = 1,000,000 microcents. Absent or non-numeric reads as 0."""
+    $1 = 1,000,000 microcents. Absent, non-numeric or non-finite reads as 0."""
     usage = body.get("usage") if isinstance(body, dict) else None
     cost = usage.get("cost") if isinstance(usage, dict) else None
-    if isinstance(cost, int | float) and not isinstance(cost, bool) and cost > 0:
+    numeric = isinstance(cost, int | float) and not isinstance(cost, bool)
+    if numeric and math.isfinite(cost) and cost > 0:
         return round(cost * 1_000_000)
     return 0
 

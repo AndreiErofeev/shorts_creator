@@ -33,6 +33,7 @@ from vidrezo.ports.segmentation import (
     RawCandidate,
     SegmentationResult,
     TranscriptLine,
+    _cost_microcents,
     reasoning_tokens_for,
 )
 from vidrezo.ports.transcription import Word
@@ -747,6 +748,13 @@ class TestOpenRouterReportsEachCallsCost:
             body["usage"] = usage
 
         assert self._segment(self._adapter(body)).vendor_cost_microcents == 0
+
+    @pytest.mark.parametrize("raw", ["Infinity", "NaN", "-1"])
+    def test_a_non_finite_or_negative_cost_reads_as_zero(self, raw):
+        """`json.loads` accepts `Infinity`/`NaN`; `round(inf)` would raise mid-attempt."""
+        body = json.loads(f'{{"usage": {{"cost": {raw}}}}}')
+
+        assert _cost_microcents(body) == 0
 
 
 class TestTitlesAlwaysGenerated:
