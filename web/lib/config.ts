@@ -96,6 +96,12 @@ export type ReviewCopy = {
   length_label: string;
   rerun_cta: string;
   rerun_placeholder: string;
+  rerun_remaining_template: string;
+  rerun_running: string;
+  rerun_spent: string;
+  rerun_not_available: string;
+  rerun_last_failed: string;
+  rerun_request_failed: string;
 };
 
 // ADR 0005: shared with the libass generator, so the overlay and a Render cannot drift.

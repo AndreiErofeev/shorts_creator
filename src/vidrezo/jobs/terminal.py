@@ -28,6 +28,12 @@ def settle(conn: Connection, *, job_id: UUID, error: str | None, now: datetime) 
         return False
     store.mark_as_terminal_writer(conn)
 
+    if job.kind == JobKind.SEGMENTATION_RERUN and error is None:
+        # KAN-105: a Re-run that replaced nothing failed, and so gives its place back.
+        if store.candidates_from_job(conn, job_id=job_id) == 0:
+            store.mark_failed(conn, job_id=job_id, error=NO_CANDIDATES_ERROR, now=now)
+            return True
+
     if job.kind != JobKind.ANALYSIS:
         if error is None:
             store.mark_succeeded(conn, job_id=job_id, now=now)

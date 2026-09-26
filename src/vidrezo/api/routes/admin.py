@@ -37,7 +37,9 @@ def _attempt_view(row: store.AdminJobAttemptRow) -> dict[str, Any]:
             "id": str(row.analysis_id),
             "state": row.analysis_state,
             "refunded": row.analysis_refunded,
-            "refundable": row.analysis_state != AnalysisState.CONFIRMED
+            # A Re-run row names its Analysis but is not where it is refunded.
+            "refundable": row.kind == JobKind.ANALYSIS
+            and row.analysis_state != AnalysisState.CONFIRMED
             and not row.analysis_refunded,
         }
     return {
@@ -121,8 +123,10 @@ def retry_job(
     admin_id: UUID = Depends(get_current_admin),
 ) -> dict[str, Any]:
     """A new attempt of a failed Job. Only kinds whose handler runs from the persisted
-    payload alone (REPLAYABLE_KINDS: import, analysis) -- a Mail Job's token rides only its
-    message. A second press returns the attempt the first one made."""
+    payload alone (REPLAYABLE_KINDS: import, analysis, segmentation_rerun) -- a Mail Job's
+    token rides only its message. A second press returns the attempt the first one made.
+    A Re-run retry bypasses the creator's allowance, as an import retry bypasses KAN-112's
+    cap, but its new attempt still counts toward the Analysis's `used` Re-runs."""
     copy = config.public["copy"]["admin"]
     with pool.connection() as conn:
         job = store.get_job(conn, job_id=job_id)

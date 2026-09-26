@@ -173,9 +173,16 @@ preview_pending = "Preview is still being prepared."
 preview_unavailable = "Preview is unavailable for this video. You can still keep or skip each candidate from its title and reason."
 update_failed = "We could not save that just then. Try again."
 length_label = "Clip length"
-# KAN-105 builds the free Segmentation Re-run; until then the slot is shown, disabled.
+# KAN-105: the free Segmentation Re-run beside the length selector. Bounded per Analysis
+# by server.analysis.max_segmentation_reruns; a failed one gives its place back.
 rerun_cta = "Find more, free"
-rerun_placeholder = "Free re-runs with a different clip length are coming soon."
+rerun_placeholder = "Pick a clip length and get a fresh set, free. Kept and skipped candidates stay."
+rerun_remaining_template = "{remaining} of {limit} free re-runs left."
+rerun_running = "Finding a fresh set..."
+rerun_spent = "You have used every free re-run for this Analysis."
+rerun_not_available = "A re-run is available once this Analysis has finished with candidates."
+rerun_last_failed = "The last re-run did not complete. It did not use up a free re-run."
+rerun_request_failed = "We could not start the re-run. Try again."
 
 [public.copy.review.caption_style_labels]
 plain = "Plain"
@@ -397,6 +404,9 @@ absolute_hi_seconds = 300
 # KAN-96: consecutive zero-Candidate Analyses on one Source Video after which the retry
 # CTA is withdrawn (spec-mvp.md: "a second consecutive").
 retry_cta_withdrawn_after_zero_candidate = 2
+# KAN-105: free Segmentation Re-runs per Analysis (spec-mvp.md: 3). A failed one does not
+# count.
+max_segmentation_reruns = 3
 
 # AC3: per-preset typical clip length, the input to "N <= source_seconds /
 # typical_clip_seconds". Server-only — the offer-table computation runs server-side in

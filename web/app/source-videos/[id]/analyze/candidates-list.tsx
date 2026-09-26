@@ -15,6 +15,18 @@ type Suggestion = { count: number; candidate_ids: string[] };
 
 type Preview = { status: "ready" | "pending" | "unavailable"; url: string | null; note: string | null };
 
+type RerunWindow = { preset: string; lo_seconds: number; hi_seconds: number };
+
+type Rerun = {
+  limit: number;
+  used: number;
+  remaining: number;
+  in_flight: boolean;
+  available: boolean;
+  last_failed: boolean;
+  window: RerunWindow;
+};
+
 type CandidatesResponse = {
   state: string;
   preset: string;
@@ -24,6 +36,7 @@ type CandidatesResponse = {
   note: string | null;
   suggestion: Suggestion | null;
   preview: Preview;
+  rerun: Rerun;
   candidates: (Candidate & { words: TimedWord[] })[];
 };
 
@@ -31,7 +44,8 @@ type CandidatesResponse = {
  * with Keep/Skip, in-place playback off the one preview proxy, a Caption Style preview
  * toggle, and a collapsed per-row "adjust" disclosure. Leads with one suggested action
  * while every Candidate is still proposed (the server's `suggestion`). States "X of N requested" when short (server `note`). Polls
- * until the Analysis leaves `confirmed`, since the proxy lands just before it settles. */
+ * until the Analysis leaves `confirmed` (the proxy lands just before it settles) and no
+ * Segmentation Re-run is in flight (KAN-105). */
 export function CandidatesList({
   sourceVideoId,
   analysisId,
@@ -65,6 +79,10 @@ export function CandidatesList({
   // Decisions saved in this session win over any poll that resolves after them.
   const [overrides, setOverrides] = useState<Record<string, CandidateState>>({});
   const [previewBroken, setPreviewBroken] = useState(false);
+  const [rerunPreset, setRerunPreset] = useState<string | null>(null);
+  // The line shown under the re-run button when a request did not start one.
+  const [rerunError, setRerunError] = useState<string | null>(null);
+  const [rerunStarting, setRerunStarting] = useState(false);
   const refreshedUrl = useRef<string | null>(null);
   // Bumped per saved decision, so a read that started before it cannot restore a stale
   // suggestion.
@@ -80,6 +98,8 @@ export function CandidatesList({
     setUpdateFailed(false);
     setOverrides({});
     setPreviewBroken(false);
+    setRerunPreset(null);
+    setRerunError(null);
     refreshedUrl.current = null;
   }, [analysisId]);
 
@@ -175,6 +195,55 @@ export function CandidatesList({
     setRetryFailed(true);
   }
 
+  // KAN-105: a free Segmentation Re-run in the chosen length window. Kept and skipped
+  // Candidates stay; polling resumes until the Re-run settles.
+  async function rerun(preset: string) {
+    const window_ = presets[preset];
+    if (!window_) return;
+    setRerunError(null);
+    setRerunStarting(true);
+    try {
+      const response = await fetch(
+        `/api/source-videos/${sourceVideoId}/analysis/${analysisId}/reruns`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            preset,
+            lo_seconds: window_.lo_seconds,
+            hi_seconds: window_.hi_seconds,
+          }),
+        }
+      );
+      if (response.ok) {
+        setData(
+          (current) =>
+            current && {
+              ...current,
+              rerun: { ...current.rerun, in_flight: true, available: false },
+            }
+        );
+        setSettled(false);
+        return;
+      }
+      if (response.status === 409) {
+        // The server's state moved on (allowance spent, Analysis not finished): say what
+        // it said and re-read, so the button and counts follow the server.
+        const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
+        setRerunError(
+          typeof body?.detail === "string" ? body.detail : reviewCopy.rerun_request_failed
+        );
+        setSettled(false);
+        return;
+      }
+    } catch {
+      // falls through to the error line below
+    } finally {
+      setRerunStarting(false);
+    }
+    setRerunError(reviewCopy.rerun_request_failed);
+  }
+
   useEffect(() => {
     if (settled) return;
     let cancelled = false;
@@ -204,7 +273,7 @@ export function CandidatesList({
               : next;
           });
           consecutiveFailures = 0;
-          if (body.state !== "confirmed") {
+          if (body.state !== "confirmed" && !body.rerun.in_flight) {
             setSettled(true);
             return;
           }
@@ -251,6 +320,16 @@ export function CandidatesList({
   const previewUrl =
     !previewBroken && data.preview.status === "ready" ? data.preview.url : null;
   const previewNote = previewBroken ? reviewCopy.preview_unavailable : data.preview.note;
+  const selectedPreset = rerunPreset ?? data.rerun.window.preset;
+  const rerunNote = data.rerun.in_flight
+    ? reviewCopy.rerun_running
+    : data.rerun.remaining === 0
+      ? reviewCopy.rerun_spent
+      : !data.rerun.available
+        ? reviewCopy.rerun_not_available
+        : `${reviewCopy.rerun_placeholder} ${reviewCopy.rerun_remaining_template
+            .replace("{remaining}", String(data.rerun.remaining))
+            .replace("{limit}", String(data.rerun.limit))}`;
 
   return (
     <div className="mt-8 flex flex-col gap-3">
@@ -295,33 +374,40 @@ export function CandidatesList({
       )}
       {data.candidates.length > 0 && (
         <>
-          {/* KAN-105 builds the free Segmentation Re-run; this slot shows where it lives,
-              disabled, with its placeholder copy. */}
-          <div className="flex flex-col gap-2 rounded-lg border border-dashed border-neutral-300 p-3">
-            <p className="text-sm font-medium text-neutral-500">{reviewCopy.length_label}</p>
+          {/* KAN-105: the length selector and the free re-run, beside the list. */}
+          <div className="flex flex-col gap-2 rounded-lg border border-neutral-300 p-3">
+            <p className="text-sm font-medium">{reviewCopy.length_label}</p>
             <div className="flex flex-wrap gap-2">
               {Object.entries(presets).map(([name, window_]) => (
-                <span
+                <button
                   key={name}
-                  className={`rounded-lg border px-3 py-1.5 text-xs ${
-                    name === data.preset ? "border-neutral-900" : "border-neutral-300 text-neutral-400"
+                  type="button"
+                  disabled={!data.rerun.available}
+                  onClick={() => setRerunPreset(name)}
+                  className={`rounded-lg border px-3 py-1.5 text-xs disabled:opacity-50 ${
+                    name === selectedPreset ? "border-neutral-900" : "border-neutral-300"
                   }`}
                 >
                   {copy.preset_labels[name] ?? name}{" "}
                   {copy.range_template
                     .replace("{lo}", String(window_.lo_seconds))
                     .replace("{hi}", String(window_.hi_seconds))}
-                </span>
+                </button>
               ))}
             </div>
             <button
               type="button"
-              disabled
-              className="self-start rounded-lg border border-neutral-300 px-3 py-1.5 text-xs text-neutral-400"
+              disabled={!data.rerun.available || rerunStarting}
+              onClick={() => rerun(selectedPreset)}
+              className="self-start rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
             >
               {reviewCopy.rerun_cta}
             </button>
-            <p className="text-xs text-neutral-500">{reviewCopy.rerun_placeholder}</p>
+            <p className="text-xs text-neutral-500">{rerunNote}</p>
+            {data.rerun.last_failed && !data.rerun.in_flight && (
+              <p className="text-xs text-neutral-500">{reviewCopy.rerun_last_failed}</p>
+            )}
+            {rerunError && <p className="text-xs text-red-600">{rerunError}</p>}
           </div>
           {previewNote && <p className="text-sm text-neutral-600">{previewNote}</p>}
           {previewUrl && (
