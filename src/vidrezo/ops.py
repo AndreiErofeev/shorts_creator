@@ -23,13 +23,17 @@ def run(pool: ConnectionPool, argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     email = normalise(args.email)
+    grant = args.command == "grant-admin"
+    # Revoke matches any status, so a suspended admin does not come back as one on reactivation.
     with pool.connection() as conn:
         row = conn.execute(
-            "UPDATE account SET is_admin = %s WHERE email = %s AND status = 'active' RETURNING id",
-            (args.command == "grant-admin", email),
+            "UPDATE account SET is_admin = %s"
+            " WHERE email = %s AND (status = 'active' OR NOT %s) RETURNING id",
+            (grant, email, grant),
         ).fetchone()
     if row is None:
-        print(copy["no_account"].format(email=email), file=sys.stderr)
+        missing = copy["no_account" if grant else "no_account_any_status"]
+        print(missing.format(email=email), file=sys.stderr)
         return 1
     print(copy[args.command.replace("-", "_")].format(email=email, account_id=row[0]))
     return 0

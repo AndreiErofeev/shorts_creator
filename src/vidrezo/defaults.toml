@@ -607,3 +607,4 @@ jobs_page_size = 200
 grant_admin = "{email} (account {account_id}) is now an admin."
 revoke_admin = "{email} (account {account_id}) is no longer an admin."
 no_account = "No active account for {email}; it must redeem an Invite Link first."
+no_account_any_status = "No account for {email}; nothing to revoke."

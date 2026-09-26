@@ -230,11 +230,11 @@ def account_for_session(conn: Connection, *, token: str, now: datetime) -> tuple
     return (row[0], row[1]) if row else None
 
 
-
 def is_admin(conn: Connection, *, account_id: UUID) -> bool:
     """KAN-122: written only by `vidrezo.ops`, never by an HTTP route."""
     row = conn.execute("SELECT is_admin FROM account WHERE id = %s", (account_id,)).fetchone()
     return bool(row and row[0])
+
 
 # --- Source Video (KAN-89) -----------------------------------------------------------
 
