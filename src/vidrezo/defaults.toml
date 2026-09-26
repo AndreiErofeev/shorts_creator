@@ -181,7 +181,7 @@ rerun_remaining_template = "{remaining} of {limit} free re-runs left."
 rerun_running = "Finding a fresh set..."
 rerun_spent = "You have used every free re-run for this Analysis."
 rerun_not_available = "A re-run is available once this Analysis has finished with candidates."
-rerun_last_failed = "The last re-run found nothing new. It did not use up a free re-run."
+rerun_last_failed = "The last re-run did not complete. It did not use up a free re-run."
 rerun_request_failed = "We could not start the re-run. Try again."
 
 [public.copy.review.caption_style_labels]

@@ -80,7 +80,8 @@ export function CandidatesList({
   const [overrides, setOverrides] = useState<Record<string, CandidateState>>({});
   const [previewBroken, setPreviewBroken] = useState(false);
   const [rerunPreset, setRerunPreset] = useState<string | null>(null);
-  const [rerunFailed, setRerunFailed] = useState(false);
+  // The line shown under the re-run button when a request did not start one.
+  const [rerunError, setRerunError] = useState<string | null>(null);
   const [rerunStarting, setRerunStarting] = useState(false);
   const refreshedUrl = useRef<string | null>(null);
   // Bumped per saved decision, so a read that started before it cannot restore a stale
@@ -98,7 +99,7 @@ export function CandidatesList({
     setOverrides({});
     setPreviewBroken(false);
     setRerunPreset(null);
-    setRerunFailed(false);
+    setRerunError(null);
     refreshedUrl.current = null;
   }, [analysisId]);
 
@@ -199,7 +200,7 @@ export function CandidatesList({
   async function rerun(preset: string) {
     const window_ = presets[preset];
     if (!window_) return;
-    setRerunFailed(false);
+    setRerunError(null);
     setRerunStarting(true);
     try {
       const response = await fetch(
@@ -225,12 +226,22 @@ export function CandidatesList({
         setSettled(false);
         return;
       }
+      if (response.status === 409) {
+        // The server's state moved on (allowance spent, Analysis not finished): say what
+        // it said and re-read, so the button and counts follow the server.
+        const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
+        setRerunError(
+          typeof body?.detail === "string" ? body.detail : reviewCopy.rerun_request_failed
+        );
+        setSettled(false);
+        return;
+      }
     } catch {
       // falls through to the error line below
     } finally {
       setRerunStarting(false);
     }
-    setRerunFailed(true);
+    setRerunError(reviewCopy.rerun_request_failed);
   }
 
   useEffect(() => {
@@ -396,7 +407,7 @@ export function CandidatesList({
             {data.rerun.last_failed && !data.rerun.in_flight && (
               <p className="text-xs text-neutral-500">{reviewCopy.rerun_last_failed}</p>
             )}
-            {rerunFailed && <p className="text-xs text-red-600">{reviewCopy.rerun_request_failed}</p>}
+            {rerunError && <p className="text-xs text-red-600">{rerunError}</p>}
           </div>
           {previewNote && <p className="text-sm text-neutral-600">{previewNote}</p>}
           {previewUrl && (

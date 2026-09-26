@@ -516,6 +516,8 @@ def update_candidate(
             or candidate.analysis_id != analysis_id
         ):
             raise HTTPException(status_code=404, detail="Candidate not found")
+        # Lock order analysis -> candidate, as the Re-run handler's replace takes them.
+        store.lock_analysis_row(conn, analysis_id=analysis_id)
         store.update_candidate_state(conn, candidate_id=candidate_id, state=request.state)
         candidate = store.get_candidate(conn, candidate_id=candidate_id)
     if candidate is None:  # replaced by a Segmentation Re-run meanwhile
@@ -575,7 +577,6 @@ def create_rerun(
     lo, hi = _clamped_window(request, config=config)
     copy = config.public["copy"]["review"]
     with pool.connection() as conn:
-        conn.autocommit = False
         _get_owned_source_video(conn, source_video_id=source_video_id, account_id=account_id)
         analysis = store.get_analysis(conn, analysis_id=analysis_id)
         if analysis is None or analysis.source_video_id != source_video_id:

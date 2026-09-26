@@ -165,41 +165,55 @@ class TestRerunIsFree:
 
 
 class TestRerunIsAJob:
-    def test_the_admin_sees_it_with_its_own_attempt_and_no_transcription_cost(
+    def test_the_admin_sees_it_with_its_own_attempt_and_only_segmentation_cost(
         self,
         analysed,
         client,
         drain,
         second_client,
         admin,  # noqa: F811
+        segmentation,
+        transcription,
     ):
         _acct, sv, analysis = analysed((0,), (5,))
+        segmentation.vendor_cost_microcents = 1_234
+        transcription_calls = len(transcription.calls)
 
         _rerun(client, sv, analysis)
         drain()
 
-        [job] = [
-            j
-            for j in second_client.get("/admin/jobs").json()["jobs"]
-            if j["kind"] == "segmentation_rerun"
-        ]
+        jobs = second_client.get("/admin/jobs").json()["jobs"]
+        [job] = [j for j in jobs if j["kind"] == "segmentation_rerun"]
+        [analysis_job] = [j for j in jobs if j["kind"] == "analysis"]
         assert job["status"] == "succeeded"
         assert job["attempt"] == 1
-        assert job["vendor_cost_microcents"] == 0
+        assert job["vendor_cost_microcents"] == 1_234  # its one segment() call, nothing else
+        assert len(transcription.calls) == transcription_calls
         assert job["source_video_id"] == sv
         assert job["analysis"]["id"] == analysis
+        assert job["analysis"]["refundable"] is False
+        assert analysis_job["analysis"]["refundable"] is True
         costs = second_client.get("/admin/job-costs").json()["jobs"]
         assert [c["kind"] for c in costs].count("segmentation_rerun") == 1
 
     def test_the_admin_can_retry_a_failed_re_run_as_a_new_attempt(
-        self, analysed, client, drain, segmentation, second_client, admin  # noqa: F811
+        self,
+        analysed,
+        client,
+        drain,
+        segmentation,
+        second_client,
+        admin,  # noqa: F811
     ):
         _acct, sv, analysis = analysed((0,), (5,))
         segmentation.fail_on_calls = {2}
         _rerun(client, sv, analysis)
         drain()
-        [failed] = [j for j in second_client.get("/admin/jobs").json()["jobs"]
-                    if j["kind"] == "segmentation_rerun"]
+        [failed] = [
+            j
+            for j in second_client.get("/admin/jobs").json()["jobs"]
+            if j["kind"] == "segmentation_rerun"
+        ]
 
         retried = second_client.post(f"/admin/jobs/{failed['id']}/retry")
         drain()
@@ -243,6 +257,62 @@ class TestRerunIsAJob:
         drain()
 
         assert set(_by_title(_read(client, sv, analysis))) == {"title 5"}
+
+
+class TestAKeepDuringTheRunIsHonoured:
+    """The creator may Keep a proposed Candidate while the Re-run is calling the vendor;
+    the swap re-reads decisions under the Analysis lock, so that Keep survives and nothing
+    new lands on top of it."""
+
+    @staticmethod
+    def _keep_during_rerun(segmentation, monkeypatch, keep):
+        original = segmentation.segment
+
+        def segment(**kwargs):
+            if len(segmentation.calls) == 1:  # the Re-run's call, not the Analysis's
+                keep()
+            return original(**kwargs)
+
+        monkeypatch.setattr(segmentation, "segment", segment)
+
+    def test_the_kept_candidate_survives_and_the_new_overlapping_one_is_dropped(
+        self, analysed, client, drain, segmentation, monkeypatch
+    ):
+        _acct, sv, analysis = analysed((0, 1), (1, 5))
+        title_1 = _by_title(_read(client, sv, analysis))["title 1"]
+        self._keep_during_rerun(
+            segmentation, monkeypatch, lambda: _decide(client, sv, analysis, title_1["id"], "kept")
+        )
+
+        _rerun(client, sv, analysis)
+        drain()
+
+        read = _read(client, sv, analysis)
+        assert sorted((c["title"], c["state"]) for c in read["candidates"]) == [
+            ("title 1", "kept"),
+            ("title 5", "proposed"),
+        ]
+        assert _by_title(read)["title 1"]["id"] == title_1["id"]
+        assert (read["rerun"]["used"], read["rerun"]["last_failed"]) == (1, False)
+
+    def test_when_every_new_candidate_overlaps_nothing_is_replaced_and_it_fails(
+        self, analysed, client, drain, segmentation, monkeypatch
+    ):
+        _acct, sv, analysis = analysed((0, 1), (1,))
+        title_1 = _by_title(_read(client, sv, analysis))["title 1"]
+        self._keep_during_rerun(
+            segmentation, monkeypatch, lambda: _decide(client, sv, analysis, title_1["id"], "kept")
+        )
+
+        _rerun(client, sv, analysis)
+        drain()
+
+        read = _read(client, sv, analysis)
+        assert sorted((c["title"], c["state"]) for c in read["candidates"]) == [
+            ("title 0", "proposed"),
+            ("title 1", "kept"),
+        ]
+        assert (read["rerun"]["used"], read["rerun"]["last_failed"]) == (0, True)
 
 
 class TestRerunAllowance:

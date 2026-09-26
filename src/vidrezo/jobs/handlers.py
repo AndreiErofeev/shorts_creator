@@ -451,7 +451,7 @@ def _find_candidates(
     nothing. `reserved_spans` are Candidates already decided (kept/rejected): nothing
     overlapping one is proposed again, and no nudge may move onto one."""
     conn = context.conn
-    segmentation = context.ports.segmentation  # the one vendor seam of this phase
+    segmentation = MeteredSegmentation(context.ports.segmentation, context)
     source_video = api_store.get_source_video(conn, source_video_id=analysis.source_video_id)
     chunks = api_store.transcript_chunks(conn, analysis_id=analysis.id)
     language = source_video.language or ""
@@ -473,7 +473,6 @@ def _find_candidates(
     scene_window_seconds = context.config.setting("segmentation", "scene_snap_window_seconds")
 
     malformed_retries = context.config.setting("segmentation", "malformed_retries")
-    segmentation = MeteredSegmentation(context.ports.segmentation, context)
     all_candidates: list[segmentation_engine.MatchedCandidate] = []
     words_by_chunk: dict[int, list[Word]] = {}
     for chunk in chunks:
@@ -764,6 +763,11 @@ def handle_segmentation_rerun(context: JobContext) -> None:
     then settles this Job failed, which gives the allowance back."""
     conn = context.conn
     analysis = api_store.get_analysis(conn, analysis_id=UUID(context.payload["analysis_id"]))
+    if (
+        analysis is None
+        or api_store.get_source_video(conn, source_video_id=analysis.source_video_id) is None
+    ):
+        return  # taken down meanwhile: zero Candidates, so the runner settles it failed
     found = _find_candidates(
         context,
         analysis,
