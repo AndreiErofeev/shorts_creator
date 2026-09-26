@@ -1,8 +1,10 @@
 """KAN-99: the admin Jobs panel -- per-attempt cost, cost per source hour, retry, and the
-idempotent whole-Analysis refund. The admin is whoever's address is in the allowlist file
-(interim, KAN-122); tests point VIDREZO_ADMINS_PATH at a tmp file (conftest)."""
+idempotent whole-Analysis refund. The admin is an account flagged `is_admin`, set only by the
+ops CLI (KAN-122)."""
 
+import re
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import UUID
 
 import psycopg
@@ -10,6 +12,7 @@ import pytest
 
 from tests.fakes import _fixture_raw_candidate
 from tests.test_segmentation import _retry_via_new_job_attempt
+from vidrezo import ops
 from vidrezo.api import store as api_store
 from vidrezo.ports.segmentation import SegmentationResult
 
@@ -21,10 +24,10 @@ CREATOR = "creator@example.com"
 
 
 @pytest.fixture
-def admin(admins_file, make_account, sign_in_token, second_client):
-    """`second_client` signed in as an allowlisted admin; returns the admin's account id."""
-    admins_file.write_text(f'emails = ["{ADMIN.upper()}"]\n', encoding="utf-8")
+def admin(pool, make_account, sign_in_token, second_client):
+    """`second_client` signed in as an admin granted by the ops CLI; returns its account id."""
     account_id = make_account(ADMIN)
+    assert ops.run(pool, ["grant-admin", f"  {ADMIN.upper()}\t "]) == 0
     token = sign_in_token(ADMIN)
     assert second_client.post("/auth/session", json={"token": token}).status_code == 200
     return account_id
@@ -87,6 +90,11 @@ def _ledger(pool, account_id: UUID) -> list[tuple[str, int, str, str, str]]:
     )
 
 
+def _admin_count(pool) -> int:
+    with pool.connection() as conn:
+        return conn.execute("SELECT count(*) FROM account WHERE is_admin").fetchone()[0]
+
+
 def _refund(admin_client, analysis_id: str, **body):
     return admin_client.post(f"/admin/analyses/{analysis_id}/refund", json=body or None)
 
@@ -121,36 +129,100 @@ class TestNoCreatorReachesAnAdminContract:
         assert getattr(client, method)(path).status_code == 401
 
     @pytest.mark.parametrize(("method", "path"), ADMIN_CONTRACTS)
-    def test_a_signed_in_creator_is_403(self, client, sign_in_as, admins_file, method, path):
-        admins_file.write_text(f'emails = ["{ADMIN}"]\n', encoding="utf-8")
+    def test_a_signed_in_creator_is_403(self, client, sign_in_as, admin, method, path):
         sign_in_as(CREATOR)
 
         assert getattr(client, method)(path).status_code == 403
 
-    @pytest.mark.parametrize("contents", [None, "", "emails = []\n", "not toml ["])
-    def test_a_missing_empty_or_broken_allowlist_admits_nobody(
-        self, second_client, admins_file, make_account, sign_in_token, contents
-    ):
+    def test_a_fresh_account_is_not_an_admin(self, second_client, make_account, sign_in_token):
         make_account(ADMIN)
-        token = sign_in_token(ADMIN)
-        second_client.post("/auth/session", json={"token": token})
-        if contents is not None:
-            admins_file.write_text(contents, encoding="utf-8")
+        second_client.post("/auth/session", json={"token": sign_in_token(ADMIN)})
 
         assert second_client.get("/admin/jobs").status_code == 403
 
-    def test_config_never_carries_the_allowlist(self, client, admin):
+    def test_revoking_takes_effect_on_the_next_request(self, pool, second_client, admin):
+        assert ops.run(pool, ["revoke-admin", ADMIN]) == 0
+
+        assert second_client.get("/admin/jobs").status_code == 403
+
+    def test_config_never_carries_admin_identity(self, client, admin):
         body = client.get("/config").text
 
         assert ADMIN not in body.lower()
         assert "allowlist" not in body
 
-    def test_allowlist_entries_match_despite_surrounding_whitespace_and_case(
-        self, second_client, admins_file, make_account, sign_in_token
+
+class TestAdminIdentity:
+    """KAN-122: admin is account state, written only by `python -m vidrezo.ops`."""
+
+    def test_no_code_but_the_ops_cli_assigns_the_admin_flag(self):
+        src = Path(ops.__file__).resolve().parent
+        assigns = re.compile(r"\bis_admin\s*=(?!=)")
+        writers = {
+            path.relative_to(src).as_posix()
+            for path in src.rglob("*.py")
+            if assigns.search(path.read_text(encoding="utf-8"))
+        }
+        imports_ops = re.compile(
+            r"^\s*(from vidrezo import .*\bops\b|from vidrezo\.ops\b|import vidrezo\.ops\b)",
+            re.MULTILINE,
+        )
+        importers = {
+            path.relative_to(src).as_posix()
+            for path in src.rglob("*.py")
+            if imports_ops.search(path.read_text(encoding="utf-8"))
+        }
+
+        assert writers == {"ops.py"}
+        assert importers == set()
+
+    def test_a_creator_asking_for_admin_in_any_payload_stays_a_creator(
+        self, client, create_invite_link, mailer, drain
     ):
-        admins_file.write_text('emails = ["  Boss@Example.com\t "]\n', encoding="utf-8")
-        make_account(ADMIN)
-        second_client.post("/auth/session", json={"token": sign_in_token(ADMIN)})
+        link_id = create_invite_link()
+        redeemed = client.post(
+            f"/invite/{link_id}/redeem",
+            json={"email": CREATOR, "is_admin": True, "role": "admin"},
+        )
+        assert redeemed.status_code == 200
+        assert client.get("/admin/jobs").status_code == 403
+
+        client.post("/auth/magic-link", json={"email": CREATOR, "is_admin": True})
+        drain()
+        token = mailer.sent[-1].body.split("?token=")[1].split()[0]
+        signed_in = client.post("/auth/session", json={"token": token, "is_admin": True})
+        assert signed_in.status_code == 200
+        assert client.get("/admin/jobs").status_code == 403
+
+    def test_granting_an_unknown_address_fails_and_grants_nothing(
+        self, pool, make_account, clean_database
+    ):
+        make_account(CREATOR)
+
+        assert ops.run(pool, ["grant-admin", "nobody@example.com"]) != 0
+        assert _admin_count(pool) == 0
+
+    def test_granting_a_suspended_account_fails_and_grants_nothing(self, pool, make_account):
+        account_id = make_account(ADMIN)
+        with pool.connection() as conn:
+            conn.execute("UPDATE account SET status = 'suspended' WHERE id = %s", (account_id,))
+
+        assert ops.run(pool, ["grant-admin", ADMIN]) != 0
+        assert _admin_count(pool) == 0
+
+    def test_revoking_a_suspended_admin_keeps_it_revoked_on_reactivation(
+        self, pool, second_client, admin
+    ):
+        with pool.connection() as conn:
+            conn.execute("UPDATE account SET status = 'suspended' WHERE id = %s", (admin,))
+
+        assert ops.run(pool, ["revoke-admin", ADMIN]) == 0
+        with pool.connection() as conn:
+            conn.execute("UPDATE account SET status = 'active' WHERE id = %s", (admin,))
+        assert _admin_count(pool) == 0
+
+    def test_granting_twice_is_harmless(self, pool, second_client, admin):
+        assert ops.run(pool, ["grant-admin", ADMIN]) == 0
 
         assert second_client.get("/admin/jobs").status_code == 200
 
