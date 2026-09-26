@@ -154,16 +154,6 @@ def _fake_import_dns(monkeypatch):
     )
 
 
-@pytest.fixture(autouse=True)
-def admins_file(tmp_path, monkeypatch) -> Path:
-    """KAN-99: the admin allowlist is a local file git never tracks. Every test points at
-    its own tmp path -- absent until a test writes it -- so no developer's real file leaks
-    in and nobody is an admin by default."""
-    path = tmp_path / "admins.toml"
-    monkeypatch.setenv("VIDREZO_ADMINS_PATH", str(path))
-    return path
-
-
 @pytest.fixture
 def clock():
     return FakeClock()

@@ -279,8 +279,8 @@ clip_retention_label = "Clips are kept for {days} days"
 not_signed_in = "Sign in to see your account."
 request_failed = "We could not reach Vidrezo just then. Try again."
 
-# KAN-99: the admin Jobs panel. Who is an admin never appears here (server-only file, see
-# [server.admin]); only the words the panel renders.
+# KAN-99: the admin Jobs panel. Who is an admin never appears here (account.is_admin, set by
+# `python -m vidrezo.ops`, KAN-122); only the words the panel renders.
 [public.copy.admin]
 jobs_title = "Jobs"
 jobs_lead = "A failed attempt offers Retry; a finished Analysis offers one Refund."
@@ -610,8 +610,11 @@ body = """Someone asked for a sign-in link for this address, but it has no Vidre
 Vidrezo is invite-only right now. If you were sent an invite link, use that instead."""
 
 [server.admin]
-# KAN-99 interim (KAN-122 replaces it): admins are the email addresses in a TOML file
-# (`emails = [...]`) that git never tracks. VIDREZO_ADMINS_PATH overrides this path,
-# which is relative to the repo root. A missing or empty file means no admins.
-allowlist_path = "admins.local.toml"
 jobs_page_size = 200
+
+# KAN-122: operator CLI output (`python -m vidrezo.ops`).
+[server.ops]
+grant_admin = "{email} (account {account_id}) is now an admin."
+revoke_admin = "{email} (account {account_id}) is no longer an admin."
+no_account = "No active account for {email}; it must redeem an Invite Link first."
+no_account_any_status = "No account for {email}; nothing to revoke."

@@ -6,8 +6,7 @@ from fastapi import Depends, HTTPException, Request
 from psycopg_pool import ConnectionPool
 
 from vidrezo.api import store
-from vidrezo.config import Config, load_admin_emails
-from vidrezo.domain.email import normalise
+from vidrezo.config import Config
 from vidrezo.ports import Ports
 
 SESSION_COOKIE = "vidrezo_session"
@@ -47,11 +46,14 @@ def get_current_account(
 
 def get_current_admin(
     account: tuple[UUID, str] = Depends(get_current_account),
+    pool: ConnectionPool = Depends(get_pool),
     config: Config = Depends(get_config),
 ) -> UUID:
     """The signed-in admin's account id. A creator gets 403: signed in, not allowed."""
-    account_id, email = account
-    if normalise(email) not in load_admin_emails(config):
+    account_id, _email = account
+    with pool.connection() as conn:
+        admin = store.is_admin(conn, account_id=account_id)
+    if not admin:
         raise HTTPException(status_code=403, detail=config.public["copy"]["admin"]["not_admin"])
     return account_id
 

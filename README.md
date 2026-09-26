@@ -36,11 +36,16 @@ cd web && npm install   # frontend
 ## Admin
 
 The admin signs in by magic link like anyone else; admin routes (`/admin/*`, web `/admin/jobs`)
-admit a session whose address is listed in a local, git-ignored allowlist (interim, KAN-122
-replaces it): `cp admins.example.toml admins.local.toml` and edit `emails`, or point
-`VIDREZO_ADMINS_PATH` elsewhere. Read per request; missing or empty file = no admins. A
-relative path resolves against the source checkout, so deployed environments must set an
-absolute `VIDREZO_ADMINS_PATH`.
+admit a session whose account has `is_admin` (migration 0021). No HTTP route sets it, so admin
+addresses never enter git or the image. Provision the first admin once its account exists
+(redeemed an Invite Link), against the target database:
+
+```sh
+VIDREZO_DATABASE_URL=... uv run python -m vidrezo.ops grant-admin you@example.com   # revoke-admin undoes it
+```
+
+Deployed: run the same command from an operator shell (or a one-off task on the worker image)
+with `VIDREZO_DATABASE_URL` taken from Secrets Manager; takes effect on the next request.
 
 ## Tests
 
