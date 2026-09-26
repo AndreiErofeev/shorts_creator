@@ -27,7 +27,13 @@ from vidrezo.ports import (
     SourceFetchRefused,
     Word,
 )
-from vidrezo.ports.segmentation import MalformedSegmentationResponse, TranscriptLine
+from vidrezo.ports.segmentation import (
+    CritiqueResult,
+    MalformedSegmentationResponse,
+    Segmentation,
+    SegmentationResult,
+    TranscriptLine,
+)
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +54,39 @@ class JobContext:
 
 
 JobHandler = Callable[[JobContext], None]
+
+
+def record_vendor_cost(context: JobContext, microcents: int) -> None:
+    """Adds a paid vendor call to this attempt's cost and commits it at once, so a later
+    failure in the same attempt cannot roll back what was already spent."""
+    if microcents:
+        api_store.add_job_vendor_cost(context.conn, job_id=context.job_id, microcents=microcents)
+        context.conn.commit()
+
+
+@dataclass(frozen=True)
+class MeteredSegmentation:
+    """KAN-123: the Segmentation port as a handler sees it -- each call's reported cost,
+    malformed-but-billed ones included, is recorded on the attempt via
+    `record_vendor_cost`. Any Job kind that segments wraps its port in this."""
+
+    inner: Segmentation
+    context: JobContext
+
+    def segment(self, **kwargs: Any) -> SegmentationResult:
+        return self._metered(self.inner.segment, **kwargs)
+
+    def critique(self, **kwargs: Any) -> CritiqueResult:
+        return self._metered(self.inner.critique, **kwargs)
+
+    def _metered(self, call: Callable[..., Any], **kwargs: Any) -> Any:
+        try:
+            result = call(**kwargs)
+        except MalformedSegmentationResponse as error:
+            record_vendor_cost(self.context, error.vendor_cost_microcents)
+            raise
+        record_vendor_cost(self.context, result.vendor_cost_microcents)
+        return result
 
 
 def handle_mail(context: JobContext) -> None:
@@ -382,6 +421,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
     hi_seconds = analysis.clip_hi_seconds
 
     malformed_retries = context.config.setting("segmentation", "malformed_retries")
+    segmentation = MeteredSegmentation(context.ports.segmentation, context)
     all_candidates: list[segmentation_engine.MatchedCandidate] = []
     words_by_chunk: dict[int, list[Word]] = {}
     for chunk in chunks:
@@ -419,7 +459,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
             # loudly like any other engine bug rather than being silently
             # reclassified as "the vendor sent bad data".
             try:
-                result = context.ports.segmentation.segment(
+                result = segmentation.segment(
                     lines=[
                         TranscriptLine(line.index, line.start, line.end, line.text)
                         for line in lines
@@ -498,7 +538,7 @@ def _segment_analysis(context: JobContext, analysis: api_store.AnalysisRow) -> N
                     end_seconds=current.end_seconds,
                 )
                 verdict = segmentation_engine.critique_candidate(
-                    segmentation=context.ports.segmentation,
+                    segmentation=segmentation,
                     words=words,
                     candidate=as_matched,
                     language=language,

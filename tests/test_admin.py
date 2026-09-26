@@ -9,6 +9,7 @@ import psycopg
 import pytest
 
 from tests.fakes import _fixture_raw_candidate
+from tests.test_segmentation import _retry_via_new_job_attempt
 from vidrezo.api import store as api_store
 from vidrezo.ports.segmentation import SegmentationResult
 
@@ -264,6 +265,118 @@ class TestCostPerSourceHour:
         assert second_client.get("/admin/job-costs").json()["totals"]["source_seconds"] == (
             TEN_MINUTES
         )
+
+
+class TestSegmentationCostIsRecordedPerAttempt:
+    """KAN-123: every billed Segmentation call -- generator, critic, malformed re-ask --
+    lands on the attempt that made it; copied or already-finished work adds nothing."""
+
+    SEGMENT = 1_300
+    CRITIQUE = 700
+
+    def test_an_attempt_costs_its_transcription_plus_its_segmentation(
+        self, analyze, drain, second_client, admin, transcription, segmentation
+    ):
+        segmentation.vendor_cost_microcents = self.SEGMENT
+        analyze()
+        drain()
+
+        [attempt] = _jobs(second_client, "analysis")
+
+        assert segmentation.calls
+        assert attempt["vendor_cost_microcents"] == (
+            transcription.vendor_cost_microcents * len(transcription.calls)
+            + self.SEGMENT * len(segmentation.calls)
+        )
+        assert (
+            second_client.get("/admin/job-costs").json()["totals"]["vendor_cost_microcents"]
+            == attempt["vendor_cost_microcents"]
+        )
+
+    def test_each_critic_call_is_recorded_when_the_critic_is_on(
+        self, analyze, drain, second_client, admin, transcription, segmentation, config
+    ):
+        config.server["segmentation"]["critic_enabled"] = True
+        segmentation.vendor_cost_microcents = self.SEGMENT
+        segmentation.critique_vendor_cost_microcents = self.CRITIQUE
+        analyze()
+        drain()
+
+        [attempt] = _jobs(second_client, "analysis")
+
+        assert segmentation.critique_calls
+        assert attempt["vendor_cost_microcents"] == (
+            transcription.vendor_cost_microcents * len(transcription.calls)
+            + self.SEGMENT * len(segmentation.calls)
+            + self.CRITIQUE * len(segmentation.critique_calls)
+        )
+
+    def test_a_malformed_response_that_was_re_asked_is_still_paid_for(
+        self, analyze, drain, second_client, admin, transcription, segmentation
+    ):
+        segmentation.vendor_cost_microcents = self.SEGMENT
+        segmentation.malformed_on_calls = {1}
+        analyze()
+        drain()
+
+        [attempt] = _jobs(second_client, "analysis")
+
+        assert len(segmentation.calls) == 2
+        assert attempt["vendor_cost_microcents"] == (
+            transcription.vendor_cost_microcents * len(transcription.calls) + self.SEGMENT * 2
+        )
+
+    def test_a_failed_attempt_keeps_what_it_paid_before_the_transport_error(
+        self, analyze, drain, second_client, admin, transcription, segmentation
+    ):
+        segmentation.vendor_cost_microcents = self.SEGMENT
+        segmentation.fail_on_calls = {2}
+        analyze(55 * 60)  # two transcript chunks, so two Segmentation calls
+        drain()
+
+        [attempt] = _jobs(second_client, "analysis")
+
+        assert attempt["status"] == "failed"
+        assert attempt["vendor_cost_microcents"] == (
+            transcription.vendor_cost_microcents * len(transcription.calls) + self.SEGMENT
+        )
+
+    def test_a_retry_pays_for_its_own_segmentation_but_not_the_copied_transcript(
+        self, analyze, drain, second_client, admin, transcription, segmentation
+    ):
+        segmentation.vendor_cost_microcents = self.SEGMENT
+        _finds_nothing(segmentation)
+        analyze()
+        drain()
+        _finds_one(segmentation)
+        [failed] = _jobs(second_client, "analysis")
+        transcribed_before = len(transcription.calls)
+        segmented_before = len(segmentation.calls)
+        second_client.post(f"/admin/jobs/{failed['id']}/retry")
+        drain()
+
+        retry, _first = _jobs(second_client, "analysis")
+
+        assert len(transcription.calls) == transcribed_before
+        assert retry["vendor_cost_microcents"] == self.SEGMENT * (
+            len(segmentation.calls) - segmented_before
+        )
+
+    def test_rerunning_a_finished_segmentation_adds_nothing(
+        self, analyze, drain, second_client, admin, segmentation, clean_database, ports
+    ):
+        segmentation.vendor_cost_microcents = self.SEGMENT
+        _account_id, source_video_id, analysis_id = analyze()
+        drain()
+        _retry_via_new_job_attempt(
+            clean_database, ports, analysis_id=UUID(analysis_id), source_video_id=source_video_id
+        )
+        drain()
+
+        rerun, _first = _jobs(second_client, "analysis")
+
+        assert rerun["status"] == "succeeded"
+        assert rerun["vendor_cost_microcents"] == 0
 
 
 class TestRetry:
