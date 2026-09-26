@@ -679,6 +679,76 @@ class TestReasoningTokensPinnedPerModel:
             build_segmentation(bad_config)
 
 
+class TestOpenRouterReportsEachCallsCost:
+    """KAN-123: OpenRouter's `usage.cost` (credits, 1 credit = $1) becomes the call's
+    `vendor_cost_microcents`, on a malformed-but-billed response too."""
+
+    def _adapter(self, body: dict) -> OpenRouterSegmentation:
+        return OpenRouterSegmentation(
+            model="deepseek/deepseek-v4-flash",
+            generator_reasoning_tokens=8000,
+            critic_reasoning_tokens=2000,
+            generator_max_tokens=12000,
+            critic_max_tokens=4000,
+            temperature=0.2,
+            title_max_len=200,
+            reason_max_len=500,
+            api_key_env="VIDREZO_OPENROUTER_API_KEY",
+            api_key="k",
+            client=_recording_client("https://openrouter.ai", body, []),
+        )
+
+    def _segment(self, adapter: OpenRouterSegmentation) -> SegmentationResult:
+        return adapter.segment(
+            lines=[TranscriptLine(0, 0.0, 1.0, "a b c d")],
+            language="ru",
+            lo_seconds=15,
+            hi_seconds=60,
+            candidate_count=1,
+        )
+
+    def test_a_generator_call_reports_its_usage_cost_in_microcents(self):
+        body = {
+            "choices": [{"message": {"content": json.dumps({"candidates": []})}}],
+            "usage": {"prompt_tokens": 5000, "completion_tokens": 900, "cost": 0.00123},
+        }
+
+        assert self._segment(self._adapter(body)).vendor_cost_microcents == 1_230
+
+    def test_a_critic_call_reports_its_usage_cost_in_microcents(self):
+        content = json.dumps({"start_idx": 0, "end_idx": 0, "start_quote": "a", "end_quote": "d"})
+        body = {"choices": [{"message": {"content": content}}], "usage": {"cost": 0.0004}}
+
+        result = self._adapter(body).critique(
+            lines=[TranscriptLine(0, 0.0, 1.0, "a b c d")], start_idx=0, end_idx=0, language="ru"
+        )
+
+        assert result.vendor_cost_microcents == 400
+
+    @pytest.mark.parametrize("content", ["not json", json.dumps({"candidates": [{}]})])
+    def test_a_malformed_response_still_carries_what_it_cost(self, content):
+        body = {"choices": [{"message": {"content": content}}], "usage": {"cost": 0.002}}
+
+        with pytest.raises(MalformedSegmentationResponse) as raised:
+            self._segment(self._adapter(body))
+
+        assert raised.value.vendor_cost_microcents == 2_000
+
+    def test_empty_choices_still_carries_what_it_cost(self):
+        with pytest.raises(MalformedSegmentationResponse) as raised:
+            self._segment(self._adapter({"choices": [], "usage": {"cost": 0.001}}))
+
+        assert raised.value.vendor_cost_microcents == 1_000
+
+    @pytest.mark.parametrize("usage", [None, {}, {"cost": None}, {"cost": "0.1"}])
+    def test_no_reported_cost_reads_as_zero(self, usage):
+        body = {"choices": [{"message": {"content": json.dumps({"candidates": []})}}]}
+        if usage is not None:
+            body["usage"] = usage
+
+        assert self._segment(self._adapter(body)).vendor_cost_microcents == 0
+
+
 class TestTitlesAlwaysGenerated:
     """AC6: titles are always generated and stored, regardless of any Feature Flag --
     no invite-link Feature Flag gates Candidate creation."""

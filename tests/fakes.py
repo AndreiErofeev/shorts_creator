@@ -441,7 +441,10 @@ class FakeSegmentation:
     at the adapter boundary, on a response that doesn't parse to the schema), so a test
     can drive the malformed-retry path instead of the raise-and-fail
     one. `critique_fail_on_calls` is `fail_on_calls`'s counterpart for `critique()`
-    calls. `calls`/`critique_calls` record every invocation's arguments for assertion."""
+    calls. `calls`/`critique_calls` record every invocation's arguments for assertion.
+    `vendor_cost_microcents`/`critique_vendor_cost_microcents` (KAN-123) are what every
+    `segment()`/`critique()` call reports as billed, malformed ones included; 0 by default
+    so a test asserting transcription cost alone is not disturbed."""
 
     responses: list[SegmentationResult] = field(
         default_factory=lambda: [SegmentationResult(candidates=[_fixture_raw_candidate()])]
@@ -452,6 +455,8 @@ class FakeSegmentation:
     critique_fail_on_calls: set[int] = field(default_factory=set)
     calls: list[dict[str, Any]] = field(default_factory=list)
     critique_calls: list[dict[str, Any]] = field(default_factory=list)
+    vendor_cost_microcents: int = 0
+    critique_vendor_cost_microcents: int = 0
 
     def segment(
         self,
@@ -474,9 +479,13 @@ class FakeSegmentation:
         if len(self.calls) in self.fail_on_calls:
             raise RuntimeError("segmentation vendor returned 503")
         if len(self.calls) in self.malformed_on_calls:
-            raise MalformedSegmentationResponse("missing key: 'title'")
+            error = MalformedSegmentationResponse("missing key: 'title'")
+            error.vendor_cost_microcents = self.vendor_cost_microcents
+            raise error
         index = min(len(self.calls) - 1, len(self.responses) - 1)
-        return self.responses[index]
+        return dataclasses.replace(
+            self.responses[index], vendor_cost_microcents=self.vendor_cost_microcents
+        )
 
     def critique(
         self, *, lines: list[TranscriptLine], start_idx: int, end_idx: int, language: str
@@ -486,12 +495,17 @@ class FakeSegmentation:
         )
         if len(self.critique_calls) in self.critique_fail_on_calls:
             raise RuntimeError("segmentation vendor returned malformed critique JSON")
+        cost = self.critique_vendor_cost_microcents
         if not self.critique_responses:
             return CritiqueResult(
-                start_idx=start_idx, end_idx=end_idx, start_quote="", end_quote=""
+                start_idx=start_idx,
+                end_idx=end_idx,
+                start_quote="",
+                end_quote="",
+                vendor_cost_microcents=cost,
             )
         index = min(len(self.critique_calls) - 1, len(self.critique_responses) - 1)
-        return self.critique_responses[index]
+        return dataclasses.replace(self.critique_responses[index], vendor_cost_microcents=cost)
 
 
 # --- Guard-chain fixtures (KAN-95) ------------------------------------------------------

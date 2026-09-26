@@ -14,6 +14,7 @@ never part of `RawCandidate`, so nothing downstream can persist or act on it (AC
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from dataclasses import dataclass
 from typing import Protocol
@@ -43,6 +44,7 @@ class RawCandidate:
 @dataclass(frozen=True)
 class SegmentationResult:
     candidates: list[RawCandidate]
+    vendor_cost_microcents: int = 0
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class CritiqueResult:
     end_idx: int
     start_quote: str
     end_quote: str
+    vendor_cost_microcents: int = 0
 
 
 class Segmentation(Protocol):
@@ -91,7 +94,12 @@ class MalformedSegmentationResponse(Exception):
     handler's per-chunk re-ask (`jobs/handlers.py::_segment_analysis`) classifies by
     exception identity, not by reused stdlib exception types anything could raise.
     Distinct from a transport/HTTP-status error (a non-2xx response, a connection
-    error), which still propagates unclassified and fails the whole Job attempt."""
+    error), which still propagates unclassified and fails the whole Job attempt.
+
+    KAN-123: a malformed 200 was still billed -- `vendor_cost_microcents` carries what
+    the call cost when the body was readable enough to say."""
+
+    vendor_cost_microcents: int = 0
 
 
 def reasoning_tokens_for(
@@ -259,6 +267,16 @@ def _extract_content(body: dict) -> str:
         raise MalformedSegmentationResponse(f"no usable choice in response: {error}") from error
 
 
+def _cost_microcents(body: object) -> int:
+    """OpenRouter reports `usage.cost` in credits (1 credit = $1) on every response;
+    $1 = 1,000,000 microcents. Absent or non-numeric reads as 0."""
+    usage = body.get("usage") if isinstance(body, dict) else None
+    cost = usage.get("cost") if isinstance(usage, dict) else None
+    if isinstance(cost, int | float) and not isinstance(cost, bool) and cost > 0:
+        return round(cost * 1_000_000)
+    return 0
+
+
 @dataclass(frozen=True)
 class OpenRouterSegmentation:
     """The one real adapter (D7): OpenRouter is the only integration point, so unlike
@@ -300,14 +318,19 @@ class OpenRouterSegmentation:
             schema=json.dumps(SCHEMA, ensure_ascii=False, indent=1),
             transcript=_render_lines(lines),
         )
-        content = self._call(
+        content, cost = self._call(
             prompt,
             reasoning_tokens=self.generator_reasoning_tokens,
             max_tokens=self.generator_max_tokens,
         )
-        return _parse_segmentation_content(
-            content, title_max_len=self.title_max_len, reason_max_len=self.reason_max_len
-        )
+        try:
+            result = _parse_segmentation_content(
+                content, title_max_len=self.title_max_len, reason_max_len=self.reason_max_len
+            )
+        except MalformedSegmentationResponse as error:
+            error.vendor_cost_microcents = cost
+            raise
+        return dataclasses.replace(result, vendor_cost_microcents=cost)
 
     def critique(
         self, *, lines: list[TranscriptLine], start_idx: int, end_idx: int, language: str
@@ -318,12 +341,20 @@ class OpenRouterSegmentation:
             end_idx=end_idx,
             transcript=_render_lines(lines),
         )
-        content = self._call(
+        content, cost = self._call(
             prompt, reasoning_tokens=self.critic_reasoning_tokens, max_tokens=self.critic_max_tokens
         )
-        return _parse_critique_content(content, fallback_start=start_idx, fallback_end=end_idx)
+        try:
+            result = _parse_critique_content(
+                content, fallback_start=start_idx, fallback_end=end_idx
+            )
+        except MalformedSegmentationResponse as error:
+            error.vendor_cost_microcents = cost
+            raise
+        return dataclasses.replace(result, vendor_cost_microcents=cost)
 
-    def _call(self, prompt: str, *, reasoning_tokens: int, max_tokens: int) -> str:
+    def _call(self, prompt: str, *, reasoning_tokens: int, max_tokens: int) -> tuple[str, int]:
+        """(content, vendor_cost_microcents)."""
         if not self.api_key:
             raise RuntimeError(f"{self.api_key_env} is not set")
         response = self.client.post(
@@ -351,4 +382,9 @@ class OpenRouterSegmentation:
             body = response.json()
         except json.JSONDecodeError as error:
             raise MalformedSegmentationResponse(f"response body was not JSON: {error}") from error
-        return _extract_content(body)
+        cost = _cost_microcents(body)
+        try:
+            return _extract_content(body), cost
+        except MalformedSegmentationResponse as error:
+            error.vendor_cost_microcents = cost
+            raise
