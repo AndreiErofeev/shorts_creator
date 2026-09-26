@@ -50,10 +50,11 @@ with `VIDREZO_DATABASE_URL` taken from Secrets Manager; takes effect on the next
 
 ## Media bucket lifecycle
 
-A hard kill (SIGKILL, OOM, spot reclaim) mid multipart upload leaves the upload open and its parts
-billed forever; in-process failures already self-abort (KAN-119). The backstop is
-`infra/s3/media-bucket-lifecycle.json` (abort incomplete multipart uploads after 7 days), covering
-both the worker `upload_fileobj` path and browser-direct presigned multipart. Apply once per bucket:
+A multipart upload nobody completes (worker hard-killed, browser tab abandoned) stays open with its
+parts billed forever; in-process failures already self-abort (s3transfer; `_create_upload`). The
+backstop is `infra/s3/media-bucket-lifecycle.json` (KAN-119): abort incomplete multipart uploads
+after 7 days, covering the worker `upload_fileobj` path and browser-direct presigned multipart. So a
+browser upload idle for more than 7 days can no longer be resumed. Apply once per bucket:
 
 ```sh
 aws s3api put-bucket-lifecycle-configuration --bucket "$VIDREZO_MEDIA_BUCKET" \
