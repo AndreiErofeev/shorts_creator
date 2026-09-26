@@ -1,14 +1,17 @@
 """KAN-99: the admin Jobs panel -- per-attempt cost, cost per source hour, retry, and the
-idempotent whole-Analysis refund. The admin is whoever's address is in the allowlist file
-(interim, KAN-122); tests point VIDREZO_ADMINS_PATH at a tmp file (conftest)."""
+idempotent whole-Analysis refund. The admin is an account flagged `is_admin`, set only by the
+ops CLI (KAN-122)."""
 
+import re
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import UUID
 
 import psycopg
 import pytest
 
 from tests.fakes import _fixture_raw_candidate
+from vidrezo import ops
 from vidrezo.api import store as api_store
 from vidrezo.ports.segmentation import SegmentationResult
 
@@ -20,10 +23,10 @@ CREATOR = "creator@example.com"
 
 
 @pytest.fixture
-def admin(admins_file, make_account, sign_in_token, second_client):
-    """`second_client` signed in as an allowlisted admin; returns the admin's account id."""
-    admins_file.write_text(f'emails = ["{ADMIN.upper()}"]\n', encoding="utf-8")
+def admin(pool, make_account, sign_in_token, second_client):
+    """`second_client` signed in as an admin granted by the ops CLI; returns its account id."""
     account_id = make_account(ADMIN)
+    assert ops.run(pool, ["grant-admin", ADMIN.upper()]) == 0
     token = sign_in_token(ADMIN)
     assert second_client.post("/auth/session", json={"token": token}).status_code == 200
     return account_id
@@ -120,21 +123,19 @@ class TestNoCreatorReachesAnAdminContract:
         assert getattr(client, method)(path).status_code == 401
 
     @pytest.mark.parametrize(("method", "path"), ADMIN_CONTRACTS)
-    def test_a_signed_in_creator_is_403(self, client, sign_in_as, admins_file, method, path):
-        admins_file.write_text(f'emails = ["{ADMIN}"]\n', encoding="utf-8")
+    def test_a_signed_in_creator_is_403(self, client, sign_in_as, admin, method, path):
         sign_in_as(CREATOR)
 
         assert getattr(client, method)(path).status_code == 403
 
-    @pytest.mark.parametrize("contents", [None, "", "emails = []\n", "not toml ["])
-    def test_a_missing_empty_or_broken_allowlist_admits_nobody(
-        self, second_client, admins_file, make_account, sign_in_token, contents
-    ):
+    def test_a_fresh_account_is_not_an_admin(self, second_client, make_account, sign_in_token):
         make_account(ADMIN)
-        token = sign_in_token(ADMIN)
-        second_client.post("/auth/session", json={"token": token})
-        if contents is not None:
-            admins_file.write_text(contents, encoding="utf-8")
+        second_client.post("/auth/session", json={"token": sign_in_token(ADMIN)})
+
+        assert second_client.get("/admin/jobs").status_code == 403
+
+    def test_revoking_takes_effect_on_the_next_request(self, pool, second_client, admin):
+        assert ops.run(pool, ["revoke-admin", ADMIN]) == 0
 
         assert second_client.get("/admin/jobs").status_code == 403
 
@@ -144,12 +145,33 @@ class TestNoCreatorReachesAnAdminContract:
         assert ADMIN not in body.lower()
         assert "allowlist" not in body
 
-    def test_allowlist_entries_match_despite_surrounding_whitespace_and_case(
-        self, second_client, admins_file, make_account, sign_in_token
-    ):
-        admins_file.write_text('emails = ["  Boss@Example.com\t "]\n', encoding="utf-8")
-        make_account(ADMIN)
-        second_client.post("/auth/session", json={"token": sign_in_token(ADMIN)})
+
+class TestAdminIdentity:
+    """KAN-122: admin is account state, written only by `python -m vidrezo.ops`."""
+
+    def test_no_code_but_the_ops_cli_writes_the_admin_flag(self):
+        src = Path(ops.__file__).resolve().parent
+        write = re.compile(r"(SET|INSERT INTO account)[^\"']*is_admin", re.IGNORECASE)
+        writers = {
+            path.relative_to(src).as_posix()
+            for path in src.rglob("*.py")
+            if write.search(path.read_text(encoding="utf-8"))
+        }
+        importers_of_ops = {
+            path.relative_to(src).as_posix()
+            for path in src.rglob("*.py")
+            if re.search(r"^\s*(from vidrezo import ops|from vidrezo\.ops |import vidrezo\.ops)",
+                         path.read_text(encoding="utf-8"), re.MULTILINE)
+        }
+
+        assert writers == {"ops.py"}
+        assert importers_of_ops == set()
+
+    def test_granting_an_unknown_address_fails_and_grants_nothing(self, pool, clean_database):
+        assert ops.run(pool, ["grant-admin", "nobody@example.com"]) != 0
+
+    def test_granting_twice_is_harmless(self, pool, second_client, admin):
+        assert ops.run(pool, ["grant-admin", ADMIN]) == 0
 
         assert second_client.get("/admin/jobs").status_code == 200
 

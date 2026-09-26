@@ -1,3 +1,0 @@
-# Copy to admins.local.toml (git-ignored) or point VIDREZO_ADMINS_PATH at your copy.
-# Addresses listed here are admins once signed in by magic link. Missing/empty = no admins.
-emails = ["admin@example.com"]
