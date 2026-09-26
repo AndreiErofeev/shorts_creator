@@ -15,6 +15,7 @@ Vocabulary is `CONTEXT.md`; the build spec is `docs/design/spec-mvp.md`.
 | `src/vidrezo/workers` | thin entrypoints that build real adapters and hand them to `jobs` |
 | `web` | Next.js; reads `/config` and renders from it |
 | `migrations` | numbered `.sql`, applied in order |
+| `infra` | AWS config applied by hand until the infrastructure slice (KAN-97) |
 
 Six of the eight ports exist so far — `Mailer`, `JobQueue`, `Clock`, `BlobStore`, `Media`,
 `SourceFetch`. The rest arrive with the slice that first needs them.
@@ -46,6 +47,22 @@ VIDREZO_DATABASE_URL=... uv run python -m vidrezo.ops grant-admin you@example.co
 
 Deployed: run the same command from an operator shell (or a one-off task on the worker image)
 with `VIDREZO_DATABASE_URL` taken from Secrets Manager; takes effect on the next request.
+
+## Media bucket lifecycle
+
+A multipart upload nobody completes (worker hard-killed, browser tab abandoned) stays open with its
+parts billed forever; in-process failures already self-abort (s3transfer; `_create_upload`). The
+backstop is `infra/s3/media-bucket-lifecycle.json` (KAN-119): abort incomplete multipart uploads
+after 7 days, covering the worker `upload_fileobj` path and browser-direct presigned multipart. So a
+browser upload idle for more than 7 days can no longer be resumed. Apply once per bucket:
+
+```sh
+aws s3api put-bucket-lifecycle-configuration --bucket "$VIDREZO_MEDIA_BUCKET" \
+  --lifecycle-configuration file://infra/s3/media-bucket-lifecycle.json
+```
+
+The call replaces the bucket's whole lifecycle config: add further rules (e.g. the retention
+backstop, spec F25) to this file, never as a separate call.
 
 ## Tests
 
