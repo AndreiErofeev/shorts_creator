@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import psycopg
-
 from vidrezo.api import store
 from vidrezo.domain.invite_link import identity_key_for
 
@@ -24,44 +22,40 @@ def _pending_count(pool, identity_key: str) -> int:
 
 
 class _RivalBeforeSecondStatement:
-    """Wraps the claimer's connection: before its second `execute`, runs `rival` to
-    completion. Only a multi-statement claim has a gap for the rival to land in."""
+    """Runs `rival` to completion just before the claimer's second statement."""
 
     def __init__(self, conn, rival):
         self._conn = conn
         self._rival = rival
-        self._executes = 0
+        self.executes = 0
 
     def execute(self, *args, **kwargs):
-        self._executes += 1
-        if self._executes == 2:
+        self.executes += 1
+        if self.executes == 2:
             self._rival()
         return self._conn.execute(*args, **kwargs)
+
+    def cursor(self, *args, **kwargs):
+        raise AssertionError("claim moved to cursors; this wrapper can no longer see it")
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
 
 
 class TestClaimPendingRedemptionsIsAtomicWithoutThreads:
-    """KAN-118: thread-free counterpart to
-    test_invite_link.py::test_two_concurrent_completions_never_double_grant. Nested open
-    transactions force the READ COMMITTED gap deterministically, as
-    test_credit_ledger.py::test_the_trigger_alone_does_not_stop_a_true_concurrent_race
-    does for the ledger. Holding one claim open while a second blocks on lock_timeout
-    is not enough: a SELECT-then-mark-by-id claim blocks on the mark just the same."""
+    """Thread-free twin of test_two_concurrent_completions_never_double_grant. A
+    lock_timeout shape (one claim held open, a second blocks) can't catch
+    SELECT-then-mark: both versions block on the row lock."""
 
     def test_a_rival_committing_mid_claim_cannot_make_the_same_redemption_claimable_twice(
         self, client, make_account, create_invite_link, clean_database, clock
     ):
-        """A SELECT-then-mark claim reads the row unclaimed, the rival claims and commits
-        it, then the mark still returns it: both callers grant. The atomic UPDATE has no
-        such gap, so exactly one caller ever gets the row."""
         identity_key = _pending_redemption(client, make_account, create_invite_link)
         rival_claims: list = []
 
         def rival():
             with clean_database.connection() as conn:
-                conn.execute("SET lock_timeout = '200ms'")
+                conn.execute("SET lock_timeout = '200ms'")  # fail, not hang, if ever blocked
                 rival_claims.append(
                     store.claim_pending_redemptions(
                         conn, identity_key=identity_key, now=clock.now()
@@ -69,19 +63,13 @@ class TestClaimPendingRedemptionsIsAtomicWithoutThreads:
                 )
 
         with clean_database.connection() as conn:
-
-            def rival_or_defer():
-                try:
-                    rival()
-                except psycopg.errors.LockNotAvailable:
-                    pass  # claimer already holds the row; the rival retries after it commits
-
-            claimer = _RivalBeforeSecondStatement(conn, rival_or_defer)
+            claimer = _RivalBeforeSecondStatement(conn, rival)
             claimed = store.claim_pending_redemptions(
                 claimer, identity_key=identity_key, now=clock.now()
             )
         if not rival_claims:
             rival()
 
-        assert len(claimed) + sum(len(c) for c in rival_claims) == 1
+        assert len(claimed) + len(rival_claims[0]) == 1
         assert _pending_count(clean_database, identity_key) == 0
+        assert claimer.executes == 1  # tripwire: any second statement is a read-then-mark gap
