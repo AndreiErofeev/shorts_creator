@@ -1,6 +1,6 @@
 """KAN-115: `psycopg_pool` does not reset connection-level state (e.g. `autocommit`)
 between checkouts on its own -- a caller that leaves a connection in `autocommit=True`
-hands that state to whoever checks it out next. Under `autocommit=True`,
+hands that state to the next caller that checks it out. Under `autocommit=True`,
 `pg_advisory_xact_lock` acquires and releases on its own statement, protecting nothing
 that follows it: the exact silent defeat `insert_credit_entry` guards against
 (`UnsafeConnectionForLedgerWrite`, `api/store.py`).
@@ -110,11 +110,11 @@ class TestRealPoolsRouteThroughBuildPool:
     def test_the_api_pool_is_built_through_build_pool(self, monkeypatch) -> None:
         monkeypatch.setenv("VIDREZO_DATABASE_URL", "postgresql://irrelevant/db")
         monkeypatch.setenv(
-            "VIDREZO_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/123456789012/q"
+            "VIDREZO_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/000000000000/q"
         )
         monkeypatch.setenv(
             "VIDREZO_DEAD_LETTER_QUEUE_URL",
-            "https://sqs.us-east-1.amazonaws.com/123456789012/dlq",
+            "https://sqs.us-east-1.amazonaws.com/000000000000/dlq",
         )
         monkeypatch.setenv("VIDREZO_MEDIA_BUCKET", "test-bucket")
         monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")

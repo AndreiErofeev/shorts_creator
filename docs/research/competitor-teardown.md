@@ -1,6 +1,6 @@
 # Competitor Teardown: AI Reels/Shorts Maker Market
 
-Research date: 2026-09-12. All facts below were pulled via live web search/fetch on this date unless otherwise noted; Claude's own model knowledge (cutoff Jan 2026) was **not** used for any factual claim. Every line has a source URL. Anything that could not be verified from a source is explicitly flagged as **UNVERIFIED**.
+Research date: 2026-09-12. All facts below were pulled via live web search/fetch on this date unless otherwise noted; no factual claim rests on unsourced memory. Every line has a source URL. Anything that could not be verified from a source is explicitly flagged as **UNVERIFIED**.
 
 Note on method: for the 4 named products I fetched official pages directly where the site allowed it (mnogo-reels.ru, reelsmakerai.com, invideo.io homepage/pricing worked; canva.com's feature page returned HTTP 403 to the fetcher, so Canva facts below are sourced from third-party pricing/review aggregators and Canva's own press/investor-facing statements found via search, not the blocked page itself). For adjacent players, given the volume (17 products + market data), pricing was cross-checked against 2+ independent secondary sources per product rather than fetched from every vendor's own pricing page; where only one source existed or sources disagreed, this is noted.
 

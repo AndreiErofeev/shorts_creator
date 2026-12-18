@@ -1,4 +1,7 @@
 import os
+import shutil
+import subprocess
+import tempfile
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -6,7 +9,6 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from psycopg_pool import ConnectionPool
-from testcontainers.community.postgres import PostgresContainer
 
 from tests.fakes import (
     FakeBlobStore,
@@ -28,14 +30,59 @@ from vidrezo.ports import Ports
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
 
+def _local_postgres(data_dir: str):
+    """A throwaway cluster from PostgreSQL binaries on PATH (`initdb`, `pg_ctl`),
+    listening only on a Unix socket in `data_dir`. None if the binaries are missing."""
+    initdb, pg_ctl = shutil.which("initdb"), shutil.which("pg_ctl")
+    if not (initdb and pg_ctl):
+        return None
+    pgdata = os.path.join(data_dir, "data")
+    subprocess.run(
+        [initdb, "-D", pgdata, "-U", "postgres", "--auth=trust", "--encoding=UTF8"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [pg_ctl, "-D", pgdata, "-w", "-l", os.path.join(data_dir, "log"), "-o",
+         f"-k {data_dir} -c listen_addresses=''", "start"],
+        check=True,
+        capture_output=True,
+    )
+    stop = [pg_ctl, "-D", pgdata, "-w", "-m", "fast", "stop"]
+    return f"postgresql://postgres@/postgres?host={data_dir}", stop
+
+
 @pytest.fixture(scope="session")
 def database_url() -> str:
+    """`VIDREZO_TEST_DATABASE_URL` if set; otherwise a throwaway PostgreSQL 16 in a temp
+    directory, deleted at the end: no Docker, no network. Embedded via the `pgserver`
+    wheel where it exists, else built from `initdb`/`pg_ctl` on PATH."""
     url = os.environ.get("VIDREZO_TEST_DATABASE_URL")
     if url:
         yield url
         return
-    with PostgresContainer("postgres:16-alpine") as pg:
-        yield pg.get_connection_url(driver=None)
+    with tempfile.TemporaryDirectory(prefix="vidrezo-test-pg-") as data_dir:
+        try:
+            import pgserver
+        except ImportError:
+            local = _local_postgres(data_dir)
+            if local is None:
+                pytest.exit(
+                    "No test database: set VIDREZO_TEST_DATABASE_URL, use Python 3.11/3.12 "
+                    "(embedded pgserver), or put PostgreSQL 16 binaries on PATH.",
+                    returncode=4,
+                )
+            url, stop = local
+            try:
+                yield url
+            finally:
+                subprocess.run(stop, check=False, capture_output=True)
+            return
+        server = pgserver.get_server(data_dir, cleanup_mode="stop")
+        try:
+            yield server.get_uri()
+        finally:
+            server.cleanup()
 
 
 @pytest.fixture(scope="session")

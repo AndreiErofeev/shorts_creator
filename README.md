@@ -1,7 +1,8 @@
 # Vidrezo
 
 Turns one long video into many short vertical clips the owner downloads and publishes themselves.
-Vocabulary is `CONTEXT.md`; the build spec is `docs/design/spec-mvp.md`.
+Vocabulary is `CONTEXT.md`; the build spec is `docs/design/spec-mvp.md`. `KAN-n` in docs and
+comments are keys in the author's own issue tracker.
 
 ## Layout
 
@@ -17,8 +18,8 @@ Vocabulary is `CONTEXT.md`; the build spec is `docs/design/spec-mvp.md`.
 | `migrations` | numbered `.sql`, applied in order |
 | `infra` | AWS config applied by hand until the infrastructure slice (KAN-97) |
 
-Six of the eight ports exist so far — `Mailer`, `JobQueue`, `Clock`, `BlobStore`, `Media`,
-`SourceFetch`. The rest arrive with the slice that first needs them.
+All eight ports exist — `Mailer`, `JobQueue`, `Clock`, `BlobStore`, `Media`, `SourceFetch`,
+`Transcription`, `Segmentation`.
 
 ## Configuration
 
@@ -30,7 +31,7 @@ file to override without a deploy.
 ## Setup
 
 ```sh
-uv sync                 # Python, needs 3.11+
+uv sync                 # Python 3.11 (.python-version); 3.12 also works
 cd web && npm install   # frontend
 ```
 
@@ -67,22 +68,33 @@ backstop, spec F25) to this file, never as a separate call.
 ## Tests
 
 ```sh
-uv run pytest           # needs a running Docker daemon
+uv run pytest
 uv run ruff check .
 ```
 
 Every behaviour test drives the FastAPI app and calls `JobRunner.drain()` in process: real engine,
-real ledger, real state machines, ports faked. There is no per-module suite. Postgres comes from
-testcontainers; set `VIDREZO_TEST_DATABASE_URL` to use your own instead.
+real ledger, real state machines, ports faked. There is no per-module suite. The suite needs no
+Docker, network, GPU or cloud account: Postgres 16 is an embedded server from the `pgserver` dev
+dependency, started in a temp directory per run. `pgserver` has wheels for CPython 3.11/3.12 on
+x86_64 and macOS arm64 only; elsewhere the suite builds the temp server from `initdb`/`pg_ctl` on
+the path, and stops with a message if neither exists. Set `VIDREZO_TEST_DATABASE_URL` to use your
+own instead. The one test that runs real `ffmpeg` skips itself when `ffmpeg` is not on the path. The
+engine fixtures in `tests/fixtures/engine` are synthetic: `generate.py` there builds them from a
+fixed seed (random pseudo-words with ASR-shaped timing).
 
 ## Running it locally
 
-```sh
-docker run -d --rm --name vidrezo-db -e POSTGRES_PASSWORD=vidrezo -e POSTGRES_USER=vidrezo \
-  -e POSTGRES_DB=vidrezo -p 5433:5432 postgres:16-alpine
-docker exec -i vidrezo-db psql -U vidrezo -d vidrezo < migrations/0001_initial.sql
+The offline development loop is `uv run pytest` (above): every behaviour runs there with the
+ports faked. Running the full stack by hand needs real AWS (SQS, S3), SMTP and vendor API keys;
+there is no offline run mode yet (KAN-113).
 
-export VIDREZO_DATABASE_URL=postgresql://vidrezo:vidrezo@localhost:5433/vidrezo
+Any Postgres 16 works: Homebrew `postgresql@16`, a distro package or a container. Apply every
+migration, in order:
+
+```sh
+export VIDREZO_DATABASE_URL=postgresql://vidrezo:vidrezo@localhost:5432/vidrezo
+for f in migrations/*.sql; do psql "$VIDREZO_DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"; done
+
 export VIDREZO_QUEUE_URL=... VIDREZO_DEAD_LETTER_QUEUE_URL=...   # real SQS
 uv run uvicorn vidrezo.api.main:app --port 8000
 cd web && npm run dev   # proxies /api/* to the API, so the session cookie is first-party
@@ -113,3 +125,7 @@ Analysis's Charge is refunded exactly once (KAN-96). The same worker runs Segmen
 task-type isolation is a deploy-time split, not a code split. Nothing deploys until the
 infrastructure slice, so the SQS adapter and the real yt-dlp call path are unexercised outside
 a real AWS account.
+
+## Licence
+
+MIT, see `LICENSE`.

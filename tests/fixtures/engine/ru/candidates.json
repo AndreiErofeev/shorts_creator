@@ -1,0 +1,62 @@
+{
+ "window": [
+  30,
+  180
+ ],
+ "candidates": [
+  {
+   "start_idx": 1,
+   "end_idx": 4,
+   "title": "ru candidate 1",
+   "start_quote": "нэдещищукяг сутэ чямяжяфяся вобумэв рошухэге",
+   "end_quote": "эцету уротыто ф утяцуше цюзад ви",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 95
+  },
+  {
+   "start_idx": 59,
+   "end_idx": 68,
+   "title": "ru candidate 2",
+   "start_quote": "омэц эв сосяф яцювэщи ешуцям элажя",
+   "end_quote": "охюл сицятэланац зукюфес ыжюды",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 70
+  },
+  {
+   "start_idx": 99,
+   "end_idx": 104,
+   "title": "ru candidate 3",
+   "start_quote": "щечывэц укылудюфя. гя тожэлю ычющухю ецюжоло о",
+   "end_quote": "чащярыкюц зи чопи. Ючюгощ лысучюм ныпюдудашыт",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 65
+  },
+  {
+   "start_idx": 126,
+   "end_idx": 129,
+   "title": "ru candidate 4",
+   "start_quote": "ютал. Цуп шэто ипищ эфисю хувебо",
+   "end_quote": "бысэ ыпычуш, яван офал,",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 80
+  },
+  {
+   "start_idx": 226,
+   "end_idx": 233,
+   "title": "ru candidate 5",
+   "start_quote": "шел, юх, езюфу, о омашыщуцолэ вялитоцичя щы",
+   "end_quote": "шишябуч чизувя ягыгажи фядул убысуг",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 75
+  },
+  {
+   "start_idx": 254,
+   "end_idx": 269,
+   "title": "ru candidate 6",
+   "start_quote": "Ябыщэфущу оз фювибыбе упебэкю зотабищал лышилорухят яп",
+   "end_quote": "упебэкю зотабищал лышилорухят яп",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 85
+  }
+ ]
+}

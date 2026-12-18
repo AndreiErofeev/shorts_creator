@@ -10,7 +10,7 @@ Research date **2026-09-13**. Extends `asr-llm-options.md` (KAN-8); supersedes i
 
 ## 1. Method
 
-Windows: rubric protocol (`docs/eval/rubric.md`) — 3 random 60 s windows per language, seed 38, ≥120 s apart, first/last 90 s excluded. RU = `ru-afd` (`<video-id>`) @ 210/780/960 s; EN = `en-iphone` (`<video-id>`) @ 120/420/660 s. Audio reused from the KAN-13 prototype cache (16 kHz mono → 64 kbps mp3). All 21 OpenRouter transcription models screened; the 9 that return word timestamps ran all 6 windows with `language` pinned.
+Windows: rubric protocol (`docs/eval/rubric.md`) — 3 random 60 s windows per language, seed 38, ≥120 s apart, first/last 90 s excluded. RU = `ru-news` @ 210/780/960 s; EN = `en-review` @ 120/420/660 s. Audio: 16 kHz mono → 64 kbps mp3. All 21 OpenRouter transcription models screened; the 9 that return word timestamps ran all 6 windows with `language` pinned.
 
 **WER caveat — read before using these numbers.** The rubric assumes a human judge; no human-verified reference transcript exists, and I cannot listen to audio. So the reference is a **family-weighted ROVER consensus** across the 9 systems (Whisper's 3 variants and Qwen's 2 each share one vote, so correlated families cannot dominate). This measures **disagreement with the majority, not truth**: where every system makes the same error it scores as correct, so these values are a **lower bound on true WER** and are reliable for *ranking* systems, not for asserting the rubric's ≤15 % RU / ≤10 % EN gate has been cleared. The founder's ear-check on these same 6 windows still has to happen before the gate is claimed to pass.
 
@@ -74,7 +74,7 @@ Only the direct route can satisfy requirement 2. **"Non-training config" is the 
 | OpenAI `whisper-1` | 0.360 | yes | no | 25 MB → chunk | No API training by default since 2023-03-01; ZDR for approved accounts | deprecating **2027-02-26** |
 | AssemblyAI Universal-2 / 3.5 Pro | 0.15 / 0.21 (+0.02 diarization) | yes | +$0.02/hr | 5 GB / 10 hr (native) | Opt-out request only, **forward-looking, not retroactive; free-tier accounts cannot opt out at all** | weakest data posture of the set |
 | ElevenLabs Scribe v2 | 0.22 | yes | yes | — | not verified this pass | unmeasured here |
-| AWS Transcribe (batch) | 0.360 | yes | free | S3-native, in-VPC | AWS DPA; no training on customer content | 13× DeepInfra for no quality evidence; **unmeasured — the `claude-code` IAM user has no `transcribe:*` or `s3:*` permissions** |
+| AWS Transcribe (batch) | 0.360 | yes | free | S3-native, in-VPC | AWS DPA; no training on customer content | 13× DeepInfra for no quality evidence; **unmeasured — the dev IAM user has no `transcribe:*` or `s3:*` permissions** |
 | Yandex SpeechKit | — | yes, but **1–2 s error** (vendor-stated) | ≤2 speakers, mono only | — | — | timestamp error alone disqualifies it for clip boundaries (KAN-8) |
 | **GigaAM v3** (Sber, MIT, self-host) | ~0 + CPU | yes — added April 2026 | none | self-hosted | full data control | RU-focused; no diarization; owns the inference stack. **But at RTF 0.047 on CPU it is ~2.8 min per source hour — inside ADR-0002's 5.9 min/source-hour bar, so it does not need a GPU tier.** Genuinely revisitable at volume; not an MVP default. |
 
@@ -110,13 +110,13 @@ This **lowers** ADR-0002's assumed ASR line ($0.15 AssemblyAI – $0.31 Deepgram
 
 ## Appendix — reproducing the measurements
 
-Raw transcripts were not committed (session scratchpad only, now gone). Everything needed to regenerate them is here: the window selection rule, the request shape below, and the scoring method. One re-run costs ~$0.13 and takes about two minutes.
+Raw transcripts were not committed. Everything needed to regenerate them is here: the window selection rule, the request shape below, and the scoring method. One re-run costs ~$0.13 and takes about two minutes.
 
 ```python
 # 60 s windows: seed 38, ≥120 s apart, first/last 90 s excluded
 # ffmpeg -ss <off> -t 60 -i audio.wav -ac 1 -ar 16000 -b:a 64k win/<lang>-<off>.mp3
 import base64, json, os, urllib.request
-KEY = open(os.path.expanduser('~/shorts-eval/.OPENROUTER_API_KEY')).read().strip()
+KEY = os.environ['OPENROUTER_API_KEY']
 body = {'model': 'openai/whisper-large-v3',
         'input_audio': {'data': base64.b64encode(open(p,'rb').read()).decode(), 'format': 'mp3'},
         'response_format': 'verbose_json', 'language': 'ru',

@@ -1,8 +1,8 @@
 # Scene-snap CPU cost (KAN-95/D7)
 
 Real `FfmpegMedia.scene_cuts` (PySceneDetect 0.7.1 `AdaptiveDetector`, defaults) run
-against the 6 real RU clips in `prototypes/engine-candidates/out/<video-id>/deepseek-v4-flash/`
-(local files, not URLs — signed-URL fetch is unverified by the suite like the rest of
+against 6 short RU test clips from the KAN-13 prototype run
+(local files outside the repo, not URLs — signed-URL fetch is unverified by the suite like the rest of
 `FfmpegMedia`). Each clip's own start (0s) and end (its duration) stood in for two
 surviving Candidate boundaries; window = `[b-2, b+2]`, clamped at 0, matching the guard
 chain exactly. `time.process_time()` wrapped each window's `seek()` + `detect_scenes()`

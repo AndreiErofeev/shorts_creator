@@ -38,7 +38,7 @@ title = "Redeem your invite"
 email_label = "Email address"
 email_placeholder = "you@example.com"
 submit = "Redeem invite"
-unusable = "This invite link is no longer available. Ask whoever sent it for a new one."
+unusable = "This invite link is no longer available. Ask the person who sent it for a new one."
 success = "You are signed in."
 # Repair cycle 3, Item 2: the 202 "check_email" response (KAN-90 repair cycle 2, Item
 # 4 — a known email is not signed in immediately) has no string behind it yet.
@@ -525,7 +525,7 @@ active_model = "deepseek/deepseek-v4-flash"
 # ADR 0003: off by default; when on it may only extend a Candidate's boundaries.
 critic_enabled = false
 # Coupled to ports/segmentation.py's PROMPT/CRITIC_PROMPT constants -- bump both together.
-prompt_version = "v2"
+prompt_version = "v3"
 api_key_env = "VIDREZO_OPENROUTER_API_KEY"
 base_url = "https://openrouter.ai"
 request_timeout_seconds = 600
@@ -569,7 +569,7 @@ pause_snap_pad_seconds = 0.15
 # never a full-source scan (ADR 0003: ~13 CPU-s/Analysis, not ~10 CPU-s/source minute).
 scene_snap_window_seconds = 2.0
 # AdaptiveDetector's own constructor default (scenedetect 0.7.1) -- exposed here so it
-# can be retuned without a redeploy, per CLAUDE.md.
+# can be retuned without a redeploy, per README (Configuration).
 scene_snap_adaptive_threshold = 3.0
 # review r2 nit (repair 1): AdaptiveDetector's own `min_scene_len` constructor default
 # (scenedetect 0.7.1, frames not seconds -- ~0.5s at common framerates) -- was

@@ -3,6 +3,7 @@ name = "vidrezo"
 version = "0.1.0"
 description = "Turns one long video into many short vertical clips."
 requires-python = ">=3.11"
+license = { text = "MIT" }
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
@@ -19,10 +20,16 @@ dependencies = [
     "opencv-python-headless>=4.10",
 ]
 
+[project.urls]
+Repository = "https://github.com/AndreiErofeev/shorts_creator"
+
 [dependency-groups]
 dev = [
     "pytest>=8.3",
-    "testcontainers[postgres]>=4.8",
+    # Embedded PostgreSQL 16 for the test suite: no Docker needed. Wheels exist only for
+    # CPython 3.11/3.12 on x86_64 and macOS arm64; elsewhere tests/conftest.py falls back
+    # to PostgreSQL binaries on PATH, or to VIDREZO_TEST_DATABASE_URL.
+    "pgserver>=0.1.4; python_version < '3.13' and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
     "ruff>=0.7",
 ]
 

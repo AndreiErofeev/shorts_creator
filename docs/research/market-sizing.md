@@ -1,6 +1,6 @@
 # Market Sizing: RU & EN Long-Form Video Repurposing SaaS (KAN-10)
 
-Research date: 2026-09-12. All facts below were pulled via live web search/fetch on this date; Claude's own model knowledge (cutoff Jan 2026) was **not** used for any factual claim. Every figure has a source URL. Every assumption used to bridge a data gap is called out explicitly, in-line and in the assumptions table, and every soft/derived/unverifiable number is flagged.
+Research date: 2026-09-12. All facts below were pulled via live web search/fetch on this date; no factual claim rests on unsourced memory. Every figure has a source URL. Every assumption used to bridge a data gap is called out explicitly, in-line and in the assumptions table, and every soft/derived/unverifiable number is flagged.
 
 **Reuse note:** Competitor pricing, claimed user counts, and unit economics are already documented in [`competitor-teardown.md`](./competitor-teardown.md) — this file reuses those figures (OpusClip $29/mo mid-tier and ~10–12M claimed users, Klap ~1.5–2.1M users, Vizard ~10M claimed users, MnogoReels ₽2,900/mo Author tier and no independently-verified user count, Reels-Boss ₽3,490/mo) rather than re-deriving them. Read that file first for competitor-specific detail.
 

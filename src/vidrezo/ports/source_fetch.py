@@ -47,13 +47,13 @@ class SourceFetch(Protocol):
 
 def _client_from_info(info: dict[str, Any]) -> str:
     """The negotiated client, where yt-dlp's model has one at all (repair cycle 1,
-    blocker 3): YouTube's extractor rotates among named clients (`web`, `ios`,
-    `visionos`, ...) to route around its bot wall, and tags the format(s) it actually
+    blocker 3): YouTube's extractor may use one of several named clients (`web`,
+    `ios`, `visionos`, ...), and tags the format(s) it actually
     used with `_YT_DLP_CLIENT_FIELD` — checked on the downloaded format first, then any
     requested format, since a merged video+audio download carries it per sub-format, not
     at the top level. VK/Rutube/Dzen have no equivalent multi-client concept in yt-dlp at
-    all (each is a single-implementation extractor, unlike YouTube's anti-bot-wall
-    rotation) — for those, `extractor_key` (a real, stable, public info-dict field) is
+    all (each is a single-implementation extractor, unlike YouTube's multi-client
+    one) — for those, `extractor_key` (a real, stable, public info-dict field) is
     what "client" means instead, a genuine platform difference, not a shortcut. Only if
     neither is present (the internal field renamed/removed, or extraction genuinely gave
     back nothing usable) does this fall back to the literal string "yt-dlp".

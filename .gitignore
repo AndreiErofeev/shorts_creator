@@ -1,7 +1,3 @@
-# Claude Code
-.claude/settings.*
-.claude/scheduled_tasks.lock
-
 # Byte-compiled / cache
 __pycache__/
 *.py[cod]
@@ -46,3 +42,4 @@ htmlcov/
 
 # Prototypes
 prototypes/
+

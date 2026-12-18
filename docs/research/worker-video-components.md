@@ -88,7 +88,7 @@ On a 2 vCPU container, ~75 CPU-seconds of work is roughly 35–40 seconds of wal
 
 ## Unverified items
 
-The following claims in this document could not be confirmed against a primary source, or rely on extrapolation/derivation rather than a direct measurement, and should be treated as open questions for a human reviewer:
+The following claims in this document could not be confirmed against a primary source, or rely on extrapolation/derivation rather than a direct measurement, and should be treated as open questions:
 
 - **No CPU benchmark exists for `ffmpeg -vf ass=...`/`subtitles=...` burn-in on 1080p** from any primary or benchmark source found; the ~60 CPU-seconds/minute figure in the CPU budget is a derived estimate from general x264 preset knowledge, not a citation.
 - **No per-minute-of-1080p benchmark exists for PySceneDetect** — the official benchmark reports whole-video wall-clock seconds without stating the resolution or duration of the underlying clips, so the ~10 CPU-seconds/minute figure is an estimate based on documented downscaling behavior, not a direct measurement.
