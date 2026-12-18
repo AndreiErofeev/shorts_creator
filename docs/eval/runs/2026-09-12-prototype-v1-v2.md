@@ -1,6 +1,6 @@
 # Run 2026-09-12 — engine prototype (KAN-13), prompt v1 → v2, Sonnet 5 vs DeepSeek V4 Flash
 
-Engine: mlx-whisper large-v3 (local, word timestamps) → LLM via OpenRouter, JSON → verbatim start/end quotes snapped to words (char-level fuzzy match) → ffmpeg cut. Judge: founder, blind, shuffled. Videos: `ru-afd` (24 min), `en-iphone` (17 min). Code: branch `prototype/engine-candidates`, `prototypes/engine-candidates/run.py`.
+Engine: mlx-whisper large-v3 (local, word timestamps) → LLM via OpenRouter, JSON → verbatim start/end quotes snapped to words (char-level fuzzy match) → ffmpeg cut. Judge: founder, blind, shuffled. Videos: `ru-news` (24 min), `en-review` (17 min). Code: branch `prototype/engine-candidates`, `prototypes/engine-candidates/run.py`.
 
 | video | prompt | model | n | A | fails | B | C | D | F | P@5 | ρ | dur | LLM cost | LLM s |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|

@@ -1,4 +1,5 @@
 import os
+import tempfile
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -6,7 +7,6 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from psycopg_pool import ConnectionPool
-from testcontainers.community.postgres import PostgresContainer
 
 from tests.fakes import (
     FakeBlobStore,
@@ -30,12 +30,21 @@ MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
 @pytest.fixture(scope="session")
 def database_url() -> str:
+    """`VIDREZO_TEST_DATABASE_URL` if set; otherwise a throwaway embedded PostgreSQL 16
+    (the `pgserver` wheel ships the binaries): no Docker, no network, a fresh data
+    directory per session, deleted at the end."""
     url = os.environ.get("VIDREZO_TEST_DATABASE_URL")
     if url:
         yield url
         return
-    with PostgresContainer("postgres:16-alpine") as pg:
-        yield pg.get_connection_url(driver=None)
+    import pgserver
+
+    with tempfile.TemporaryDirectory(prefix="vidrezo-test-pg-") as data_dir:
+        server = pgserver.get_server(data_dir, cleanup_mode="stop")
+        try:
+            yield server.get_uri()
+        finally:
+            server.cleanup()
 
 
 @pytest.fixture(scope="session")

@@ -731,7 +731,7 @@ class TestLatestJobOrdering:
     Index Scan on that index, and an Index Scan walks rows in the index's own order (seq DESC
     among ties) *regardless of what the query's ORDER BY clause actually lists*. That means
     even the unfixed `"ORDER BY queued_at DESC"` (no seq) came back correct by accident of
-    the chosen plan, not because the query text pins a tiebreaker — a reviewer confirmed the
+    the chosen plan, not because the query text pins a tiebreaker — a code review confirmed the
     old query returns the wrong (older) row 20/20 trials once the planner is forced off that
     index. `SET LOCAL enable_indexscan/enable_bitmapscan = off` below forces the same
     Seq Scan + explicit Sort a cost-based planner is always free to choose (a bigger table, a

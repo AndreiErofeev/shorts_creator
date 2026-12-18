@@ -1168,7 +1168,7 @@ class TestTierIsDerivedAtReadTimeNotStored:
 
 class TestScoreAndSegmentationTunablesNeverLeakThroughConfig:
     """AC2, the other creator-reachable surface: `/config` is public and served raw
-    (README/CLAUDE.md: every tunable lives in defaults.toml, `[server.*]` never crosses
+    (README: every tunable lives in defaults.toml, `[server.*]` never crosses
     into `/config`). Neither the score nor any of the segmentation knobs that could be
     used to infer it belong there."""
 
@@ -2454,8 +2454,8 @@ class TestSummarizeGuardMovesDomainFunction:
         assert segmentation_engine.summarize_guard_moves([]) == "none/none"
 
 
-class TestNoCandidateBoundaryFallsInsideAWordRealTranscript:
-    """AC1, on real data: the RU fixture's ASR hyphen-splits Russian compound words
+class TestNoCandidateBoundaryFallsInsideAWordFixtureTranscript:
+    """AC1, on the RU fixture: its ASR-shaped tokens hyphen-split compound words
     across separate tokens (31 of 3031 words start with a bare "-"), the exact defect
     the index+quote schema and this AC exist to survive."""
 
@@ -2492,9 +2492,9 @@ class TestNoCandidateBoundaryFallsInsideAWordRealTranscript:
             assert not any(w.start < row.end_seconds < w.end for w in words)
 
 
-class TestDurationClampFitsEveryCandidateInsideTheWindowRealTranscript:
-    """AC2, on real data: window [30, 180] is the RU fixture's own generator-run
-    window; 4 of its 6 real candidates come back under the 30s floor (ADR 0003's own
+class TestDurationClampFitsEveryCandidateInsideTheWindowFixtureTranscript:
+    """AC2, on the RU fixture: window [30, 180] is the RU fixture's own generator-run
+    window; 4 of its 6 candidates come back under the 30s floor (ADR 0003's own
     cited "4 of 6 clips below the duration floor" for DeepSeek-no-critic on RU), so
     every surviving Candidate needs the clamp, and at least one needs the retry (D3)."""
 
@@ -2535,16 +2535,16 @@ class TestDurationClampFitsEveryCandidateInsideTheWindowRealTranscript:
         )
 
 
-class TestOverlapDedupeCollapsesSeamDuplicatesRealTranscript:
+class TestOverlapDedupeCollapsesSeamDuplicatesFixtureTranscript:
     """AC3/D4, the chunked (seam) scenario: a small forced chunk threshold makes the
     RU transcript span >= 2 heavily-overlapping chunks (spec-mvp.md :229 -- overlap is
     what a Candidate longer than the seam needs to be found whole in either chunk it
-    straddles); the fake generator proposes the same two real RU moments from every
+    straddles); the fake generator proposes the same two RU fixture moments from every
     chunk it's asked about, so the same absolute clip is genuinely re-proposed across
     the seam -- exactly what the overlap guard, not a separate seam step, must
     collapse (there is no separate seam-dedupe mechanism, D6/spec-mvp.md :229)."""
 
-    def test_the_same_real_moment_proposed_from_two_chunks_survives_once(
+    def test_the_same_fixture_moment_proposed_from_two_chunks_survives_once(
         self,
         client,
         sign_in_as,
@@ -2560,13 +2560,13 @@ class TestOverlapDedupeCollapsesSeamDuplicatesRealTranscript:
         ru_candidates = load_candidates("ru")
         ports.transcription.words = words
         # FakeSegmentation repeats its last response for every call beyond the list --
-        # every chunk sees, and proposes, the exact same two real quotes.
+        # every chunk sees, and proposes, the exact same two fixture quotes.
         ports.segmentation.responses = [
             SegmentationResult(candidates=[ru_candidates[0], ru_candidates[5]])
         ]
         # threshold ~1400s, overlap 1380s (step 20s): the RU transcript's own ~1412s
         # span then splits into exactly 2 chunks, 20s apart -- well inside either
-        # real candidate's own (guard-clamped, >=30s) duration, so each real moment's
+        # fixture candidate's own (guard-clamped, >=30s) duration, so each moment's
         # two per-chunk copies genuinely overlap in absolute time.
         cap = round(1400 * 8000 / 0.95)
         custom_config = _with_transcription_server(
@@ -2596,7 +2596,7 @@ class TestOverlapDedupeCollapsesSeamDuplicatesRealTranscript:
         assert len(chunks) >= 2  # the transcript really did span >=2 chunks
 
         rows = _candidates(clean_database, analysis_id)
-        assert len(rows) == 2  # one survivor per real, non-overlapping moment
+        assert len(rows) == 2  # one survivor per distinct, non-overlapping moment
         # No two persisted Candidates overlap (AC3), even though every chunk proposed
         # the same two moments.
         for a in rows:
@@ -3084,15 +3084,15 @@ class TestApplyBoundaryNudgeAgainstNotYetFinalizedCandidates:
         assert any(m.get("reverted") for m in b.guard_moves)
 
 
-class TestPostTruncationNudgeNeverLeavesRealCandidatesOverlapping:
-    """D9 repair, seam level (drain()): two real-fixture (RU transcript) Candidates
+class TestPostTruncationNudgeNeverLeavesFixtureCandidatesOverlapping:
+    """D9 repair, seam level (drain()): two fixture (RU transcript) Candidates
     that do NOT overlap before the post-truncation guards run must still not overlap
     after -- even when the higher-score one's own scene-snap nudge would, uncorrected,
     land squarely on the lower-score one's untouched span. Regression for the defect
     `TestApplyBoundaryNudgeAgainstNotYetFinalizedCandidates` proves at the domain-
     function level, driven here through the real `_segment_analysis` handler."""
 
-    def test_a_scripted_scene_cut_that_would_collide_two_real_candidates_is_reverted_and_recorded(
+    def test_a_scripted_scene_cut_that_would_collide_two_candidates_is_reverted_and_recorded(
         self,
         client,
         sign_in_as,
@@ -3107,7 +3107,7 @@ class TestPostTruncationNudgeNeverLeavesRealCandidatesOverlapping:
         words = load_transcript("ru")
         transcription.words = words
 
-        # Two candidates built from the real RU transcript's own words: word-snap +
+        # Two candidates built from the RU fixture transcript's own words: word-snap +
         # duration-clamp (lo=15/hi=60, the "short" preset) settle them at A ->
         # [88.42, 106.4], B -> [106.4, 123.7] -- genuinely non-overlapping (touching
         # exactly at the shared boundary), neither needing the duration-clamp retry.
@@ -3118,8 +3118,8 @@ class TestPostTruncationNudgeNeverLeavesRealCandidatesOverlapping:
                         start_idx=7,
                         end_idx=10,
                         title="a",
-                        start_quote="регулируют",
-                        end_quote="ожидающих депортаций.",
+                        start_quote="мябенезэща",
+                        end_quote="имуфяросэ ютецувогир.",
                         reason="r",
                         score=95,
                     ),
@@ -3127,8 +3127,8 @@ class TestPostTruncationNudgeNeverLeavesRealCandidatesOverlapping:
                         start_idx=11,
                         end_idx=13,
                         title="b",
-                        start_quote="власти",
-                        end_quote="словам,",
+                        start_quote="пюпэса",
+                        end_quote="мюфазэ,",
                         reason="r",
                         score=80,
                     ),
@@ -3136,7 +3136,7 @@ class TestPostTruncationNudgeNeverLeavesRealCandidatesOverlapping:
             )
         ]
         # A (score 95, processed first) gets its end scene-snapped toward 106.9 --
-        # inside B's real, not-yet-processed span. Scripted only on A's end window
+        # inside B's not-yet-processed span. Scripted only on A's end window
         # (call order: A-start, A-end, B-start, B-end); neither B window finds a cut.
         media.scene_cut_windows = [
             SceneCutWindow(cuts=[], cpu_seconds=0.01),
@@ -3250,12 +3250,12 @@ class TestDedupeAndClampRunBeforeTopNKeepShortfallHonest:
 
 
 class TestGuardInvariantsHoldAcrossFixturesAndPresets:
-    """Probe (f): a property-style sweep -- every persisted Candidate, on both real
-    transcripts (RU: real hyphen-split words; EN: a clean baseline) and every
+    """Probe (f): a property-style sweep -- every persisted Candidate, on both fixture
+    transcripts (RU: hyphen-split words; EN: a clean baseline) and every
     clip-length preset (short 15-60, standard 30-180, long 60-300), must satisfy AC1
     (no boundary inside a word), AC2 (duration inside the requested window) and AC3
     (no two persisted Candidates overlap) -- not just the one fixture/window
-    combination the other real-transcript tests each happen to pick."""
+    combination the other fixture-transcript tests each happen to pick."""
 
     @pytest.mark.parametrize("fixture_name", ["ru", "en"])
     @pytest.mark.parametrize(

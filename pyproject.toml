@@ -3,6 +3,7 @@ name = "vidrezo"
 version = "0.1.0"
 description = "Turns one long video into many short vertical clips."
 requires-python = ">=3.11"
+license = { text = "MIT" }
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
@@ -19,10 +20,14 @@ dependencies = [
     "opencv-python-headless>=4.10",
 ]
 
+[project.urls]
+Repository = "https://github.com/AndreiErofeev/shorts_creator"
+
 [dependency-groups]
 dev = [
     "pytest>=8.3",
-    "testcontainers[postgres]>=4.8",
+    # Embedded PostgreSQL 16 for the test suite: no Docker needed.
+    "pgserver>=0.1.4",
     "ruff>=0.7",
 ]
 

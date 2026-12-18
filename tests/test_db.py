@@ -1,6 +1,6 @@
 """KAN-115: `psycopg_pool` does not reset connection-level state (e.g. `autocommit`)
 between checkouts on its own -- a caller that leaves a connection in `autocommit=True`
-hands that state to whoever checks it out next. Under `autocommit=True`,
+hands that state to the next caller that checks it out. Under `autocommit=True`,
 `pg_advisory_xact_lock` acquires and releases on its own statement, protecting nothing
 that follows it: the exact silent defeat `insert_credit_entry` guards against
 (`UnsafeConnectionForLedgerWrite`, `api/store.py`).

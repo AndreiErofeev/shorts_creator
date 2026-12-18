@@ -164,7 +164,7 @@ class FfmpegMedia:
     url_expires_in: int = 3600
     scene_adaptive_threshold: float = 3.0
     # review r2 nit: AdaptiveDetector's own constructor default (0.7.1) was previously
-    # accepted implicitly -- CLAUDE.md's tunables rule wants it stated, like
+    # accepted implicitly -- the README's tunables rule wants it stated, like
     # scene_adaptive_threshold's own default already is.
     scene_min_scene_len: int = 15
     preview_poll_seconds: float = 30.0

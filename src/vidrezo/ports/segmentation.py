@@ -144,6 +144,8 @@ SCHEMA = {
 # still name whatever code actually ran.
 PROMPT_VERSION = "v2"
 
+# Product prompt: the generator instructions this adapter sends to the vendor LLM
+# (OpenRouter) with the transcript; filled in by `str.format`.
 PROMPT = """You are an editor picking short vertical clips from a long talking-head video. \
 The video language is {language}.
 The transcript below is numbered lines, each with [start-end] seconds. A clip is a \
@@ -174,6 +176,8 @@ TRANSCRIPT:
 {transcript}
 """
 
+# Product prompt: the optional critic pass this adapter sends to the vendor LLM, one
+# Candidate at a time (critic off by default, ADR 0003).
 CRITIC_PROMPT = """You are reviewing one candidate short-video clip from a longer video, \
 in isolation. The video language is {language}.
 Below are the clip's own numbered transcript lines plus one line of context before and \

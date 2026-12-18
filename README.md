@@ -67,22 +67,28 @@ backstop, spec F25) to this file, never as a separate call.
 ## Tests
 
 ```sh
-uv run pytest           # needs a running Docker daemon
+uv run pytest
 uv run ruff check .
 ```
 
 Every behaviour test drives the FastAPI app and calls `JobRunner.drain()` in process: real engine,
-real ledger, real state machines, ports faked. There is no per-module suite. Postgres comes from
-testcontainers; set `VIDREZO_TEST_DATABASE_URL` to use your own instead.
+real ledger, real state machines, ports faked. There is no per-module suite. The suite needs no
+Docker, network, GPU or cloud account: Postgres 16 is an embedded server from the `pgserver` dev
+dependency, started in a temp directory per run. Set `VIDREZO_TEST_DATABASE_URL` to use your own
+instead. The one test that runs real `ffmpeg` skips itself when `ffmpeg` is not on the path. The
+engine fixtures in `tests/fixtures/engine` are synthetic (generated pseudo-words with ASR-shaped
+timing); no third-party media or transcript is in the repo.
 
 ## Running it locally
+
+Any Postgres 16 works; Docker is one way to get it. Apply every migration, in order:
 
 ```sh
 docker run -d --rm --name vidrezo-db -e POSTGRES_PASSWORD=vidrezo -e POSTGRES_USER=vidrezo \
   -e POSTGRES_DB=vidrezo -p 5433:5432 postgres:16-alpine
-docker exec -i vidrezo-db psql -U vidrezo -d vidrezo < migrations/0001_initial.sql
-
 export VIDREZO_DATABASE_URL=postgresql://vidrezo:vidrezo@localhost:5433/vidrezo
+for f in migrations/*.sql; do psql "$VIDREZO_DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"; done
+
 export VIDREZO_QUEUE_URL=... VIDREZO_DEAD_LETTER_QUEUE_URL=...   # real SQS
 uv run uvicorn vidrezo.api.main:app --port 8000
 cd web && npm run dev   # proxies /api/* to the API, so the session cookie is first-party
@@ -113,3 +119,7 @@ Analysis's Charge is refunded exactly once (KAN-96). The same worker runs Segmen
 task-type isolation is a deploy-time split, not a code split. Nothing deploys until the
 infrastructure slice, so the SQS adapter and the real yt-dlp call path are unexercised outside
 a real AWS account.
+
+## Licence
+
+MIT, see `LICENSE`.

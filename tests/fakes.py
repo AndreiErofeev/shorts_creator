@@ -514,11 +514,12 @@ _ENGINE_FIXTURES_DIR = Path(__file__).parent / "fixtures" / "engine"
 
 
 def load_transcript(name: str) -> list[Word]:
-    """Real RU/EN word-timestamped transcripts from the KAN-13 prototype run
-    (prototypes/engine-candidates/out/), copied verbatim into tests/fixtures/engine --
-    spec-mvp.md :292: "Fixtures are real." Word text carries a leading space in the
-    prototype's own schema (`"w": " word"`); stripped here so it matches this repo's
-    `Word` shape (tests/fakes.py's own hand-built fixtures never had one)."""
+    """Synthetic RU/EN word-timestamped transcripts in tests/fixtures/engine. Every
+    word is a generated pseudo-word; the token stream keeps the shape of a real
+    Whisper run (word timings, pauses, punctuation, hyphen-split compound words),
+    which is what the guards are tested against. Word text carries a leading space
+    in the ASR schema (`"w": " word"`); stripped here so it matches this repo's
+    `Word` shape."""
     data = json.loads((_ENGINE_FIXTURES_DIR / name / "transcript.json").read_text())
     return [
         Word(text=w["w"].strip(), start=w["s"], end=w["e"])
@@ -528,9 +529,9 @@ def load_transcript(name: str) -> list[Word]:
 
 
 def load_candidates(name: str) -> list[RawCandidate]:
-    """The generator's own candidate set from the same KAN-13 run -- only the fields
-    `RawCandidate` takes; `in_window`/`match`/`snap`/etc. are the prototype's own
-    reporting, never guard input (engine/segmentation.py :8-10's D2 scope fence)."""
+    """A generator-shaped candidate set over the same fixture transcript: line ranges
+    and quotes as an LLM returns them, some quotes exact and some fuzzy, several
+    under the 30s floor. Only the fields `RawCandidate` takes."""
     data = json.loads((_ENGINE_FIXTURES_DIR / name / "candidates.json").read_text())
     return [
         RawCandidate(

@@ -289,7 +289,7 @@ TESTS ──▶ FastAPI app  ──▶  Postgres
 
 `drain()` is the only test-only affordance; the alternative — asserting on a queue and trusting a worker separately — splits one behaviour across two suites and stops either from proving it. Fakes are in-memory and deterministic: `Transcription` returns a fixture transcript, `Segmentation` a fixture proposal set, `Media` records what it was asked to cut and writes a stub object, `Clock` makes retention testable without waiting seven days.
 
-**Fixtures are real.** The prototype outputs at `prototypes/engine-candidates/out/` carry genuine RU and EN word-timestamped transcripts and the model's own candidate sets from the KAN-13 run, so the guard chain is tested against real Russian ASR output — hyphen splitting, silence gaps, punctuation and all — not hand-written English that would never have found the schema problem the prototype did.
+**Fixtures have real ASR shape.** `tests/fixtures/engine/{ru,en}` hold synthetic word-timestamped transcripts and candidate sets: every word is a generated pseudo-word, but the token stream keeps the shape of a Whisper run — hyphen splitting, silence gaps, punctuation and all — not hand-written English that would never have found the schema problem the prototype did.
 
 ### What the one seam must prove
 
