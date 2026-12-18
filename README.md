@@ -128,4 +128,4 @@ a real AWS account.
 
 ## Licence
 
-MIT, see `LICENSE`.
+Apache License 2.0, see `LICENSE` and `NOTICE`. The licence grants no right to the Vidrezo name.
