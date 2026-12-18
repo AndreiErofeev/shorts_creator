@@ -1,7 +1,8 @@
 # Vidrezo
 
 Turns one long video into many short vertical clips the owner downloads and publishes themselves.
-Vocabulary is `CONTEXT.md`; the build spec is `docs/design/spec-mvp.md`.
+Vocabulary is `CONTEXT.md`; the build spec is `docs/design/spec-mvp.md`. `KAN-n` in docs and
+comments are keys in the author's own issue tracker.
 
 ## Layout
 
@@ -30,7 +31,7 @@ file to override without a deploy.
 ## Setup
 
 ```sh
-uv sync                 # Python, needs 3.11+
+uv sync                 # Python 3.11 (.python-version); 3.12 also works
 cd web && npm install   # frontend
 ```
 
@@ -76,17 +77,20 @@ real ledger, real state machines, ports faked. There is no per-module suite. The
 Docker, network, GPU or cloud account: Postgres 16 is an embedded server from the `pgserver` dev
 dependency, started in a temp directory per run. Set `VIDREZO_TEST_DATABASE_URL` to use your own
 instead. The one test that runs real `ffmpeg` skips itself when `ffmpeg` is not on the path. The
-engine fixtures in `tests/fixtures/engine` are synthetic (generated pseudo-words with ASR-shaped
-timing); no third-party media or transcript is in the repo.
+engine fixtures in `tests/fixtures/engine` are synthetic: `generate.py` there builds them from a
+fixed seed (random pseudo-words with ASR-shaped timing).
 
 ## Running it locally
 
-Any Postgres 16 works; Docker is one way to get it. Apply every migration, in order:
+The offline development loop is `uv run pytest` (above): every behaviour runs there with the
+ports faked. Running the full stack by hand needs real AWS (SQS, S3), SMTP and vendor API keys;
+there is no offline run mode yet (KAN-113).
+
+Any Postgres 16 works: Homebrew `postgresql@16`, a distro package or a container. Apply every
+migration, in order:
 
 ```sh
-docker run -d --rm --name vidrezo-db -e POSTGRES_PASSWORD=vidrezo -e POSTGRES_USER=vidrezo \
-  -e POSTGRES_DB=vidrezo -p 5433:5432 postgres:16-alpine
-export VIDREZO_DATABASE_URL=postgresql://vidrezo:vidrezo@localhost:5433/vidrezo
+export VIDREZO_DATABASE_URL=postgresql://vidrezo:vidrezo@localhost:5432/vidrezo
 for f in migrations/*.sql; do psql "$VIDREZO_DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"; done
 
 export VIDREZO_QUEUE_URL=... VIDREZO_DEAD_LETTER_QUEUE_URL=...   # real SQS

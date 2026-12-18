@@ -1,7 +1,7 @@
 # Scene-snap CPU cost (KAN-95/D7)
 
 Real `FfmpegMedia.scene_cuts` (PySceneDetect 0.7.1 `AdaptiveDetector`, defaults) run
-against the 6 RU clips the KAN-13 prototype cut from `ru-news` (DeepSeek V4 Flash run)
+against 6 short RU test clips from the KAN-13 prototype run
 (local files outside the repo, not URLs — signed-URL fetch is unverified by the suite like the rest of
 `FfmpegMedia`). Each clip's own start (0s) and end (its duration) stood in for two
 surviving Candidate boundaries; window = `[b-2, b+2]`, clamped at 0, matching the guard

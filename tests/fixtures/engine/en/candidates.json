@@ -1,0 +1,62 @@
+{
+ "window": [
+  30,
+  180
+ ],
+ "candidates": [
+  {
+   "start_idx": 160,
+   "end_idx": 185,
+   "title": "en candidate 1",
+   "start_quote": "zeze biw jas vari wemaw acokilabaw hotoci",
+   "end_quote": "Igav ijunamu hulurohudu i nicisev lupuk",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 90
+  },
+  {
+   "start_idx": 257,
+   "end_idx": 278,
+   "title": "en candidate 2",
+   "start_quote": "O ur ofanem netujah fiwi",
+   "end_quote": "owo ocuvuje otiju hutukukuz vufa amoromuz nanuwunatin.",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 85
+  },
+  {
+   "start_idx": 54,
+   "end_idx": 67,
+   "title": "en candidate 3",
+   "start_quote": "lihapupudic uvenep omave vejoguziw a, kedug",
+   "end_quote": "goz jumigu! Mokaru avi",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 78
+  },
+  {
+   "start_idx": 114,
+   "end_idx": 136,
+   "title": "en candidate 4",
+   "start_quote": "dihakug cizevirodaz unisu jofofa udedonevi arujijed, vitafakuzev!",
+   "end_quote": "dajemiku, vu fa i ohew. Cenuzev",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 76
+  },
+  {
+   "start_idx": 17,
+   "end_idx": 32,
+   "title": "en candidate 5",
+   "start_quote": "ronavijirod virafu adidi ni vukenivonah bahihazufe",
+   "end_quote": "1670 zuvirori madodah idik re",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 74
+  },
+  {
+   "start_idx": 72,
+   "end_idx": 89,
+   "title": "en candidate 6",
+   "start_quote": "katih. Ofep nu livom jitupehaho sumit",
+   "end_quote": "kaci ecowiz giva kepafec",
+   "reason": "Synthetic candidate for the guard-chain tests.",
+   "score": 70
+  }
+ ]
+}

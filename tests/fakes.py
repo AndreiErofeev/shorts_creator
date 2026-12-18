@@ -514,10 +514,10 @@ _ENGINE_FIXTURES_DIR = Path(__file__).parent / "fixtures" / "engine"
 
 
 def load_transcript(name: str) -> list[Word]:
-    """Synthetic RU/EN word-timestamped transcripts in tests/fixtures/engine. Every
-    word is a generated pseudo-word; the token stream keeps the shape of a real
-    Whisper run (word timings, pauses, punctuation, hyphen-split compound words),
-    which is what the guards are tested against. Word text carries a leading space
+    """Synthetic RU/EN word-timestamped transcripts, built by the seeded
+    tests/fixtures/engine/generate.py: random pseudo-words in the shape of a Whisper
+    run (word timings, pauses, long silences, unpunctuated stretches, hyphen-split
+    compound words), which is what the guards are tested against. Word text carries a leading space
     in the ASR schema (`"w": " word"`); stripped here so it matches this repo's
     `Word` shape."""
     data = json.loads((_ENGINE_FIXTURES_DIR / name / "transcript.json").read_text())
@@ -529,9 +529,9 @@ def load_transcript(name: str) -> list[Word]:
 
 
 def load_candidates(name: str) -> list[RawCandidate]:
-    """A generator-shaped candidate set over the same fixture transcript: line ranges
-    and quotes as an LLM returns them, some quotes exact and some fuzzy, several
-    under the 30s floor. Only the fields `RawCandidate` takes."""
+    """The candidate set generate.py builds over the same fixture transcript: line
+    ranges and quotes as an LLM returns them, one quote fuzzy, several spans under the
+    30s floor, one past the last line. Only the fields `RawCandidate` takes."""
     data = json.loads((_ENGINE_FIXTURES_DIR / name / "candidates.json").read_text())
     return [
         RawCandidate(

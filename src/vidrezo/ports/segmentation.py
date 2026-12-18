@@ -5,8 +5,8 @@ are config switches within the one vendor (OpenRouter) -- not a multi-vendor swa
 Transcription's three ASR vendors -- so this port stays one adapter, config-driven by a
 plain model string and a per-model reasoning-token table, not a VendorProfile.
 
-Schema and prompt structure are ported from the KAN-13 prototype
-(`prototypes/engine-candidates/run.py`, branch `prototype/engine-candidates`).
+Schema and prompt structure are ported from the KAN-13 engine prototype (kept outside
+this repo).
 `needs_context` is read off the response and discarded at the parse boundary below: it is
 never part of `RawCandidate`, so nothing downstream can persist or act on it (AC8) --
 "it answered nothing on clips the founder rated кого их?" (ADR 0003).
@@ -142,11 +142,11 @@ SCHEMA = {
 # Coupled to PROMPT/CRITIC_PROMPT below -- bump both together, since the shipped prompt
 # text is code, not config, but `analysis.prompt_version` (config-declared, D7) must
 # still name whatever code actually ran.
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 
 # Product prompt: the generator instructions this adapter sends to the vendor LLM
 # (OpenRouter) with the transcript; filled in by `str.format`.
-PROMPT = """You are an editor picking short vertical clips from a long talking-head video. \
+PROMPT = """Task: as an editor, pick short vertical clips from a long talking-head video. \
 The video language is {language}.
 The transcript below is numbered lines, each with [start-end] seconds. A clip is a \
 contiguous range of lines, start_idx..end_idx inclusive, trimmed to exact words by \
@@ -178,7 +178,7 @@ TRANSCRIPT:
 
 # Product prompt: the optional critic pass this adapter sends to the vendor LLM, one
 # Candidate at a time (critic off by default, ADR 0003).
-CRITIC_PROMPT = """You are reviewing one candidate short-video clip from a longer video, \
+CRITIC_PROMPT = """Task: judge one candidate short-video clip from a longer video, \
 in isolation. The video language is {language}.
 Below are the clip's own numbered transcript lines plus one line of context before and \
 after, with the clip's current boundaries start_idx={start_idx}, end_idx={end_idx}.

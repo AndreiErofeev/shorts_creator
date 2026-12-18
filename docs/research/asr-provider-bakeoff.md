@@ -116,7 +116,7 @@ Raw transcripts were not committed (session scratchpad only, now gone). Everythi
 # 60 s windows: seed 38, ≥120 s apart, first/last 90 s excluded
 # ffmpeg -ss <off> -t 60 -i audio.wav -ac 1 -ar 16000 -b:a 64k win/<lang>-<off>.mp3
 import base64, json, os, urllib.request
-KEY = open(os.path.expanduser('~/shorts-eval/.OPENROUTER_API_KEY')).read().strip()
+KEY = os.environ['OPENROUTER_API_KEY']
 body = {'model': 'openai/whisper-large-v3',
         'input_audio': {'data': base64.b64encode(open(p,'rb').read()).decode(), 'format': 'mp3'},
         'response_format': 'verbose_json', 'language': 'ru',

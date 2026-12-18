@@ -525,7 +525,7 @@ active_model = "deepseek/deepseek-v4-flash"
 # ADR 0003: off by default; when on it may only extend a Candidate's boundaries.
 critic_enabled = false
 # Coupled to ports/segmentation.py's PROMPT/CRITIC_PROMPT constants -- bump both together.
-prompt_version = "v2"
+prompt_version = "v3"
 api_key_env = "VIDREZO_OPENROUTER_API_KEY"
 base_url = "https://openrouter.ai"
 request_timeout_seconds = 600

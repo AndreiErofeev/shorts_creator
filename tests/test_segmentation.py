@@ -2493,10 +2493,10 @@ class TestNoCandidateBoundaryFallsInsideAWordFixtureTranscript:
 
 
 class TestDurationClampFitsEveryCandidateInsideTheWindowFixtureTranscript:
-    """AC2, on the RU fixture: window [30, 180] is the RU fixture's own generator-run
-    window; 4 of its 6 candidates come back under the 30s floor (ADR 0003's own
-    cited "4 of 6 clips below the duration floor" for DeepSeek-no-critic on RU), so
-    every surviving Candidate needs the clamp, and at least one needs the retry (D3)."""
+    """AC2, on the RU fixture: window [30, 180] is the fixture candidates' own window;
+    several of its 6 candidates come back under the 30s floor (as ADR 0003 records for
+    DeepSeek-no-critic on RU), and the last one sits on the final line, where its end
+    cannot extend, so at least one needs the retry (D3) to move its start."""
 
     def test_every_persisted_candidate_is_inside_the_window_and_the_retry_fires(
         self,
@@ -2786,8 +2786,7 @@ class TestSceneChangeRealAdapterMeasuredNotAssumed:
     """D7: "measured, not assumed" -- the real PySceneDetect AdaptiveDetector, run
     through `FfmpegMedia.scene_cuts`, against a tiny ffmpeg-generated synthetic video
     with a hard colour change at a known time. Skipped when ffmpeg/scenedetect aren't
-    installed (both are here: ffmpeg at /opt/homebrew/bin, scenedetect via
-    pyproject.toml)."""
+    installed (scenedetect comes from pyproject.toml; ffmpeg from the system)."""
 
     @pytest.mark.skipif(
         not (FFMPEG_AVAILABLE and SCENEDETECT_AVAILABLE),
@@ -3109,7 +3108,7 @@ class TestPostTruncationNudgeNeverLeavesFixtureCandidatesOverlapping:
 
         # Two candidates built from the RU fixture transcript's own words: word-snap +
         # duration-clamp (lo=15/hi=60, the "short" preset) settle them at A ->
-        # [88.42, 106.4], B -> [106.4, 123.7] -- genuinely non-overlapping (touching
+        # [63.21, 81.26], B -> [81.26, 96.55] -- genuinely non-overlapping (touching
         # exactly at the shared boundary), neither needing the duration-clamp retry.
         segmentation.responses = [
             SegmentationResult(
@@ -3118,8 +3117,8 @@ class TestPostTruncationNudgeNeverLeavesFixtureCandidatesOverlapping:
                         start_idx=7,
                         end_idx=10,
                         title="a",
-                        start_quote="мябенезэща",
-                        end_quote="имуфяросэ ютецувогир.",
+                        start_quote="ыжютютум",
+                        end_quote="лэфэвят угифек",
                         reason="r",
                         score=95,
                     ),
@@ -3127,20 +3126,20 @@ class TestPostTruncationNudgeNeverLeavesFixtureCandidatesOverlapping:
                         start_idx=11,
                         end_idx=13,
                         title="b",
-                        start_quote="пюпэса",
-                        end_quote="мюфазэ,",
+                        start_quote="чотыновэд фэщеф",
+                        end_quote="кыз",
                         reason="r",
                         score=80,
                     ),
                 ]
             )
         ]
-        # A (score 95, processed first) gets its end scene-snapped toward 106.9 --
+        # A (score 95, processed first) gets its end scene-snapped toward 81.4 --
         # inside B's not-yet-processed span. Scripted only on A's end window
         # (call order: A-start, A-end, B-start, B-end); neither B window finds a cut.
         media.scene_cut_windows = [
             SceneCutWindow(cuts=[], cpu_seconds=0.01),
-            SceneCutWindow(cuts=[106.9], cpu_seconds=0.01),
+            SceneCutWindow(cuts=[81.4], cpu_seconds=0.01),
             SceneCutWindow(cuts=[], cpu_seconds=0.01),
             SceneCutWindow(cuts=[], cpu_seconds=0.01),
         ]
@@ -3166,7 +3165,7 @@ class TestPostTruncationNudgeNeverLeavesFixtureCandidatesOverlapping:
         # AC3: no overlap, even though A's own scene-snap nudge tried to move its end
         # into B's territory.
         assert not (a.start_seconds < b.end_seconds and b.start_seconds < a.end_seconds)
-        assert a.end_seconds == pytest.approx(106.4)  # the nudge was reverted
+        assert a.end_seconds == pytest.approx(81.26)  # the nudge was reverted
 
         # D9: the reverted attempt is on the record, not silently dropped.
         [end_move] = [

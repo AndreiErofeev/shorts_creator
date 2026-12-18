@@ -1,13 +1,3 @@
-# Local AI-assistant setup: personal, kept out of the repo
-.claude/
-CLAUDE.md
-AGENTS.md
-handoff.md
-orchestration-trace.md
-skills-lock.json
-docs/aws-connection.md
-docs/jira-connection.md
-
 # Byte-compiled / cache
 __pycache__/
 *.py[cod]
@@ -53,5 +43,3 @@ htmlcov/
 # Prototypes
 prototypes/
 
-# Local notes
-*.local.md
