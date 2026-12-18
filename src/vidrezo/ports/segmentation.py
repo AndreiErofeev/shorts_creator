@@ -9,7 +9,7 @@ Schema and prompt structure are ported from the KAN-13 engine prototype (kept ou
 this repo).
 `needs_context` is read off the response and discarded at the parse boundary below: it is
 never part of `RawCandidate`, so nothing downstream can persist or act on it (AC8) --
-"it answered nothing on clips the founder rated кого их?" (ADR 0003).
+"it answered nothing on clips with a dangling opening reference" (ADR 0003).
 """
 
 from __future__ import annotations

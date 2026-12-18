@@ -15,11 +15,11 @@ G (reason accuracy) = 2.0 everywhere: reasons never hallucinated. Missed moments
 ## What worked
 - Pipeline end to end on RU and EN; every boundary snapped to the LLM's verbatim quotes (match 1.0).
 - Letting the thought set the length (v2, 30–180 s) was the biggest gain: EN v1 → RU v2 Sonnet went from 3/8 hard failures to 0/6. Judge: "shorts too short; the thought must complete".
-- Verbatim `start_quote`/`end_quote` + char-level matching is the schema that worked: Whisper RU has no punctuation and its lines are not sentences; it also splits hyphenated words ("Саксония" + "-Анхальд"), which word-level matching misaligned on.
+- Verbatim `start_quote`/`end_quote` + char-level matching is the schema that worked: Whisper RU has no punctuation and its lines are not sentences; it also splits hyphenated words into two tokens (the second starting with "-"), which word-level matching misaligned on.
 - Passing the language explicitly: "use the transcript's language" produced Portuguese titles on an English video once.
 
 ## What failed
-- Dangling references at the start ("кого их?", "who they?!", "what videos I watched?") despite `needs_context: nothing`: self-report is unreliable.
+- Dangling references at the start (an opening "who" or "they" with no antecedent) despite `needs_context: nothing`: self-report is unreliable.
 - Ends before the payoff ("cut too early", "cut at the end unexpectedly"): the most frequent v2 complaint on both models.
 - DeepSeek RU: 4/6 clips under the 30 s floor, `needs_context` left blank on 5/6; DeepSeek EN silently switched reasoning on (45k thinking tokens, 169 s). Sonnet spends most output on hidden reasoning (4–14k tokens), which drives its cost.
 - Cost per run for a 20-min video: Sonnet $0.07–0.17, DeepSeek $0.001–0.009 (10–100× cheaper). Per source hour Sonnet ≈ $0.2–0.5, above the $0.17-per-3-hours estimate in the ASR/LLM memo.

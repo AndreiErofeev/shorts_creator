@@ -34,7 +34,7 @@ Moved to iteration 2 under KAN-6 with the timing finding attached.
 
 ## Why not music
 
-Already parked before this ticket: the map's out-of-scope list, `legal-mvp-scope.md` §7 (music licensing explicitly outside the MVP legal pass), and spike KAN-29. KAN-19's option list simply predated them. Additional ground: burned-in music in a Clip the *user* downloads and publishes puts the licensing chain through us, which a Rights Attestation does not cover the way it covers Source Video.
+Already parked before this ticket: the map's out-of-scope list, the legal notes' §7 (music licensing explicitly outside the MVP legal pass), and spike KAN-29. KAN-19's option list simply predated them. Additional ground: burned-in music in a Clip the *user* downloads and publishes puts the licensing chain through us, which a Rights Attestation does not cover the way it covers Source Video.
 
 ## Shape of the feature
 

@@ -10,7 +10,7 @@ Research date **2026-09-13**. Extends `asr-llm-options.md` (KAN-8); supersedes i
 
 ## 1. Method
 
-Windows: rubric protocol (`docs/eval/rubric.md`) — 3 random 60 s windows per language, seed 38, ≥120 s apart, first/last 90 s excluded. RU = `ru-news` @ 210/780/960 s; EN = `en-review` @ 120/420/660 s. Audio reused from the KAN-13 prototype cache (16 kHz mono → 64 kbps mp3). All 21 OpenRouter transcription models screened; the 9 that return word timestamps ran all 6 windows with `language` pinned.
+Windows: rubric protocol (`docs/eval/rubric.md`) — 3 random 60 s windows per language, seed 38, ≥120 s apart, first/last 90 s excluded. RU = `ru-news` @ 210/780/960 s; EN = `en-review` @ 120/420/660 s. Audio: 16 kHz mono → 64 kbps mp3. All 21 OpenRouter transcription models screened; the 9 that return word timestamps ran all 6 windows with `language` pinned.
 
 **WER caveat — read before using these numbers.** The rubric assumes a human judge; no human-verified reference transcript exists, and I cannot listen to audio. So the reference is a **family-weighted ROVER consensus** across the 9 systems (Whisper's 3 variants and Qwen's 2 each share one vote, so correlated families cannot dominate). This measures **disagreement with the majority, not truth**: where every system makes the same error it scores as correct, so these values are a **lower bound on true WER** and are reliable for *ranking* systems, not for asserting the rubric's ≤15 % RU / ≤10 % EN gate has been cleared. The founder's ear-check on these same 6 windows still has to happen before the gate is claimed to pass.
 
@@ -110,7 +110,7 @@ This **lowers** ADR-0002's assumed ASR line ($0.15 AssemblyAI – $0.31 Deepgram
 
 ## Appendix — reproducing the measurements
 
-Raw transcripts were not committed (session scratchpad only, now gone). Everything needed to regenerate them is here: the window selection rule, the request shape below, and the scoring method. One re-run costs ~$0.13 and takes about two minutes.
+Raw transcripts were not committed. Everything needed to regenerate them is here: the window selection rule, the request shape below, and the scoring method. One re-run costs ~$0.13 and takes about two minutes.
 
 ```python
 # 60 s windows: seed 38, ≥120 s apart, first/last 90 s excluded

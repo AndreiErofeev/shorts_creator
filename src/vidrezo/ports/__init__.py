@@ -1,7 +1,6 @@
 """The only places the system touches the outside world.
 
-Seven of the eight ports the spec names are defined here; KAN-94 adds Segmentation, the
-last one.
+All eight ports the spec names are defined here.
 """
 
 from __future__ import annotations

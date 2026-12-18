@@ -18,8 +18,8 @@ comments are keys in the author's own issue tracker.
 | `migrations` | numbered `.sql`, applied in order |
 | `infra` | AWS config applied by hand until the infrastructure slice (KAN-97) |
 
-Six of the eight ports exist so far — `Mailer`, `JobQueue`, `Clock`, `BlobStore`, `Media`,
-`SourceFetch`. The rest arrive with the slice that first needs them.
+All eight ports exist — `Mailer`, `JobQueue`, `Clock`, `BlobStore`, `Media`, `SourceFetch`,
+`Transcription`, `Segmentation`.
 
 ## Configuration
 
@@ -75,8 +75,10 @@ uv run ruff check .
 Every behaviour test drives the FastAPI app and calls `JobRunner.drain()` in process: real engine,
 real ledger, real state machines, ports faked. There is no per-module suite. The suite needs no
 Docker, network, GPU or cloud account: Postgres 16 is an embedded server from the `pgserver` dev
-dependency, started in a temp directory per run. Set `VIDREZO_TEST_DATABASE_URL` to use your own
-instead. The one test that runs real `ffmpeg` skips itself when `ffmpeg` is not on the path. The
+dependency, started in a temp directory per run. `pgserver` has wheels for CPython 3.11/3.12 on
+x86_64 and macOS arm64 only; elsewhere the suite builds the temp server from `initdb`/`pg_ctl` on
+the path, and stops with a message if neither exists. Set `VIDREZO_TEST_DATABASE_URL` to use your
+own instead. The one test that runs real `ffmpeg` skips itself when `ffmpeg` is not on the path. The
 engine fixtures in `tests/fixtures/engine` are synthetic: `generate.py` there builds them from a
 fixed seed (random pseudo-words with ASR-shaped timing).
 
