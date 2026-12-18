@@ -220,7 +220,7 @@ def clamp_duration(
     hi_seconds: float,
     retries: int,
 ) -> tuple[float, float, list[GuardMove]] | None:
-    """D6 guard 2 / orchestrator decision D3: too short -> extend the END outward to the
+    """D6 guard 2 / design decision D3: too short -> extend the END outward to the
     next word end that reaches `lo_seconds`; too long -> pull the END inward to the last
     word end within `hi_seconds`. One retry moves the START the other way instead (using
     only word data already in memory -- no fresh generator call). Still outside the
@@ -280,7 +280,7 @@ def _overlaps(a: Interval, b: Interval) -> bool:
 
 
 def dedupe_overlaps(intervals: Sequence[Interval]) -> list[int]:
-    """D6 guard 3 / orchestrator decision D4: overlap is any non-zero intersection of
+    """D6 guard 3 / design decision D4: overlap is any non-zero intersection of
     [start, end) after padding; the higher score wins, ties broken by the earlier start.
     Compares every pair, across every chunk -- this is also the seam-dedupe mechanism
     (spec-mvp.md :229: "seam duplicates fall to the overlap guard"), since a chunk seam
@@ -345,7 +345,7 @@ def snap_to_pause(
     max_shift_seconds: float,
     pad_seconds: float,
 ) -> tuple[float, float, list[GuardMove]]:
-    """D6 guard 4 / orchestrator decision D5: free from the gaps between ASR word
+    """D6 guard 4 / design decision D5: free from the gaps between ASR word
     timestamps only -- no `silencedetect` pass, no new dependency (ADR 0003). A boundary
     moves to the nearest inter-word gap >= `min_gap_seconds` within `max_shift_seconds`;
     the START lands at the gap's end minus pad (never before the gap starts), the END at
@@ -378,7 +378,7 @@ def snap_to_pause(
 
 
 def snap_to_scene(t: float, cuts: Sequence[float]) -> float:
-    """D6 guard 5 / orchestrator decision D7: the nearest detected scene cut within the
+    """D6 guard 5 / design decision D7: the nearest detected scene cut within the
     window wins; no cut in the window (`cuts` empty -- the caller already restricted
     detection to +-`scene_snap_window_seconds`) leaves the boundary unchanged. Pure:
     takes the adapter's already-measured cut timestamps, never calls PySceneDetect

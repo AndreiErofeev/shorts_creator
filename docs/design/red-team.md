@@ -258,7 +258,7 @@ The teardown names the open gaps across nearly every reviewed tool: "(a) process
 §1 keeps the wedge: "RU podcasters and interview creators reached via Telegram are the most reachable first wedge." KAN-20 removes the trust surface: **Latin wordmark only, no Cyrillic form at MVP**, and `.ru` deferred. The two positions oppose each other and the pack never puts them on one page. Underneath sits an assumption written nowhere: that the founder already has standing in those communities. Nothing in the pack says who the founder is to a Rutube podcaster.
 → **TICKET** KAN-81 (recruiting). The named-first-five test travels with it: if that list cannot be written, the wedge is aspiration.
 
-### F33 — Building toward a revenue you have not checked you can collect
+### F33 — Building toward revenue that may not be collectable
 `prd.md` §11, §13 · `market-sizing.md` §8 · the legal notes §3.9 · `competitor-teardown.md` §1.1
 §13's only defined terminus is "build on toward revenue"; §11 defers payment rails to iteration 2. `market-sizing.md` §8 puts RU SOM at ~$465K of the ~$965K headline, at an ARPU anchored to MnogoReels — whose rail is "Payment via Russian cards (Mir/Visa/Mastercard)" — and the legal checklist wants a trade-compliance read "before marketing to or accepting payment from Russia-based users". The plan's destination is the one thing with zero diligence behind it, and the FX underneath is itself flagged ("forecasts range wildly, 74 to 95 RUB/$1").
 → **TICKET** KAN-6, where payment rails already live. Flagged: the plan's only defined terminus has had zero diligence, against ~48% of modelled SOM.
@@ -307,7 +307,7 @@ Not covered in this document.
 `prd.md` §10 · ADR 0003 · KAN-46 (resolved 2026-09-16, mid-pass)
 *Re-scoped during this pass.* KAN-46 landed while the red team was running and struck the training half of the risk: DeepInfra's ToS §7(b) carries contractual non-training **and** default Zero Data Retention, stronger on retention than Groq. That is a real improvement and the original finding is retired.
 What it leaves is a contradiction inside one section. §10's **Privacy** paragraph still lists as an MVP must-have: "A DPA with **every** production ASR and LLM vendor." The paragraph directly above it now records the opposite: "no DPA or SCCs (US processing, no Art. 28(3) audit/breach/DSR terms)... The founder accepted this for an invite-only tester phase on 2026-09-16 and **declined to request a DPA**." Both sentences are in §10, one screen apart. The acceptance is defensible for an invite-only cohort; leaving the must-have list asserting the opposite is not, because KAN-81's legal block is read off that list and will either chase a DPA nobody wants or silently drop the line.
-→ **FIX** `prd.md` §10: qualify the must-have to the paid phase and cross-reference the acceptance, so the two paragraphs stop contradicting each other. Note also ADR 0003's new build guardrail ("ASR must not use DeepInfra's Batch/bulk API") has no home in the PRD — it belongs in §8.
+→ **FIX** `prd.md` §10: qualify the must-have to the paid phase and cross-reference the acceptance, so the two paragraphs stop contradicting each other. Note also ADR 0003's new build guardrail (ASR stays off DeepInfra's Batch/bulk API) has no home in the PRD — it belongs in §8.
 
 ### F43 — Losing a flag silently changes a free re-render
 ADR 0004 · `prd.md` §4

@@ -92,7 +92,7 @@ Any Postgres 16 works: Homebrew `postgresql@16`, a distro package or a container
 migration, in order:
 
 ```sh
-export VIDREZO_DATABASE_URL=postgresql://vidrezo:vidrezo@localhost:5432/vidrezo
+export VIDREZO_DATABASE_URL=postgresql://localhost:5432/vidrezo
 for f in migrations/*.sql; do psql "$VIDREZO_DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"; done
 
 export VIDREZO_QUEUE_URL=... VIDREZO_DEAD_LETTER_QUEUE_URL=...   # real SQS
