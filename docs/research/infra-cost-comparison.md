@@ -1,6 +1,6 @@
 # Infra Cost Comparison: Processing Pipeline (KAN-7)
 
-Research date: 2026-09-12. Method: AWS figures were pulled live from **AWS's public Price List Bulk API** (`https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/...`, no credentials required — this is the machine-readable version of the same data shown on the `aws.amazon.com/*/pricing/` pages) because the marketing pricing pages are JS-rendered and did not return full tables to the fetcher; every AWS figure below has both the exact bulk-API URL fetched and the corresponding human-facing pricing page cited. PaaS/serverless-GPU figures (Railway, Fly.io, Render, Cloudflare, Vercel, Modal, RunPod) were fetched from each vendor's own pricing page via direct fetch and web search on 2026-09-12. ASR and LLM per-unit prices are **reused, not re-researched**, from `docs/research/competitor-teardown.md` §3.3, per instructions — their original source URLs are carried through below. No price rests on unsourced memory; where a live source could not be confirmed, it is flagged **UNVERIFIED**.
+Research date: 2026-09-12. Method: AWS figures were pulled live from **AWS's public Price List Bulk API** (`https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/...`, no credentials required — this is the machine-readable version of the same data shown on the `aws.amazon.com/*/pricing/` pages) because the marketing pricing pages are JS-rendered and did not return full tables to the fetcher; every AWS figure below has both the exact bulk-API URL fetched and the corresponding human-facing pricing page cited. PaaS/serverless-GPU figures (Railway, Fly.io, Render, Cloudflare, Vercel, Modal, RunPod) were fetched from each vendor's own pricing page via direct fetch and web search on 2026-09-12. ASR and LLM per-unit prices are **reused, not re-researched**, from `docs/research/competitor-teardown.md` §3.3, as scoped — their original source URLs are carried through below. No price rests on unsourced memory; where a live source could not be confirmed, it is flagged **UNVERIFIED**.
 
 AWS account in scope: the project's own (confirmed reachable from the CLI; the account's own `pricing:GetProducts` IAM permission is **not** granted, which is why the public bulk-API endpoint was used instead — see §7).
 
@@ -29,7 +29,7 @@ This is treated as one representative "customer session" unit, not a literal lin
 |---|---|---|---|
 | **(a) AWS-native** — S3 + SQS + ECS Fargate + RDS Postgres + CloudFront + Fargate/App Runner for API+FE | **$0.27** on-demand / **~$0.22** with Fargate Spot (~50% realized discount, unverified exact rate) | **$50/mo** (Fargate API+FE, no NAT gateway) — as low as **$24/mo** if the API/FE runs on App Runner and stays idle (memory-only billing) | Avoid a NAT Gateway (~$33/mo tax); use Fargate Spot for the worker |
 | **(b) PaaS** — Fly.io (compute) + Cloudflare R2 (storage, zero egress) + Cloudflare Pages (frontend) | **$0.21** (Fly.io compute) / **$0.28** (Railway compute) | **$38/mo** (Fly Managed Postgres Basic) + ~$0 compute/frontend at true idle | R2's zero egress fee; Fly/Railway per-second billing (no idle worker cost) |
-| **(c) AWS control plane + Modal (CPU) worker** — S3/RDS/small API on AWS, ffmpeg worker rented from Modal per-second | **$0.25** *if* the browser uploads the source directly to Modal (bypasses a costly cross-cloud S3 egress leg) / **$0.41** if the worker instead pulls the source from S3 (naive design) | **$32/mo** (RDS + small API task) | Modal/RunPod bill $0 at idle (no worker capacity reserved) — but the S3↔Modal data-transfer tax can erase the compute savings if you get the architecture wrong |
+| **(c) AWS control plane + Modal (CPU) worker** — S3/RDS/small API on AWS, ffmpeg worker rented from Modal per-second | **$0.25** *if* the browser uploads the source directly to Modal (bypasses a costly cross-cloud S3 egress leg) / **$0.41** if the worker instead pulls the source from S3 (naive design) | **$32/mo** (RDS + small API task) | Modal/RunPod bill $0 at idle (no worker capacity reserved) — but the S3↔Modal data-transfer tax can erase the compute savings with the wrong architecture |
 
 All three postures clear the founder's **<$150/mo idle** constraint by a wide margin — 4–6x headroom even in the least favorable configuration (AWS-native with a NAT Gateway: ~$83/mo). The idle constraint is **not** the discriminating factor between postures; per-unit economics at scale and operational complexity are (see §5–6).
 
@@ -178,7 +178,7 @@ Modal is used as the modeled worker (RunPod's CPU rate isn't published, so it ca
 
 **GPU break-even:** Modal's L4 ($0.7992/hr) is **10.1×** the CPU rate ($0.0791/hr). GPU-accelerating the reframe/encode step only saves money if it finishes the job in **under ~5.9 minutes** (1/10.1 of the 60-minute CPU baseline) — a concrete threshold worth benchmarking before committing to a GPU worker.
 
-**Idle:** RDS `db.t4g.micro`+20GB ($13.98/mo, us-east-1) + a small API-only Fargate task at 0.5 vCPU/1GB ($18.02/mo) + frontend on Vercel/Cloudflare Pages free tier ($0) = **$32.00/mo** (us-east-1) / **$37.33/mo** (eu-central-1). Modal/RunPod add **$0 idle cost** — neither reserves capacity; you're billed only while a job is running.
+**Idle:** RDS `db.t4g.micro`+20GB ($13.98/mo, us-east-1) + a small API-only Fargate task at 0.5 vCPU/1GB ($18.02/mo) + frontend on Vercel/Cloudflare Pages free tier ($0) = **$32.00/mo** (us-east-1) / **$37.33/mo** (eu-central-1). Modal/RunPod add **$0 idle cost** — neither reserves capacity; billing runs only while a job is running.
 
 ---
 
@@ -220,7 +220,7 @@ Notes:
 
 **Runner-up: posture (b) with Fly.io + R2**, specifically if the founder wants to minimize time-to-first-deploy over architectural control — its per-source-hour cost is the lowest of the three headline figures ($0.21) and R2's zero-egress design is the single cleanest cost story of any option evaluated. Revisit this if AWS operational overhead (VPC/IAM/ECS) turns out to eat meaningfully into solo-founder time budget once building starts.
 
-**Do not build posture (c)'s "naive" variant** (worker pulls the source from S3) under any circumstances — it is strictly dominated by the "optimized" variant (browser uploads directly to the worker) at every volume modeled, with no offsetting benefit.
+**Posture (c)'s "naive" variant is rejected** (worker pulls the source from S3) — it is strictly dominated by the "optimized" variant (browser uploads directly to the worker) at every volume modeled, with no offsetting benefit.
 
 ---
 

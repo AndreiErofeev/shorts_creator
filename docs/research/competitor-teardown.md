@@ -252,7 +252,7 @@ Two very different cost floors exist depending on whether the video is **repurpo
 
 2. **Opaque/inconsistent credit systems make true cost impossible to predict up front.**
    - "CapCut's AI video tools have generated videos without clearly showing beforehand how many credits would be consumed" — https://checkthat.ai/brands/capcut/pricing
-   - Arcads: "You are charged for time you didn't use on almost every ad you make" (flat 800-credit charge regardless of whether the output is 15s or 58s) — https://www.eesel.ai/blog/arcads-ai-pricing
+   - Arcads: users report paying for unused time on almost every ad (flat 800-credit charge regardless of whether the output is 15s or 58s) — https://www.eesel.ai/blog/arcads-ai-pricing
    - HeyGen: "credits, seats, and add-ons compound quickly at scale... realistic production budgets run well above the listed plan price" — https://www.arcade.software/post/heygen-pricing
 
 3. **AI clip-selection quality is hit-or-miss — cuts strip context or land mid-sentence.**
@@ -265,7 +265,7 @@ Two very different cost floors exist depending on whether the video is **repurpo
 
 5. **Billing/support gap between "editing quality" ratings and "money" ratings on the same product.**
    - CapCut: "1.3/5 on Trustpilot from 1,067 reviews (86% one-star), while maintaining a 4.6/5 on the Apple App Store from 1.1 million reviews... Trustpilot users rate billing experiences" vs. app-store users rating editing features. — https://checkthat.ai/brands/capcut/reviews
-   - OpusClip: "Projects expire when your subscription ends (even for credits you paid for), the refund button is hard to find, and there's no auto-renewal notification before charging." — https://checkthat.ai/brands/opusclip/reviews
+   - OpusClip: reviewers report that projects expire when the subscription ends (even for paid credits), that the refund button is hard to find, and that no notice comes before an auto-renewal charge — https://checkthat.ai/brands/opusclip/reviews
 
 **Synthesis of the 3 sharpest gaps** (facts above, not editorializing on strategy): (a) processing reliability — jobs silently hang/fail after credits are already spent, across nearly every reviewed tool; (b) credit-cost transparency — no tool shows a firm price before generation, and units of "credit" are inconsistent even within one company's own tier table; (c) the UGC-avatar segment's core value proposition (looking like real, unscripted UGC) is still visibly not solved — reviewers can tell HeyGen-style avatars apart from real people, which undercuts the exact use case (ad performance via perceived authenticity) these tools are sold for.
 

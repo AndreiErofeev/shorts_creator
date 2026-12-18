@@ -2431,7 +2431,7 @@ class TestSceneSnapDomainFunction:
 
 
 class TestSummarizeGuardMovesDomainFunction:
-    """Persisted `snap` column (orchestrator decision): a compact guard-move summary,
+    """Persisted `snap` column (design decision): a compact guard-move summary,
     not the KAN-94 match-provenance string -- zero-delta measurement entries (scene
     snap's own CPU-cost record) don't count as a "move"."""
 

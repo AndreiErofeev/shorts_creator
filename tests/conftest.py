@@ -49,7 +49,7 @@ def _local_postgres(data_dir: str):
         capture_output=True,
     )
     stop = [pg_ctl, "-D", pgdata, "-w", "-m", "fast", "stop"]
-    return f"postgresql://postgres@/postgres?host={data_dir}", stop
+    return f"postgresql:///postgres?host={data_dir}&user=postgres", stop
 
 
 @pytest.fixture(scope="session")
