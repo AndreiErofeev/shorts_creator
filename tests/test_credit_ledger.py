@@ -781,7 +781,7 @@ class TestAppendOnly:
         TRUNCATE against credit_entry today, but this test suite's own `clean_database`
         fixture does, between every test — proof that the append-only guarantee, as built,
         has a hole wide enough to drive a table wipe through, for anyone who ever gets
-        TRUNCATE privilege on this table (a migration, an ops script, a careless console
+        TRUNCATE permission on this table (a migration, an ops script, a careless console
         session). If the append-only invariant is meant to hold against that too, it needs a
         second, statement-level trigger; this test will start failing the day one is added,
         which is the point."""
